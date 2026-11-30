@@ -815,6 +815,52 @@ func (o Obligation) CapabilityOf() Capability {
 type PEPProfile struct {
 	ID           string       `json:"id"`
 	Capabilities []Capability `json:"capabilities"`
+	// approvalSources is the Hosted module approval scope (#4742): the exact
+	// policy ids whose approval_challenge@1 this profile discharges although
+	// Capabilities does not carry approval_challenge. It is UNEXPORTED and has
+	// no JSON form, so no wire, handshake or caller can set it; only
+	// WithSourceScopedApproval builds it, and only the activation of a plane
+	// whose request resolved a signed Hosted module grant calls that.
+	approvalSources map[string]bool
+}
+
+// ScopedApprovalCapability is the one capability a source-scoped profile may
+// discharge (#4742): approval_challenge at schema version 1. Every other
+// obligation type, and this type at any other version, is answered by
+// Capabilities alone.
+var ScopedApprovalCapability = Capability{Type: ObApprovalChallenge, Version: 1}
+
+// WithSourceScopedApproval returns a copy of p that also discharges
+// approval_challenge@1 for exactly the named source policies, and nothing else
+// for them. An empty set returns p unchanged. p itself is never modified.
+func (p *PEPProfile) WithSourceScopedApproval(sourcePolicies []string) *PEPProfile {
+	if p == nil || len(sourcePolicies) == 0 {
+		return p
+	}
+	out := &PEPProfile{ID: p.ID, Capabilities: append([]Capability(nil), p.Capabilities...), approvalSources: map[string]bool{}}
+	for id := range p.approvalSources {
+		out.approvalSources[id] = true
+	}
+	for _, id := range sourcePolicies {
+		if id != "" {
+			out.approvalSources[id] = true
+		}
+	}
+	return out
+}
+
+// ScopedApprovalSources is the sorted source-policy set WithSourceScopedApproval
+// recorded, for the audit trail and tests; nil when the profile carries none.
+func (p *PEPProfile) ScopedApprovalSources() []string {
+	if p == nil || len(p.approvalSources) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(p.approvalSources))
+	for id := range p.approvalSources {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // Supports reports whether the profile advertises this exact obligation type at
@@ -831,7 +877,10 @@ func (p *PEPProfile) Supports(o Obligation) bool {
 			return true
 		}
 	}
-	return false
+	// The Hosted module approval scope (#4742): approval_challenge@1 only, and
+	// only from a policy the scope names exactly.
+	return o.Type == ScopedApprovalCapability.Type && o.SchemaVersion == ScopedApprovalCapability.Version &&
+		p.approvalSources[o.SourcePolicy]
 }
 
 // ObligationOutcome is the result of composing an obligation set.

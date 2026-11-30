@@ -341,7 +341,7 @@ func mapStepFromDecision(v anchoredenforcer.Verdict, riskScore float64, now time
 			PolicyName: name,
 			Reason:     "Policy requires human approval",
 			Severity:   deriveSeverityFromResult(&PolicyEvaluationResult{RiskScore: riskScore}),
-			hold:       &stepGateHold{decisionID: dec.DecisionID, approval: dec.Approval},
+			hold:       newStepGateHold(dec),
 		}
 
 	default:

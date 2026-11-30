@@ -133,7 +133,7 @@ func assertTheRetiredAnswer(t *testing.T, msg string) {
 // receives zero requests.
 func TestCreateTenantPolicyRetired_RefusesOnEveryPostureWithNoOrchestratorCall(t *testing.T) {
 	for _, posture := range orchestratorPostures {
-		for _, tier := range []string{"", "Free", "Pro"} {
+		for _, tier := range []string{"", "Free", "HostedStarter"} {
 			for argsName, args := range retiredToolArgs() {
 				t.Run(posture.name+"/tier="+tier+"/"+argsName, func(t *testing.T) {
 					orch := &fakeOrchestrator{}
@@ -214,7 +214,7 @@ func TestCreateTenantPolicyRetired_NoFreeQuotaGate(t *testing.T) {
 		t.Errorf("%s carries a FreeUsageLimit %+v over rows it no longer writes", tool.Name, *tool.FreeUsageLimit)
 	}
 
-	for _, tier := range []string{"Free", "Pro"} {
+	for _, tier := range []string{"Free", "HostedStarter"} {
 		rr := httptest.NewRecorder()
 		if blocked := enforceMCPToolGate(context.Background(), rr, &jsonRPCRequest{ID: 7}, &mcpSession{tenantID: "cs_free", tier: tier}, *tool, nil); blocked {
 			t.Errorf("tier %s: the gate blocked the retired tool: %s", tier, rr.Body.String())

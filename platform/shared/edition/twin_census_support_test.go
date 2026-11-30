@@ -206,7 +206,11 @@ const CensusPath = "platform/shared/edition/twin_census.tsv"
 // To change it legitimately: resolve a pair, regenerate, then update this
 // constant AND the matching ratchet. The diff then shows exactly which paths
 // moved, which is the reviewable act the whole census exists to force.
-const KeptSetDigest = "d072c4b65c996dd207a9e29a901f8d8135e29363e7e9d525459e5133a45fac96"
+//
+// #4821 PR-2 moved the set: plugin_claim_test.go (keep-drift) and
+// keygen_timezone_default_test.go (keep-twin) left with the plugin-claim
+// generator, and effective_tier_header.go (keep-twin) arrived.
+const KeptSetDigest = "2ca97bd5fa71372be9c587c9c2ff2211ba9ea02b5a264effbcf8a7c212b23ce6"
 
 // KeptSetDigestOf renders the digest of the census's rows.
 //
@@ -243,7 +247,12 @@ const (
 	// MinCollapsedRows is a FLOOR, not a cap: collapsed rows are the record of
 	// what this lane removed, and that record may only grow. Deleting one
 	// disarms the CAME BACK and MOVED checks for that path.
-	MinCollapsedRows = 17
+	//
+	// 19 since #4821: platform/agent/billing/webhook.go and webhook_test.go
+	// were collapsed (the stale ee fork deleted with the Plugin Pro
+	// retirement), and keep-drift fell 27 -> 22 because the three billing
+	// issuer pairs were deleted from both trees.
+	MinCollapsedRows = 19
 
 	// 20 since #3593 (2026-09-08): platform/agent/license/tier_limits.go is
 	// the ONE self-hosted limits table, untagged in platform/ and
@@ -252,7 +261,9 @@ const (
 	// from the constraint line by license_pair_byte_identity_test.sh. The
 	// reason is recorded on #3725 as the ratchet's doc requires.
 	MaxKeepTwinRows     = 20
-	MaxKeepDriftRows    = 27
+	// 21 since #4821 PR-2: plugin_claim_test.go went with the plugin-claim
+	// generator, and the drifted pair with it.
+	MaxKeepDriftRows    = 21
 	MaxKeepBoundaryRows = 17
 )
 

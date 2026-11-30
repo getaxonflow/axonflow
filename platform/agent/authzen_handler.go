@@ -347,6 +347,28 @@ func handleAuthZENEvaluation(w http.ResponseWriter, r *http.Request) {
 	}
 	authzenEntries.Observe(float64(len(mapped)))
 
+	// #4835 PR-B: THE HOSTED METER, N EVENTS FOR N ENTRIES, ALL OR NONE. Each
+	// entry delegates to handleDecide in-process, which does not re-enter
+	// authentication, so authentication cannot meter this route; it hands the
+	// paid-gate decision over instead (Client.hostedHandlerMeter, nil unless
+	// the Hosted paid gate applies to a paid tenant). The reservation runs
+	// after the envelope is validated, so a malformed or unevaluable envelope
+	// costs nothing, and BEFORE the first entry is evaluated, so a refused
+	// batch runs no decide and writes no decision audit row.
+	if meter := hostedHandlerMeterFrom(r.Context()); meter != nil {
+		events, meterErr := authzenMeterEvents(r, mapped, env.Evaluations != nil)
+		if meterErr != nil {
+			log.Printf("[authzen] hosted meter events could not be derived: %v", meterErr)
+			writeHostedMeterRefusal(w, &CommunitySaasAuthError{StatusCode: http.StatusServiceUnavailable,
+				Code: "hosted_meter_unavailable", Message: "Hosted usage metering is temporarily unavailable."})
+			return
+		}
+		if refusal := meter.reserve(r.Context(), events); refusal != nil {
+			writeHostedMeterRefusal(w, refusal)
+			return
+		}
+	}
+
 	states := make([]contract.OperationalState, 0, len(mapped))
 	// decisionIDs is kept per entry so the response can name the entry that
 	// DETERMINED the outcome. Returning the last entry's id made a denial
@@ -739,6 +761,39 @@ const maxAuthZENBodyBytes = 1 << 20 // 1 MiB
 // maxAuthZENBulkEntries bounds the ENTRY COUNT of a plural envelope - the axis
 // the body cap above cannot see. See the refusal site for the full rationale.
 const maxAuthZENBulkEntries = 64
+
+// authzenMeterEvents derives the Hosted events of one AuthZEN request (#4835
+// PR-B): a singular envelope is one event under the request's event id; a
+// plural envelope is one event per entry, entry i under the event id with the
+// suffix "#<i>" (hostedEventKey.entry). Each event's fingerprint covers that
+// entry's canonical JSON - the merged DecideRequest exactly as it is sent to
+// handleDecide - so a replayed batch matches entry by entry, and a change to
+// the shared base changes every entry it reaches.
+func authzenMeterEvents(r *http.Request, mapped []mappedEvaluation, plural bool) ([]hostedBatchEvent, error) {
+	base, err := hostedEventID(r)
+	if err != nil {
+		return nil, err
+	}
+	events := make([]hostedBatchEvent, 0, len(mapped))
+	for i, m := range mapped {
+		encoded, err := json.Marshal(m.request)
+		if err != nil {
+			return nil, err
+		}
+		fingerprint, err := hostedMeterFingerprintOf([]byte(http.MethodPost), []byte(r.URL.EscapedPath()), []byte("authzen-evaluation"), encoded)
+		if err != nil {
+			return nil, err
+		}
+		id := base
+		if plural {
+			if id, err = base.entry(i); err != nil {
+				return nil, err
+			}
+		}
+		events = append(events, hostedBatchEvent{id: id, fingerprint: fingerprint})
+	}
+	return events, nil
+}
 
 // decideOutcome is the part of the legacy response this adapter reads.
 type decideOutcome struct {

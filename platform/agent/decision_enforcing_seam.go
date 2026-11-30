@@ -396,10 +396,12 @@ type anchoredCall struct {
 	// emptyContent says the content is empty, so a content detector's answer is
 	// determined without running it (see anchoredRequest).
 	emptyContent bool
-	// pep is the profile this request is judged against, always from
-	// pepHandshakeResolution.requestProfile: the admitted handshake's, or nil
-	// for a caller that presented none, which is judged against the plane's
-	// registered profile.
+	// pep is the profile this request is judged against: from
+	// pepHandshakeResolution.requestProfile on a route that reads a handshake
+	// (the admitted handshake's, or nil for a caller that presented none, which
+	// is judged against the plane's registered profile), or the route's own
+	// derived profile on a route that discharges a redaction itself
+	// (/api/request, proxyRequestPEPProfile, #4718).
 	pep *contract.PEPProfile
 	// facts are attributes the seam's own reader of the request states
 	// (anchoredenforcer.Call.Facts). No agent seam states any: each hands the
@@ -546,10 +548,12 @@ type requestPassInput struct {
 	// observation is the pass's detector facts; nil when the shared engine
 	// evaluated nothing, and then every detector is ABSENT.
 	observation *sharedpolicy.Observation
-	// pep is the profile this request is judged against, always from
-	// pepHandshakeResolution.requestProfile: the admitted handshake's, or nil
-	// for a caller that presented none, which is judged against the plane's
-	// registered profile.
+	// pep is the profile this request is judged against: from
+	// pepHandshakeResolution.requestProfile on a route that reads a handshake
+	// (the admitted handshake's, or nil for a caller that presented none, which
+	// is judged against the plane's registered profile), or the route's own
+	// derived profile on a route that discharges a redaction itself
+	// (/api/request, proxyRequestPEPProfile, #4718).
 	pep *contract.PEPProfile
 	// validatorRedactions names the pre-seam checksum validators that require
 	// this request's content redacted: a critical identifier no shipped control
@@ -1121,6 +1125,45 @@ var requestPassWires = map[legacycompile.EnforcementScope]string{
 	mcpRequestSeamScope:       mcpConnectorRouteWire,
 }
 
+// requestPassRedactsInLine names each legacy-shaped request pass that
+// DISCHARGES a request-phase redaction itself, in line, rather than telling a
+// caller to (#4718): /api/request masks the prompt and forwards the masked
+// text (dischargeProxyRequestRedaction). staticPolicyResult renders such a
+// redaction as RequiresRedaction for the handler to discharge, never as a
+// refusal. Each entry's pass is decided against a profile that supports
+// field_redact@1 (proxyRequestPEPProfile), and
+// TestEveryInLineRedactingPassIsDecidedAsAbleToRedact holds the two together,
+// so the handler and the profile the engine composes against cannot say
+// different things. The MCP connector routes are NOT here: their plane
+// registers field_redact for check-input, and they run the statement
+// themselves, so they still refuse.
+var requestPassRedactsInLine = map[legacycompile.EnforcementScope]bool{
+	proxyRequestSeamScope: true,
+}
+
+// readableRedactionRefusal is the sentence a refusal of a redaction carries
+// after its machine reason, for a reader who is not an engineer (#4718): that a
+// redaction was required, that this route could not apply it, and the call
+// that performs it. Empty for any other obligation.
+func readableRedactionRefusal(o DecisionObligation, wire string) string {
+	if o.Type != ObligationRedactPII {
+		return ""
+	}
+	return ". " + redactionRequiredSentence(wire, "")
+}
+
+// redactionRequiredSentence is the plain statement of a redaction refusal:
+// what was required, that this route could not apply it, and the call that
+// applies it (requestRedactionEndpoint). why, when set, says in a few words
+// why it could not be applied.
+func redactionRequiredSentence(wire, why string) string {
+	s := "A redaction of sensitive data in the request was required, and " + wire + " could not apply it"
+	if why != "" {
+		s += " (" + why + ")"
+	}
+	return s + ". Send the text to POST " + requestRedactionEndpoint + ", which returns it with the sensitive values masked, and send the masked text instead"
+}
+
 // wireTellsRequestRedaction reports whether a scope's wire can instruct its
 // caller to redact the request - the pre-check's requires_redaction.
 //
@@ -1167,7 +1210,8 @@ func wireTellsRequestRedaction(scope legacycompile.EnforcementScope) bool {
 // REFUSES the request rather than letting it proceed with nobody told to
 // discharge it (ADR-065 invariant 8). The refusal withholds the instruction too.
 func (d requestPassEnforcement) staticPolicyResult(scope legacycompile.EnforcementScope) (*StaticPolicyResult, string) {
-	wire, tellsRequestRedaction := requestPassWires[scope], wireTellsRequestRedaction(scope)
+	wire := requestPassWires[scope]
+	tellsRequestRedaction := wireTellsRequestRedaction(scope) || requestPassRedactsInLine[scope]
 	result := &StaticPolicyResult{Blocked: d.verdict == VerdictDeny, TriggeredPolicies: d.evaluatedPolicies}
 	if result.Blocked {
 		result.Reason = strings.Join(d.reasons, "; ")
@@ -1185,8 +1229,8 @@ func (d requestPassEnforcement) staticPolicyResult(scope legacycompile.Enforceme
 		return &StaticPolicyResult{
 			Blocked:           true,
 			TriggeredPolicies: d.evaluatedPolicies,
-			Reason: fmt.Sprintf("%s: the %s obligation (%s) is fulfilled on %s phase, and %s cannot tell its caller to discharge it",
-				contract.ReasonUnsupportedObligation, o.Type, o.Detail, phase, wire),
+			Reason: fmt.Sprintf("%s: the %s obligation (%s) is fulfilled on %s phase, and %s cannot tell its caller to discharge it%s",
+				contract.ReasonUnsupportedObligation, o.Type, o.Detail, phase, wire, readableRedactionRefusal(o, wire)),
 		}, string(contract.ReasonUnsupportedObligation)
 	}
 	return result, d.reasonCode

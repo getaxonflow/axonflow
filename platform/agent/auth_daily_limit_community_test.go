@@ -24,7 +24,7 @@ import (
 
 func TestDailyLimitForTier_CommunityAlwaysFallsBackToEnv(t *testing.T) {
 	t.Setenv("COMMUNITY_SAAS_DAILY_LIMIT", "1234")
-	for _, tier := range []string{"", "Free", "Pro", "Premium", "Evaluation", "Professional", "unknown"} {
+	for _, tier := range []string{"", "Free", "HostedStarter", "Premium", "Evaluation", "Professional", "unknown"} {
 		got := dailyLimitForTier(tier)
 		if got != 1234 {
 			t.Errorf("dailyLimitForTier(%q) = %d, want 1234 "+
@@ -42,7 +42,7 @@ func TestDailyLimitForTier_DefaultWithoutEnv(t *testing.T) {
 	if got := dailyLimitForTier(""); got != 500 {
 		t.Errorf("dailyLimitForTier(\"\") with env unset => %d, want 500 (envFallbackDefault)", got)
 	}
-	if got := dailyLimitForTier("Pro"); got != 500 {
+	if got := dailyLimitForTier("HostedStarter"); got != 500 {
 		t.Errorf("dailyLimitForTier(\"Pro\") with env unset => %d, want 500", got)
 	}
 }
@@ -69,7 +69,7 @@ func TestDailyLimitForTenant_NonEmptyTierStillEnvInCommunity(t *testing.T) {
 	// the env-var path even when EffectiveTier is set. This pins the
 	// community semantics + covers the typed-tier dispatch branch.
 	t.Setenv("COMMUNITY_SAAS_DAILY_LIMIT", "777")
-	c := &Client{EffectiveTier: "Pro"}
+	c := &Client{EffectiveTier: "HostedStarter"}
 	if got := dailyLimitForTenant(c); got != 777 {
 		t.Errorf("client with EffectiveTier=Pro + env=777 => %d, "+
 			"want 777 (community build's GetTierLimits returns -1)", got)

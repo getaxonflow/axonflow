@@ -398,10 +398,10 @@ func TestGatewayPreCheckWritesEngineSubjectTypeAndBundleOnTheAuditRow(t *testing
 // rendered moves these cases with it.
 //
 // EVERY WIRE IS JUDGED ON THE SAME INPUT. The pre-check can instruct a
-// redaction of the request and /api/request and the OpenAI-compatible route
-// cannot, so the identical decision must be approved with the instruction on
-// one and REFUSED on the others; a projection that ignored its wire would pass
-// one of them.
+// redaction of the request, /api/request discharges it in line (#4718) and the
+// OpenAI-compatible route can do neither, so the identical decision must be
+// approved with the redaction on the first two and REFUSED on the third; a
+// projection that ignored its wire would pass one of them.
 func TestTheRequestPassProjectionTellsOnlyWhatItsWireCarries(t *testing.T) {
 	redaction := func(target string) DecisionObligation {
 		return redactObligationFor(contract.Obligation{Type: contract.ObFieldRedact, Target: target, Mandatory: true, SchemaVersion: 1, SourcePolicy: "org:pii"}, gatewayRequestSeamScope)
@@ -422,17 +422,26 @@ func TestTheRequestPassProjectionTellsOnlyWhatItsWireCarries(t *testing.T) {
 		in := allow
 		in.obligations = []DecisionObligation{redaction(legacycompile.DefaultContentTarget)}
 
-		told, code := in.staticPolicyResult(gatewayRequestSeamScope)
-		if told.Blocked || !told.RequiresRedaction || code != "permitted" {
-			t.Fatalf("the pre-check: blocked=%v requires_redaction=%v code=%q; want an approval that instructs the redaction", told.Blocked, told.RequiresRedaction, code)
+		for _, scope := range []legacycompile.EnforcementScope{gatewayRequestSeamScope, proxyRequestSeamScope} {
+			told, code := in.staticPolicyResult(scope)
+			if told.Blocked || !told.RequiresRedaction || code != "permitted" {
+				t.Fatalf("%s: blocked=%v requires_redaction=%v code=%q; want an approval carrying the redaction", scope, told.Blocked, told.RequiresRedaction, code)
+			}
 		}
-		for scope, wire := range map[legacycompile.EnforcementScope]string{proxyRequestSeamScope: proxyRequestWire, openaiCompatibleSeamScope: openaiCompatibleWire} {
+		for scope, wire := range map[legacycompile.EnforcementScope]string{openaiCompatibleSeamScope: openaiCompatibleWire} {
 			refused, code := in.staticPolicyResult(scope)
 			if !refused.Blocked || refused.RequiresRedaction || code != string(contract.ReasonUnsupportedObligation) {
 				t.Fatalf("%s: blocked=%v requires_redaction=%v code=%q; a wire that cannot tell the redaction must refuse the request", scope, refused.Blocked, refused.RequiresRedaction, code)
 			}
-			if !strings.Contains(refused.Reason, wire) {
-				t.Fatalf("%s: reason %q does not name the wire that could not carry the obligation", scope, refused.Reason)
+			if !strings.HasPrefix(refused.Reason, string(contract.ReasonUnsupportedObligation)+":") || !strings.Contains(refused.Reason, wire) {
+				t.Fatalf("%s: reason %q does not lead with the wire code and name the wire that could not carry the obligation", scope, refused.Reason)
+			}
+			// #4718: the refusal also says, in words, that a redaction was
+			// required, that this route could not apply it, and the call that does.
+			for _, words := range []string{"A redaction of sensitive data in the request was required", "could not apply it", "POST " + requestRedactionEndpoint} {
+				if !strings.Contains(refused.Reason, words) {
+					t.Fatalf("%s: reason %q does not say %q", scope, refused.Reason, words)
+				}
 			}
 		}
 	})

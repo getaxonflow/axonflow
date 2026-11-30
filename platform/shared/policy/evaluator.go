@@ -290,7 +290,7 @@ func (e *PatternEvaluator) getValidator(policy *CompiledPolicy) ValidatorFunc {
 	// The in-memory fallback. DB-loaded policies arrive with Validator already
 	// set by the loader, which resolves it through the same ValidatorFor, so
 	// the two paths cannot disagree about which validator gates a row.
-	return ValidatorFor(policy.PolicyID, policy.Category)
+	return ValidatorForRow(policy.PolicyID, policy.Category, policy.Tier, policy.TenantID)
 }
 
 // DefaultContextWindow is the number of characters taken either side of a match

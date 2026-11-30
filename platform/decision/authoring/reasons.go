@@ -299,6 +299,7 @@ var declaredChecks = []CheckDeclaration{
 	{pdp.RuleOrgPolicyPiercesSystem, SeverityReject, "Break-glass piercing is declared by the authority that owns the constraint, and an organization root cannot declare it.", true},
 	{pdp.RuleMalformedCondition, SeverityReject, "A condition, obligation or authority is structurally malformed.", true},
 	{pdp.RuleDuplicatePolicyID, SeverityReject, "A policy identifier appears more than once, so \"which policy decided this\" would be ambiguous.", true},
+	{pdp.RuleObligationSourceNotItsPolicy, SeverityReject, "An obligation names another policy as its source. The source of an obligation is the policy that attaches it, so copy the policy with its own identifier on every obligation it carries.", true},
 	{pdp.RuleRootMismatch, SeverityReject, "A policy declares a different authority root from the document that carries it.", true},
 	{pdp.RulePoolNotInteractive, SeverityReject, "Every eligible group of this approval resolves in a realm where no person can answer, so the challenge could only expire.", true},
 	{pdp.RuleAbsenceNotHandled, SeverityReject, "A condition over an optional attribute must say what absence means, and absence of caller-supplied data is always unknown.", true},

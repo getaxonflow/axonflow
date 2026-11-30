@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"axonflow/platform/agent/license"
 	sharedidentity "axonflow/platform/shared/identity"
 	logutil "axonflow/platform/shared/logger"
 	"axonflow/platform/shared/policypath"
@@ -180,26 +181,53 @@ func enforceMCPSessionLimits(w http.ResponseWriter, req *jsonRPCRequest, session
 	// key a Community SaaS tenant shares with its client id. So the count
 	// is read, as the REST path reads it, not taken a second time: before
 	// #4261 every such call counted twice and a Free tenant (25/min) was
-	// refused at about its 13th call. A cached MCP-protocol session skips
-	// Authenticate, so for it this check both counts the call and checks
-	// the tier's limit.
+	// refused at about its 13th call. Since #4770 a request on a cached
+	// MCP-protocol session is re-authenticated too, so its view is marked
+	// the same way and the count is read; the counting branch below is for a
+	// session value no request authenticated.
 	perMinute := minuteLimitForTier(session.tier)
-	var overMinute bool
-	countField := "n/a" // the counting path reads no count
-	if session.authenticatedThisRequest {
-		count := rateLimitCount(session.tenantID)
-		countField = fmt.Sprint(count)
-		overMinute = count > perMinute
+	// A connector session's organization budget is its own key, counted
+	// here at tools/call across all the tenant's tokens, and answered in the
+	// connector's own shape (master R3 round 2 on #4879). Its own key, not
+	// the tenant key the Basic path counts before bcrypt, so no
+	// unauthenticated attempt can spend it. initialize and tools/list are not
+	// counted here; the per-token ceiling bounds them.
+	if connectorGrantOf(session) != "" {
+		if checkRateLimitRedis(context.Background(), connectorTenantMinuteKey(session.tenantID), perMinute) != nil {
+			log.Printf("[CSAAS-RL] connector per_minute_tier tenant=%s tier=%s limit=%d/min",
+				logutil.Sanitize(session.tenantID), session.tier, perMinute)
+			writeConnectorMinuteLimit(w, req.ID, perMinute)
+			return LimitTypePerMinute
+		}
 	} else {
-		overMinute = checkRateLimitRedis(context.Background(), session.tenantID, perMinute) != nil
-	}
-	if overMinute {
-		log.Printf("[CSAAS-RL] per_minute_tier tenant=%s tier=%s count=%s limit=%d/min",
-			logutil.Sanitize(session.tenantID), session.tier, countField, perMinute)
-		writeMinuteRateLimitErrorJSONRPC(w, req.ID, session.tenantID, session.tier, perMinute, 60)
-		return LimitTypePerMinute
+		var overMinute bool
+		countField := "n/a" // the counting path reads no count
+		if session.authenticatedThisRequest {
+			count := rateLimitCount(session.tenantID)
+			countField = fmt.Sprint(count)
+			overMinute = count > perMinute
+		} else {
+			overMinute = checkRateLimitRedis(context.Background(), session.tenantID, perMinute) != nil
+		}
+		if overMinute {
+			log.Printf("[CSAAS-RL] per_minute_tier tenant=%s tier=%s count=%s limit=%d/min",
+				logutil.Sanitize(session.tenantID), session.tier, countField, perMinute)
+			writeMinuteRateLimitErrorJSONRPC(w, req.ID, session.tenantID, session.tier, perMinute, 60)
+			return LimitTypePerMinute
+		}
 	}
 	if session.client != nil && session.client.HostedPaid {
+		return ""
+	}
+	// A connector call the connector's own meter governs (the Hosted gate
+	// applies, so its trial or Hosted Starter allowance runs) is not also
+	// answered by the generic daily quota, which counts every request and
+	// fired first at the trial's own size with the wrong limit (#4874). When
+	// the gate does not apply (gate off, or a tenant outside the cohort) the
+	// connector meter does not run, and the daily quota stays the bound
+	// (master R3 on #4879). The per-minute limit above applies either way: the
+	// connector's bearer path counts the tenant's key as Basic does.
+	if session.connectorMetered {
 		return ""
 	}
 
@@ -279,7 +307,10 @@ func NewReverseProxyHandler(config ProxyConfig) (*ReverseProxyHandler, error) {
 
 // createReverseProxy creates a configured httputil.ReverseProxy for a target URL
 func createReverseProxy(target *url.URL, serviceName string) *httputil.ReverseProxy {
-	proxy := &httputil.ReverseProxy{}
+	// The transport marks an execution route's Hosted reservation forwarded
+	// unless the dial failed (#4835); its base is the default transport, as
+	// a ReverseProxy with no Transport uses.
+	proxy := &httputil.ReverseProxy{Transport: hostedForwardMarkingTransport{}}
 
 	// Rewrite runs after hop-by-hop and caller-supplied forwarding headers are
 	// removed, so the internal service token cannot be stripped through a
@@ -599,6 +630,22 @@ func stripClientAssertedProxyHeaders(r *http.Request) {
 	}
 }
 
+// stampEffectiveTierHeader replaces any client-sent effective-tier header
+// with the agent's own resolution of the caller's tier, or removes it for a
+// caller with none (self-hosted). The value for Hosted Starter is the legacy
+// "Pro" for one minor (license.EffectiveTierHeaderValue, #4821 PR-2).
+func stampEffectiveTierHeader(r *http.Request, client *Client) {
+	r.Header.Del(license.EffectiveTierHeader)
+	if client != nil && client.EffectiveTier != "" {
+		r.Header.Set(license.EffectiveTierHeader, license.EffectiveTierHeaderValue(license.Tier(client.EffectiveTier)))
+	}
+}
+
+// proxyAuthenticate is the authentication proxyAuthMiddleware runs. It is
+// Authenticate; a test replaces it to drive the rest of the middleware (the
+// effective-tier stamp, #4821 PR-2) with a given caller.
+var proxyAuthenticate = Authenticate
+
 func proxyAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// CORS preflight is TERMINATED here, never forwarded (#3092). See
@@ -614,7 +661,7 @@ func proxyAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		// Use unified Authenticate() for all deployment modes.
 		// This fixes a latent bug: proxyAuthMiddleware previously had no
 		// isCommunitySaasMode() branch — community-saas users couldn't use proxy routes.
-		auth, authErr := Authenticate(r, nil)
+		auth, authErr := proxyAuthenticate(r, nil)
 		if authErr != nil {
 			if authErr.Code == "hosted_payment_required" {
 				writeHostedPaymentRequired(w, authErr.CheckoutURL, authErr.TenantID)
@@ -622,6 +669,9 @@ func proxyAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			}
 			if authErr.Code == "hosted_monthly_limit_reached" {
 				writeHostedMonthlyLimitReached(w)
+				return
+			}
+			if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -633,6 +683,16 @@ func proxyAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 			_, _ = w.Write(errBody)
 			return
 		}
+
+		// #4835: an execution route (process, plan generate/execute/resume,
+		// workflow execute, provider test) had its Hosted event reserved in
+		// Authenticate. Guard the writer so a 5xx written before any byte
+		// left (a dial failure answered 502 by the proxy's ErrorHandler, an
+		// unconfigured orchestrator) releases it, and carry the reservation in
+		// the context to the proxy transport, which marks it forwarded once
+		// the connection is made.
+		w, r, releaseReservation := guardHostedReservation(w, r, auth.Client)
+		defer releaseReservation()
 
 		// Populate telemetry identity container BEFORE the daily-cap
 		// check so the outer telemetry middleware records 429 events
@@ -763,18 +823,16 @@ func proxyAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		// V1.1: forward the per-tenant SaaS Plugin tier to the
-		// orchestrator. The agent has already resolved Free / Pro /
-		// Premium from the X-License-Token DB lookup (auth.go); the
+		// orchestrator. The agent has already resolved it in auth.go (Free,
+		// or the paid rung of an active Hosted Starter subscription; the
+		// Plugin Pro licence token is retired, #4821); the
 		// orchestrator's tier-gated endpoints (decisions_list_handler.go,
 		// future V1.2 readers) read this header to apply the right cap.
 		// Self-hosted callers leave EffectiveTier empty — the
 		// orchestrator falls back to the deployment-wide license tier.
 		// Always strip any inbound value first so a malicious caller
 		// can't set their own tier on the bare-orchestrator entry path.
-		r.Header.Del("X-Axonflow-Effective-Tier")
-		if auth.Client != nil && auth.Client.EffectiveTier != "" {
-			r.Header.Set("X-Axonflow-Effective-Tier", auth.Client.EffectiveTier)
-		}
+		stampEffectiveTierHeader(r, auth.Client)
 
 		// (Telemetry identity is populated earlier — before the
 		// daily-cap check — so 429 responses are recorded too. See

@@ -898,9 +898,11 @@ func TestEachRequestPassBuildsTheEngineForItsOwnScope(t *testing.T) {
 // cannot see a declaration go missing: the two sides move together, which is
 // exactly how a dropped delivery survived a mutant. So the expectation here is
 // computed by asking the projection what the wire carries - the pre-check turns
-// a request-phase redact_pii into requires_redaction, /api/request and the
-// OpenAI-compatible route refuse it - and the seam list must agree with that
-// answer.
+// a request-phase redact_pii into requires_redaction for its caller,
+// /api/request hands it to its own handler, which masks the prompt in line
+// (#4718), and the OpenAI-compatible route refuses it - and the seam list must
+// agree with that answer: only a wire that hands the redaction to a CALLER
+// declares the delivery.
 func TestEachRequestWireDeclaresWhatItsProjectionCarries(t *testing.T) {
 	redaction := requestPassEnforcement{
 		engine: decisionEngineAnchored, verdict: VerdictAllow, reasonCode: "permitted",
@@ -914,19 +916,24 @@ func TestEachRequestWireDeclaresWhatItsProjectionCarries(t *testing.T) {
 	for _, w := range []struct {
 		scope legacycompile.EnforcementScope
 		tells bool
+		// inLine: the route discharges the redaction itself (#4718).
+		inLine bool
 	}{
-		{gatewayRequestSeamScope, true},
-		{proxyRequestSeamScope, false},
-		{openaiCompatibleSeamScope, false},
+		{gatewayRequestSeamScope, true, false},
+		{proxyRequestSeamScope, false, true},
+		{openaiCompatibleSeamScope, false, false},
 	} {
 		t.Run(w.scope.String(), func(t *testing.T) {
+			if requestPassRedactsInLine[w.scope] != w.inLine {
+				t.Fatalf("%s: requestPassRedactsInLine says %v; want %v", w.scope, requestPassRedactsInLine[w.scope], w.inLine)
+			}
 			result, _ := redaction.staticPolicyResult(w.scope)
 			carries := result.RequiresRedaction && !result.Blocked
-			if carries != w.tells {
+			if carries != (w.tells || w.inLine) {
 				t.Errorf("%s %s a request redaction to its caller; its wire %s one. A wire that cannot tell a redaction must REFUSE the request, "+
 					"and one that can must instruct it.", w.scope,
 					map[bool]string{true: "CARRIES", false: "does not carry"}[carries],
-					map[bool]string{true: "carries", false: "does not carry"}[w.tells])
+					map[bool]string{true: "carries", false: "does not carry"}[w.tells || w.inLine])
 			}
 			declared := false
 			for _, c := range seamDelivers(w.scope) {

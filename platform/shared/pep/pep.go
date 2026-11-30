@@ -529,6 +529,22 @@ type PendingApproval struct {
 	Plane     string               `json:"plane"`
 	ExpiresAt *time.Time           `json:"expires_at,omitempty"`
 	Retry     PendingApprovalRetry `json:"retry"`
+	// ApproverPools names each policy-pack approver pool on this hold that
+	// admits no reviewer yet (#4722): unbound, its bound group missing, or
+	// unreadable. Omitted when every pool is bound, or the hold names no pack.
+	// It is reported AT HOLD TIME so the caller learns before a reviewer tries.
+	ApproverPools []PendingApproverPool `json:"approver_pools,omitempty"`
+}
+
+// PendingApproverPool is one pack approver pool that admits no reviewer yet.
+type PendingApproverPool struct {
+	PackID    string `json:"pack_id"`
+	PoolGroup string `json:"pool_group"`
+	// Status is unbound, group_missing or unknown.
+	Status string `json:"status"`
+	// Reason is the refusal a review would get: approver_pool_unbound,
+	// approver_pool_group_missing or eligibility_unknown.
+	Reason string `json:"reason"`
 }
 
 // PendingApprovalRetry says how a retry names the approval.

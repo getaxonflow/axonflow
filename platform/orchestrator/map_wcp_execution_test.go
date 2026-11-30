@@ -269,7 +269,8 @@ func TestMAPWCPExecutor_ExecuteWithConfirm_Success(t *testing.T) {
 	planSvc := &planning.Service{}
 
 	executor := NewMAPWCPExecutor(wcpSvc, planSvc)
-	ctx := context.Background()
+	withMAPEngine(t, allowedStepVerdict())
+	ctx := mapSubjectContext()
 
 	plan := &planning.Plan{
 		OrgID:    "org_1",
@@ -323,7 +324,8 @@ func TestMAPWCPExecutor_ExecuteWithConfirm_SingleStep(t *testing.T) {
 	wcpSvc := workflow_control.NewService(mockRepo, nil, nil)
 
 	executor := NewMAPWCPExecutor(wcpSvc, nil)
-	ctx := context.Background()
+	withMAPEngine(t, allowedStepVerdict())
+	ctx := mapSubjectContext()
 
 	plan := &planning.Plan{
 		OrgID:    "org_1",

@@ -97,6 +97,15 @@ var minVersion = map[string]string{
 //
 // Release-train history, newest first:
 //
+//   - the v11.6.0 train recommends OpenClaw 2.11.0, Claude Code 1.15.0,
+//     Cursor 1.11.0 and Codex 1.11.0. Each stops sending the retired Plugin
+//     Pro licence token (X-License-Token) and drops its purchase path. Hosted
+//     ignores that token from 11.6.0 on, so every earlier version keeps
+//     working, and no minimum moves. These four are published BEFORE the
+//     v11.6.0 deploys (they also work against v11.5.x), so no installed
+//     plugin is told to upgrade to a version nobody can install yet. n8n stays at the
+//     published 1.2.1 until 1.3.0 is on npm; move it in the same round.
+//
 //   - the v11.5.0 train reconciles the already-published OpenClaw 2.10.4
 //     release and keeps n8n at the verified public 1.2.1 artifact. The tested
 //     1.3.0 source is deferred because its canonical npm provenance path
@@ -186,10 +195,10 @@ var minVersion = map[string]string{
 //     recommended version a client keeps working but reads the shared-identity
 //     zero-rows fallback until upgraded.
 var recommendedVersion = map[string]string{
-	"openclaw":       "2.10.4",
-	"claude-code":    "1.14.0",
-	"cursor":         "1.10.0",
-	"codex":          "1.10.0",
+	"openclaw":       "2.11.0",
+	"claude-code":    "1.15.0",
+	"cursor":         "1.11.0",
+	"codex":          "1.11.0",
 	"claude-desktop": "0.4.1",
 	"n8n":            "1.2.1",
 	"google-adk":     "1.4.0",

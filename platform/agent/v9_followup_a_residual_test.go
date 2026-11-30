@@ -98,7 +98,7 @@ func TestMCPListRecentDecisions_BasicAuth_UsesClientID(t *testing.T) {
 		tenantID: "tenant-healthcare",
 		clientID: "client-healthcare-demo",
 		orgID:    "org-healthcare",
-		tier:     "Pro",
+		tier:     "HostedStarter",
 	}
 	if _, err := mcpToolListRecentDecisions(session, map[string]interface{}{"limit": float64(5)}); err != nil {
 		t.Fatalf("mcpToolListRecentDecisions: %v", err)

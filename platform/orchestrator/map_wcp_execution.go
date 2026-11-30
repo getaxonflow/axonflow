@@ -9,16 +9,22 @@ import (
 	"fmt"
 	"log"
 
+	"axonflow/platform/agent/hitl/queue"
 	"axonflow/platform/decision/contract"
 	"axonflow/platform/orchestrator/planning"
 	"axonflow/platform/orchestrator/workflow_control"
-	"axonflow/platform/shared/anchoredenforcer"
 )
 
 // MAPWCPExecutor handles MAP plan execution in confirm/step mode using WCP infrastructure.
 type MAPWCPExecutor struct {
 	wcpService  *workflow_control.Service
 	planService *planning.Service
+	// hitl and spendStepHold hold a challenged step on its requirement's
+	// approval row and spend it when the step runs (#4779,
+	// SetRequirementHolds). Nil: a challenge is withheld at the gate and
+	// refused at the run.
+	hitl          HITLApprovalCreator
+	spendStepHold func(context.Context, queue.StepHoldGrantSpend) (queue.GrantOutcome, *queue.Spent, error)
 }
 
 // NewMAPWCPExecutor creates a new executor for WCP-backed MAP execution.
@@ -79,6 +85,7 @@ func (e *MAPWCPExecutor) ExecuteWithConfirm(ctx context.Context, plan *planning.
 		Source:       "map",
 		Metadata: map[string]interface{}{
 			"plan_id":        plan.PlanID,
+			planRequesterKey: planRequesterFrom(ctx),
 			"execution_mode": "confirm",
 			"domain":         plan.Domain,
 			"query":          plan.Query,
@@ -88,23 +95,18 @@ func (e *MAPWCPExecutor) ExecuteWithConfirm(ctx context.Context, plan *planning.
 		return nil, fmt.Errorf("failed to create WCP workflow for confirm mode: %w", err)
 	}
 
-	// Gate the first step with require_approval (confirm mode = every step needs approval)
+	// Gate the first step (confirm mode = every step needs approval). The
+	// multi-agent plane decides it here (#4779, map_plan_step_hold.go): an
+	// allow holds it by the mode's floor, a challenge by its requirement's own
+	// approval row, and anything else withholds it and the plan.
 	firstStep := steps[0]
-	gateType, err := mapStepTypeToWCP(firstStep.Type)
+	gateResp, err := e.gatePlanStep(ctx, plan, workflow, wcpWorkflow.WorkflowID, 0, firstStep, workflowEngine, tenantID, orgID, userID, clientID)
 	if err != nil {
-		return nil, err
-	}
-	requireApproval := workflow_control.GateDecisionRequireApproval
-	gateResp, err := e.wcpService.StepGate(ctx, wcpWorkflow.WorkflowID, mapStepGateID(0, firstStep), &workflow_control.StepGateRequest{
-		StepName: firstStep.Name,
-		StepType: gateType,
-		// The hold is the override: no policy is asked here. The step's parts
-		// are recorded for the approver; the engine decides the step when it
-		// runs (ExecuteSingleStep).
-		StepInput:    mapHeldStepInput(firstStep),
-		GateOverride: &requireApproval,
-	}, tenantID, orgID, userID, clientID)
-	if err != nil {
+		e.abortPlanWorkflow(ctx, wcpWorkflow.WorkflowID, err, tenantID, orgID)
+		var withheld *mapStepWithheldError
+		if errors.As(err, &withheld) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("failed to gate first step: %w", err)
 	}
 
@@ -153,6 +155,7 @@ func (e *MAPWCPExecutor) ExecuteWithStep(ctx context.Context, plan *planning.Pla
 		Source:       "map",
 		Metadata: map[string]interface{}{
 			"plan_id":        plan.PlanID,
+			planRequesterKey: planRequesterFrom(ctx),
 			"execution_mode": "step",
 			"domain":         plan.Domain,
 			"query":          plan.Query,
@@ -162,7 +165,32 @@ func (e *MAPWCPExecutor) ExecuteWithStep(ctx context.Context, plan *planning.Pla
 		return nil, fmt.Errorf("failed to create WCP workflow for step mode: %w", err)
 	}
 
-	// First step is auto-allowed in step mode
+	// First step is auto-allowed in step mode, unless a requirement challenges
+	// it (#4779): it is then held by that requirement's approval row, and the
+	// resume approves and runs it as it does any held step. An allow, a block
+	// or an outage is left to the step's run, as before.
+	firstDecision := decideMapPlanStep(ctx, plan, wcpWorkflow.WorkflowID, 0, steps[0], workflowEngine, planStepExecContext())
+	if firstDecision.result.Action == "require_approval" {
+		gateResp, err := e.gatePlanStep(ctx, plan, workflow, wcpWorkflow.WorkflowID, 0, steps[0], workflowEngine, tenantID, orgID, userID, clientID)
+		if err != nil {
+			e.abortPlanWorkflow(ctx, wcpWorkflow.WorkflowID, err, tenantID, orgID)
+			var withheld *mapStepWithheldError
+			if errors.As(err, &withheld) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("failed to gate first step: %w", err)
+		}
+		return &MAPWCPExecutionResult{
+			PlanID:       plan.PlanID,
+			WorkflowID:   wcpWorkflow.WorkflowID,
+			Status:       "awaiting_approval",
+			CurrentStep:  0,
+			TotalSteps:   totalSteps,
+			StepName:     steps[0].Name,
+			ApprovalInfo: gateResp,
+		}, nil
+	}
+
 	result := &MAPWCPExecutionResult{
 		PlanID:      plan.PlanID,
 		WorkflowID:  wcpWorkflow.WorkflowID,
@@ -180,6 +208,14 @@ func (e *MAPWCPExecutor) ExecuteWithStep(ctx context.Context, plan *planning.Pla
 	}
 
 	return result, nil
+}
+
+// abortPlanWorkflow ends the workflow of a plan whose first gate failed, so no
+// workflow is left running for a plan that does not proceed.
+func (e *MAPWCPExecutor) abortPlanWorkflow(ctx context.Context, workflowID string, cause error, tenantID, orgID string) {
+	if err := e.wcpService.AbortWorkflow(context.WithoutCancel(ctx), workflowID, "the plan's first step was not gated: "+cause.Error(), tenantID, orgID); err != nil {
+		log.Printf("[MAP-WCP] workflow %s of a plan whose first gate failed could not be aborted: %v", workflowID, err)
+	}
 }
 
 // StepExecutionResult contains the result of a single MAP step execution.
@@ -286,14 +322,6 @@ func (e *MAPWCPExecutor) ExecuteSingleStep(ctx context.Context, plan *planning.P
 		}, nil
 	}
 
-	// Build step input
-	input := make(map[string]interface{})
-	if execContext != nil {
-		for k, v := range execContext {
-			input[k] = v
-		}
-	}
-
 	// THE STEP IS DECIDED HERE, over the content it will send (#4249 row
 	// 5666236540). Confirm and step mode hold every step by an override that
 	// asks no policy, so this is the one decision these modes make, and it is
@@ -312,27 +340,28 @@ func (e *MAPWCPExecutor) ExecuteSingleStep(ctx context.Context, plan *planning.P
 	// segment-scoped route rows were dropped on this path alone (#4249 row
 	// 5701303521, R3 round 1 HIGH-1); it now presents what the other plan routes
 	// present for the same caller.
-	stepUser := UserContext{OrgID: plan.OrgID, TenantID: plan.TenantID}
-	if resumer, ok := resumePrincipalFrom(ctx); ok {
-		stepUser.Email, stepUser.Role = resumer.Email, resumer.Role
-	}
-	workflowExec := &WorkflowExecution{
-		ID:          plan.PlanID,
-		Status:      "running",
-		UserContext: stepUser,
-	}
-	decision := mapStepPolicyCheck(ctx, step, StepContent{Input: input, Processor: processor}, workflowExec)
+	//
+	// #4779: the step is decided by the one builder its gate decided it with
+	// (decideMapPlanStep). A challenge runs the step only by spending the
+	// requirement hold its gate wrote, once (spendPlanStepHold); without one it
+	// is refused as before.
+	d := decideMapPlanStep(ctx, plan, planStepWorkflowFrom(ctx), stepIndex, step, engine, execContext)
+	input, workflowExec := d.content.Input, d.execution
+	decision := d.result
 	switch {
-	case decision == nil:
-		decision = mapStepBlocked(anchoredenforcer.CauseEvaluation, "the policy check returned no decision for the step, so it is refused")
-		auditStepModeDecision(ctx, plan, workflow, step, decision)
-		return nil, &mapStepWithheldError{step: step.Name, result: decision}
 	case decision.Action == "require_approval":
-		withheld := *decision
-		withheld.Action, withheld.Allowed, withheld.hold = "block", false, nil
-		withheld.Reason = stepModeApprovalRequiredReason()
-		auditStepModeDecision(ctx, plan, workflow, step, &withheld)
-		return nil, &mapStepWithheldError{step: step.Name, result: &withheld}
+		reviewer, refusal := e.spendPlanStepHold(ctx, plan, stepIndex, step, d)
+		if refusal != "" {
+			withheld := *decision
+			withheld.Action, withheld.Allowed, withheld.hold = "block", false, nil
+			withheld.Reason = refusal
+			auditStepModeDecision(ctx, plan, workflow, step, &withheld)
+			return nil, &mapStepWithheldError{step: step.Name, result: &withheld}
+		}
+		admitted := *decision
+		admitted.Action, admitted.Allowed, admitted.hold = "allow", true, nil
+		admitted.Reason = fmt.Sprintf("%s; approved by %s: the step's approval admitted this run and is spent", decision.Reason, reviewer)
+		decision = &admitted
 	case !decision.Allowed:
 		auditStepModeDecision(ctx, plan, workflow, step, decision)
 		return nil, &mapStepWithheldError{step: step.Name, result: decision}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -1359,7 +1360,14 @@ func (e *PlanningEngine) extractFlightParameters(query string) map[string]interf
 
 	params["max"] = 5 // Always limit results
 
-	log.Printf("[PlanningEngine] Extracted flight params: %+v from query: %s", params, logger.Sanitize(query))
+	// The parameters' NAMES and the query's LENGTH, never their text (#4710):
+	// both are taken from the prompt.
+	names := make([]string, 0, len(params))
+	for k := range params {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	log.Printf("[PlanningEngine] Extracted flight params %v from a query of length %d", names, len(query))
 	return params
 }
 

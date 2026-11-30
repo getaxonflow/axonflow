@@ -355,7 +355,9 @@ func (l *PolicyLoader) compilePolicy(row policyRow) (*CompiledPolicy, error) {
 		Priority:       row.Priority,
 		TenantID:       row.TenantID,
 		SegmentID:      segmentID,
-		Validator:      l.getValidatorForPolicy(row.PolicyID, PolicyCategory(row.Category)),
+		Validator:      l.getValidatorForRow(row.PolicyID, PolicyCategory(row.Category), row.Tier, row.TenantID),
+		// The record pass's expressions, compiled here, once per load (#4726).
+		record: recordExpressionsFor(re),
 	}, nil
 }
 
@@ -370,6 +372,13 @@ func (l *PolicyLoader) compilePolicy(row policyRow) (*CompiledPolicy, error) {
 // full per-policy resolution change (incl. PAN and the two locale phone policies).
 func (l *PolicyLoader) getValidatorForPolicy(policyID string, category PolicyCategory) ValidatorFunc {
 	return ValidatorFor(policyID, category)
+}
+
+// getValidatorForRow is getValidatorForPolicy for a loaded row: an authored
+// row (organization- or tenant-tier and not 'global') is gated by its pattern
+// alone (ValidatorForRow, #4764).
+func (l *PolicyLoader) getValidatorForRow(policyID string, category PolicyCategory, tier, tenantID string) ValidatorFunc {
+	return ValidatorForRow(policyID, category, tier, tenantID)
 }
 
 // filterByPhase filters policies by evaluation phase.

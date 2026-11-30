@@ -12,6 +12,7 @@
 // Usage:
 //
 //	./agent
+//	./agent mask-audit-prompts [--apply --operator <name>]   (#4710; see agent/audit_prompt_masking.go)
 //
 // Environment Variables:
 //
@@ -24,9 +25,14 @@
 package main
 
 import (
+	"os"
+
 	"axonflow/platform/agent"
 )
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == agent.MaskAuditPromptsCommand {
+		os.Exit(agent.RunMaskAuditPromptsCommand(os.Args[2:], os.Stdout, os.Stderr))
+	}
 	agent.Run()
 }

@@ -28,9 +28,8 @@ const (
 	// declares the same constants under `//go:build enterprise`; both
 	// share the same string values so the rendered DB rows / API responses
 	// are identical regardless of which build resolves the symbol.
-	TierFree    Tier = "Free"
-	TierPro     Tier = "Pro"
-	TierPremium Tier = "Premium"
+	TierFree          Tier = "Free"
+	TierHostedStarter Tier = "HostedStarter" // the paid Hosted plan; "Pro" before #4821
 )
 
 // IsPaidTier returns true if the tier is a paid tier (Professional, Enterprise, Plus).

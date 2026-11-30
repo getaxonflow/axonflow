@@ -170,6 +170,14 @@ func validateClientCredentials(ctx context.Context, clientID, clientSecret strin
 // checkRateLimit implements simple in-memory rate limiting
 // Returns error if rate limit exceeded
 func checkRateLimit(clientID string, limitPerMinute int) error {
+	// A limit of zero or less is "no limit" (a client with no RateLimit
+	// configured), in both limiters. Before, this one admitted only the first
+	// request of each window and the Redis one refused every request (master
+	// R3 round 2 on #4879). Hosted limits read from configuration are never
+	// non-positive: positiveMinuteLimit falls back to the default.
+	if limitPerMinute <= 0 {
+		return nil
+	}
 	now := time.Now()
 
 	rateLimitMu.Lock()
@@ -305,6 +313,23 @@ func (e *CommunitySaasAuthError) Error() string { return e.Message }
 //
 // This is the single source of truth for community-saas auth logic.
 func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthError) {
+	// #4766 / ADR-074 decision 3: the public MCP connector's route accepts a
+	// bearer access token and only that. The credential is resolved by its own
+	// hook (Enterprise build; the Community stub never handles a request) and
+	// then passes the SAME entitlement step every Basic credential passes
+	// below, so there is one paid gate, not two. Every other route ignores a
+	// bearer token, so a connector token authenticates nothing but the
+	// connector route.
+	if connector, handled, connErr := resolveConnectorBearer(r); handled {
+		if connErr != nil {
+			return nil, connErr
+		}
+		enqueueActivityUpdate(authDB, connector.tenantID)
+		clientHeader := r.Header.Get("X-Axonflow-Client")
+		return communitySaasEntitlement(r, connector.tenantID, string(license.TierFree), clientHeader,
+			license.DeriveScopeFromClientHeader(clientHeader), positiveMinuteLimit("COMMUNITY_SAAS_MINUTE_LIMIT", 200), connector)
+	}
+
 	cID := extractClientID(r)
 	cSecret := extractClientSecret(r)
 	if cID == "" || cSecret == "" {
@@ -343,7 +368,7 @@ func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthErro
 	// The ceiling here is the Pro-tier maximum (200/min); tier-specific
 	// enforcement (Free=25/min) runs post-auth in enforceCommunitySaasLimits
 	// once the tenant's EffectiveTier is resolved.
-	minuteLimit := getEnvInt("COMMUNITY_SAAS_MINUTE_LIMIT", 200)
+	minuteLimit := positiveMinuteLimit("COMMUNITY_SAAS_MINUTE_LIMIT", 200)
 	if err := checkRateLimitRedis(r.Context(), cID, minuteLimit); err != nil {
 		// Audit log for the per-minute 429. Pre-fix this site returned
 		// the 429 silently (no log emit) — the daily-report's agent-log
@@ -394,77 +419,27 @@ func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthErro
 	clientHeader := r.Header.Get("X-Axonflow-Client")
 	scope := license.DeriveScopeFromClientHeader(clientHeader)
 
-	// Per-tenant effective tier per ADR-049 §3 + ADR-050 §9. Default is
-	// the SaaS Plugin Free baseline (applied when no X-License-Token is
-	// present). A valid token + matching plugin_user_licenses row
-	// promotes the request to the row's tier (today: Pro). Token
-	// validation runs first (signature, aud accept-list, scope); the
-	// DB lookup runs only after the token is otherwise valid so we
-	// don't burn a query per malformed-token request.
+	// Every community-saas credential starts at the SaaS Free baseline; an
+	// active Hosted Starter subscription promotes it in
+	// communitySaasEntitlement. The retired Plugin Pro licence token
+	// (X-License-Token) earns nothing and is not read here (#4821): the
+	// retiredLicenseTokenNotice middleware strips it and answers a notice.
 	effectiveTier := string(license.TierFree)
 
-	// ADR-050 §3 + §4: when the caller presents a license token, validate it
-	// against the SaaS Plugin path's accept list and check that the token's
-	// aud.scope satisfies the request scope derived above. Cross-quadrant
-	// misuse (e.g. self_hosted token sent as X-License-Token, or plugin-scope
-	// token paired with an SDK client header) is rejected here.
-	if licenseToken := r.Header.Get("X-License-Token"); licenseToken != "" {
-		payload, err := license.ParseAndVerifyServiceToken(licenseToken)
-		if err != nil {
-			log.Printf("[AUTH] X-License-Token parse/verify failed for tenant %s: %v",
-				logutil.Sanitize(cID), err)
-			return nil, &CommunitySaasAuthError{
-				StatusCode: http.StatusUnauthorized,
-				Message:    "invalid_license_token: " + err.Error(),
-			}
-		}
-		if !license.IsSaaSPluginPathAud(payload.Aud) {
-			log.Printf("[AUTH] cross-quadrant token rejected for tenant %s: aud=%q",
-				logutil.Sanitize(cID), payload.Aud)
-			return nil, &CommunitySaasAuthError{
-				StatusCode: http.StatusUnauthorized,
-				Message:    fmt.Sprintf("cross_quadrant_token: aud %q not accepted on SaaS plugin path", payload.Aud),
-			}
-		}
-		if !payload.HasScope(scope) {
-			log.Printf("[AUTH] scope mismatch for tenant %s: token aud=%q, request scope=%q (client=%q)",
-				logutil.Sanitize(cID), payload.Aud, scope, logutil.Sanitize(clientHeader))
-			return nil, &CommunitySaasAuthError{
-				StatusCode: http.StatusUnauthorized,
-				Message:    fmt.Sprintf("scope_mismatch: token aud %q does not grant scope %q (client %q)", payload.Aud, scope, clientHeader),
-			}
-		}
+	return communitySaasEntitlement(r, cID, effectiveTier, clientHeader, scope, minuteLimit, nil)
+}
 
-		// The token's tenant_id MUST match the auth-resolved tenant. A
-		// buyer presenting their token from another tenant is a forgery
-		// / token-leak scenario.
-		if payload.TenantID != cID {
-			log.Printf("[AUTH] license token tenant mismatch: token=%s auth=%s",
-				logutil.Sanitize(payload.TenantID), logutil.Sanitize(cID))
-			return nil, &CommunitySaasAuthError{
-				StatusCode: http.StatusForbidden,
-				Message:    "license_tenant_mismatch: token tenant_id does not match authenticated tenant",
-			}
-		}
-
-		// Per-request DB lookup so revocation is effective within ~60s
-		// of a chargeback or dispute (ADR-049 §2). The row carries the
-		// canonical tier — the token's tier claim is informational
-		// only. This is the work that used to live in
-		// `plugin_claim_middleware.go`; it folds inline here per
-		// ADR-049 §3 / ADR-050 §9 so per-tenant tier resolution stays
-		// in the single auth path.
-		rowTier, lookupErr := lookupActivePluginLicenseTier(r.Context(), authDB, payload.JTI, cID)
-		if lookupErr != nil {
-			authErr := mapPluginLicenseLookupError(lookupErr, payload.JTI)
-			log.Printf("[AUTH] plugin_user_licenses lookup failed for jti=%s: %v",
-				logutil.Sanitize(payload.JTI), lookupErr)
-			return nil, authErr
-		}
-		effectiveTier = string(rowTier)
-	}
-
+// communitySaasEntitlement is the entitlement step every community-saas
+// credential passes once it has resolved to a tenant: the Hosted paid gate,
+// the tier promotion a paid subscription earns, the metered-path reservation,
+// and the Client the rest of the request sees (OrgID = TenantID = ClientID =
+// the tenant). A Basic credential and a connector bearer token reach it the
+// same way (#4766), so neither can skip it.
+func communitySaasEntitlement(r *http.Request, cID, effectiveTier, clientHeader, scope string,
+	minuteLimit int, connector *connectorCredential) (*Client, *CommunitySaasAuthError) {
 	hostedPaidFirst := false
+	var reservation *hostedEventReservation
+	var handlerMeter *hostedHandlerMeter
 	if isHostedGovernanceRequest(r) {
 		paidGateApplies, gateErr := hostedPaidGateAppliesToTenant(r.Context(), authDB, cID)
 		if gateErr != nil {
@@ -487,42 +462,70 @@ func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthErro
 				Message:    "Hosted entitlement verification is temporarily unavailable.",
 			}
 		}
-		if paidGateApplies && !paid {
+		// #4766: a connector credential for an unpaid tenant is admitted on
+		// the connector route by an active connector trial, and by nothing
+		// else. The trial is not payment: it earns no Pro promotion and no
+		// metered-path reservation here (the connector meters its own calls
+		// at tools/call), and a Basic credential never reads it.
+		connectorTrial := false
+		if paidGateApplies && !paid && connector != nil {
+			_, active, trialErr := connectorTrialAllowance(r.Context(), authDB, cID)
+			if trialErr != nil {
+				log.Printf("[CSAAS-BILLING] connector trial lookup failed for tenant %s: %v", logutil.Sanitize(cID), trialErr)
+				return nil, &CommunitySaasAuthError{StatusCode: http.StatusServiceUnavailable, Code: "hosted_entitlement_unavailable",
+					Message: "Hosted entitlement verification is temporarily unavailable."}
+			}
+			connectorTrial = active
+		}
+		if paidGateApplies && !paid && !connectorTrial {
 			return nil, hostedPaymentRequiredError(cID)
 		}
-		hostedPaidFirst = paidGateApplies
+		hostedPaidFirst = paidGateApplies && paid
 		// Subscription customers need no emailed license token. The database
 		// entitlement is bound to the Basic credential's tenant identity.
-		if paidGateApplies && effectiveTier == string(license.TierFree) {
-			effectiveTier = string(license.TierPro)
+		if paidGateApplies && paid && effectiveTier == string(license.TierFree) {
+			effectiveTier = string(license.TierHostedStarter)
 		}
-		if paidGateApplies && isMeteredHostedGovernancePath(r.URL.Path) {
+		if paidGateApplies && paid && isMeteredHostedGovernanceRequest(r) {
 			burstLimit := minuteLimitForTier(effectiveTier)
 			fingerprint, fingerprintErr := hostedRequestFingerprint(r, nil)
 			if fingerprintErr != nil {
 				return nil, &CommunitySaasAuthError{StatusCode: http.StatusRequestEntityTooLarge, Code: "hosted_meter_unavailable", Message: "Hosted request could not be safely metered."}
 			}
-			allowed, reserveErr := reserveHostedGovernanceEventWithBurst(r.Context(), authDB, cID, hostedEventID(r), fingerprint, hostedMonthlyAllowance(), int64(burstLimit))
-			if reserveErr != nil {
-				if errors.Is(reserveErr, errHostedEventIDConflict) {
-					return nil, &CommunitySaasAuthError{StatusCode: http.StatusConflict, Code: "hosted_event_id_conflict", Message: "This hosted event ID was already used for a different governance request."}
-				}
-				if errors.Is(reserveErr, errHostedMinuteLimitReached) {
-					log.Printf("[CSAAS-RL] hosted_per_minute tenant=%s limit=%d/min", logutil.Sanitize(cID), burstLimit)
-					return nil, &CommunitySaasAuthError{StatusCode: http.StatusTooManyRequests, Code: "hosted_per_minute_limit_reached", Message: "Hosted per-minute governance limit reached. Try again shortly.", RetryAfter: "60", Limit: burstLimit}
-				}
+			eventID, eventIDErr := hostedEventID(r)
+			if eventIDErr != nil {
 				return nil, &CommunitySaasAuthError{StatusCode: http.StatusServiceUnavailable, Code: "hosted_meter_unavailable", Message: "Hosted usage metering is temporarily unavailable."}
 			}
-			if !allowed {
-				return nil, &CommunitySaasAuthError{StatusCode: http.StatusTooManyRequests, Code: "hosted_monthly_limit_reached", Message: "Monthly hosted governance allowance reached. Usage resets next month. Contact AxonFlow for a paid Enterprise PoC if this workload needs a higher limit."}
+			replayPolicy := hostedReplayPolicyForRequest(r)
+			allowed, reserveErr := reserveHostedGovernanceEventWithBurst(r.Context(), authDB, cID, eventID, fingerprint, hostedMonthlyAllowance(), int64(burstLimit), replayPolicy)
+			if reserveErr != nil {
+				return nil, hostedReservationRefusal(reserveErr, cID, burstLimit)
 			}
+			if allowed && replayPolicy == hostedReplayRefused {
+				// A route that runs work always reserves a NEW row when it
+				// admits (its replays are refused), so the handler can
+				// release it if it refuses before the work runs.
+				reservation = &hostedEventReservation{db: authDB, tenantID: cID, eventID: eventID.current}
+			}
+			if !allowed {
+				return nil, hostedMonthlyLimitRefusal()
+			}
+		}
+		// #4835 PR-B: a handler_metered route (AuthZEN) reserves its own
+		// events, one per evaluation, so authentication reserves nothing and
+		// hands the handler the same decision it would have metered on.
+		if paidGateApplies && paid && hostedMeterClassFor(r.Method, r.URL.Path).handlerMetered() {
+			handlerMeter = &hostedHandlerMeter{db: authDB, tenantID: cID,
+				limit: hostedMonthlyAllowance(), minuteLimit: int64(minuteLimitForTier(effectiveTier))}
 		}
 	}
 
-	return &Client{
-		ID:       cID,
-		ClientID: cID, // v9 ADR-052: ClientID = credential identity (== Basic Auth username)
-		Name:     "Community-SaaS",
+	client := &Client{
+		hostedReservation:  reservation,
+		hostedHandlerMeter: handlerMeter,
+		ID:                 cID,
+		ClientID:           cID, // v9 ADR-052: ClientID = credential identity (== Basic Auth username)
+		Name:               "Community-SaaS",
 		// v9 ADR-052 §"Community-SaaS": OrgID = customer/account/RLS identity =
 		// per-customer cs_<uuid> (== ClientID == Basic Auth username). Pre-Phase-6
 		// this stamped the shared constant "community-saas", which collapsed every
@@ -540,7 +543,14 @@ func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthErro
 		Scope:         scope,
 		EffectiveTier: effectiveTier,
 		HostedPaid:    hostedPaidFirst,
-	}, nil
+	}
+	if connector != nil {
+		client.Name = "Community-SaaS Connector"
+		client.ConnectorGrantID = connector.grantID
+		client.ConnectorClientFamily = connector.clientFamily
+		client.ConnectorMemberEmail = connector.memberEmail
+	}
+	return client, nil
 }
 
 // =============================================================================
@@ -694,6 +704,9 @@ func apiAuthMiddleware(next http.Handler) http.Handler {
 				writeHostedMonthlyLimitReached(w)
 				return
 			}
+			if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
+				return
+			}
 			if authErr.RetryAfter != "" {
 				w.Header().Set("Retry-After", authErr.RetryAfter)
 			}
@@ -771,7 +784,22 @@ func apiAuthMiddleware(next http.Handler) http.Handler {
 		r.Header.Set("X-Org-ID", orgID)
 		r.Header.Set("X-Client-ID", clientID)
 
-		next.ServeHTTP(w, r.WithContext(ctx))
+		// #4835: an execution route behind this middleware had its Hosted
+		// event reserved in Authenticate. Where every outbound call of the
+		// handler goes through hostedForwardMarkingTransport (the OpenAI-
+		// compatible gateway), a 5xx written before any byte left releases
+		// the row. On every other execution route here the row is kept
+		// whatever happens: without the marking transport a fault after an
+		// outbound call could not be told from one before it, and releasing
+		// then would be a free re-run.
+		r = r.WithContext(ctx)
+		if hostedOutboundCallsAreMarked(r) {
+			var release func()
+			w, r, release = guardHostedReservation(w, r, auth.Client)
+			defer release()
+		}
+
+		next.ServeHTTP(w, r)
 	})
 }
 

@@ -6,6 +6,7 @@
 package orchestrator
 
 import (
+	"axonflow/platform/agent/hitl/queue"
 	"context"
 	"encoding/json"
 	"errors"
@@ -173,9 +174,12 @@ func mapStepApproveHandler(w http.ResponseWriter, r *http.Request) {
 	// (_, false, nil) when no WCP workflow matches (the caller answers 404),
 	// or (_, false, err) when the WCP-backed path hit a real error (surface it).
 	if workflowControlService != nil {
-		resp, wcpBacked, wcpErr := tryApproveViaWCP(r.Context(), planID, stepID, r, approvedBy, body.Comment)
+		// #4724: the reviewer a clause-bearing step is checked against, from a
+		// verified identity only.
+		reviewCtx := workflow_control.WithStepReviewer(r.Context(), workflow_control.ReviewerFromRequest(r))
+		resp, wcpBacked, wcpErr := tryApproveViaWCP(reviewCtx, planID, stepID, r, approvedBy, body.Comment)
 		if wcpErr != nil {
-			sendErrorResponse(w, wcpErr.Error(), approveErrorStatus(wcpErr, http.StatusConflict))
+			sendErrorResponse(w, stepDecisionErrorMessage(wcpErr), approveErrorStatus(wcpErr, http.StatusConflict))
 			return
 		}
 		if wcpBacked {
@@ -333,14 +337,21 @@ func mapStepRejectHandler(w http.ResponseWriter, r *http.Request) {
 	// Path 1 — WCP-backed reject (confirm / step mode). See tryApproveViaWCP
 	// comment for the tri-valued return contract.
 	if workflowControlService != nil {
-		resp, wcpBacked, wcpErr := tryRejectViaWCP(r.Context(), planID, stepID, r, rejectedBy, body.Reason)
+		reviewCtx := workflow_control.WithStepReviewer(r.Context(), workflow_control.ReviewerFromRequest(r))
+		resp, wcpBacked, wcpErr := tryRejectViaWCP(reviewCtx, planID, stepID, r, rejectedBy, body.Reason)
 		if wcpErr != nil {
 			status := http.StatusConflict
 			var refusal *planResumeRefusal
 			if errors.As(wcpErr, &refusal) {
 				status = refusal.Status
 			}
-			sendErrorResponse(w, wcpErr.Error(), status)
+			if errors.Is(wcpErr, queue.ErrReviewerNotEligible) {
+				status = http.StatusForbidden
+			}
+			if errors.Is(wcpErr, workflow_control.ErrApprovalStateUnreadable) {
+				status = http.StatusServiceUnavailable
+			}
+			sendErrorResponse(w, stepDecisionErrorMessage(wcpErr), status)
 			return
 		}
 		if wcpBacked {
@@ -534,6 +545,10 @@ func approveErrorStatus(err error, fallback int) int {
 	if errors.As(err, &refusal) {
 		return refusal.Status
 	}
+	// #4724: a reviewer the step's clause does not admit is FORBIDDEN.
+	if errors.Is(err, queue.ErrReviewerNotEligible) {
+		return http.StatusForbidden
+	}
 	if errors.Is(err, workflow_control.ErrApprovalStateUnreadable) {
 		return http.StatusServiceUnavailable
 	}
@@ -541,4 +556,16 @@ func approveErrorStatus(err error, fallback int) int {
 		return http.StatusConflict
 	}
 	return fallback
+}
+
+// stepDecisionErrorMessage is a step approve or reject error as the caller is
+// told it. A reviewer-clause refusal is told its reason code only
+// (queue.ReviewerRefusal.Public): its detail names the clause's principals and
+// the directory's state for the reviewer, which only the log carries (#4724).
+func stepDecisionErrorMessage(err error) string {
+	var refusal *queue.ReviewerRefusal
+	if errors.As(err, &refusal) {
+		return refusal.Public()
+	}
+	return err.Error()
 }

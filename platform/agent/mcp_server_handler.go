@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"axonflow/platform/agent/fincrime"
+	"axonflow/platform/agent/license"
 	"axonflow/platform/common/usage"
 	"axonflow/platform/shared/anchoredenforcer"
 	sharedaudit "axonflow/platform/shared/audit"
@@ -125,13 +126,19 @@ type mcpTool struct {
 	Description string      `json:"description"`
 	InputSchema interface{} `json:"inputSchema"`
 
+	// Title and Annotations (MCP 2025-06-18 tool metadata) are set only on the
+	// public connector's tools (#4766); omitempty keeps every existing tool's
+	// wire form unchanged.
+	Title       string              `json:"title,omitempty"`
+	Annotations *mcpToolAnnotations `json:"annotations,omitempty"`
+
 	// V1 Plugin Pro tier-gating fields (umbrella #1958). Both default
 	// zero/nil so existing tools are unchanged — backward compat. PR2 of
 	// the umbrella opts each new Pro-only / graduated-limit tool in.
 	//
 	// json:"-" keeps these out of the tools/list wire response — they are
 	// internal dispatch config, not part of the MCP protocol surface.
-	RequiredTier   string          `json:"-"` // "" (all tiers) | "Pro" (Pro+) | "Premium" (Premium only)
+	RequiredTier   string          `json:"-"` // "" (all tiers) | "HostedStarter" (the paid Hosted plan)
 	FreeUsageLimit *FreeUsageLimit `json:"-"` // nil = no graduated Free-tier cap
 }
 
@@ -152,6 +159,16 @@ type FreeUsageLimit struct {
 	LimitType     string // one of LimitType* constants — passed to writeFreeLimitError on enforcement
 }
 
+// mcpToolAnnotations are the MCP tool annotation hints. Pointers, so a hint
+// that is false is sent as false rather than omitted.
+type mcpToolAnnotations struct {
+	Title           string `json:"title,omitempty"`
+	ReadOnlyHint    *bool  `json:"readOnlyHint,omitempty"`
+	DestructiveHint *bool  `json:"destructiveHint,omitempty"`
+	IdempotentHint  *bool  `json:"idempotentHint,omitempty"`
+	OpenWorldHint   *bool  `json:"openWorldHint,omitempty"`
+}
+
 type mcpToolCallParams struct {
 	Name      string                 `json:"name"`
 	Arguments map[string]interface{} `json:"arguments,omitempty"`
@@ -165,6 +182,9 @@ type mcpContent struct {
 type mcpToolCallResult struct {
 	Content []mcpContent `json:"content"`
 	IsError bool         `json:"isError,omitempty"`
+	// StructuredContent is set only by the connector's tools (#4766), beside a
+	// text block carrying the same JSON.
+	StructuredContent interface{} `json:"structuredContent,omitempty"`
 }
 
 // --- Session Management ---
@@ -193,9 +213,9 @@ type mcpSession struct {
 	// when the caller doesn't send it → NULL column.
 	clientSessionID string
 
-	// V1 Plugin Pro tier (umbrella #1958). Captured from auth.Client.EffectiveTier
-	// at session-create time. One of "Free" / "Pro" / "Premium" for SaaS
-	// Plugin callers; empty for self-hosted enterprise (gating framework
+	// Hosted tier (umbrella #1958; renamed in #4821). Captured from
+	// auth.Client.EffectiveTier at session-create time. "Free" or
+	// "HostedStarter" for Hosted callers; empty for self-hosted enterprise (gating framework
 	// only applies to SaaS Plugin — empty tier means tools/list returns
 	// everything and tools/call enforces no gates).
 	tier string
@@ -208,13 +228,22 @@ type mcpSession struct {
 	client   *Client
 	authKind AuthKind
 
-	// authenticatedThisRequest marks a session built for one request that
-	// carried no Mcp-Session-Id, so authenticated on this call (#4261).
-	// Authenticate's pre-credential limiter has then already counted the
-	// request, and enforceMCPSessionDailyCap reads the count instead of
-	// taking it again. A session created by initialize and served from the
-	// cache is never marked.
+	// authenticatedThisRequest marks a session value that this request's own
+	// authentication produced (#4261): one built for a request without an
+	// Mcp-Session-Id, and, since #4770, the per-request view of a cached
+	// session, which every request re-authenticates. Authenticate's
+	// pre-credential limiter has then already counted the request, and
+	// enforceMCPSessionLimits reads the count instead of taking it again. The
+	// session stored in the cache by initialize is never marked; it is never
+	// returned to a handler as such.
 	authenticatedThisRequest bool
+
+	// connectorMetered marks a tools/call on the connector route that the
+	// connector's own meter governs this request: the Hosted gate applies to
+	// the tenant, so the trial or plan allowance runs (#4874, master R3 on
+	// #4879). Set per request before enforceMCPSessionLimits; only then is
+	// the generic daily quota skipped.
+	connectorMetered bool
 
 	// identityInputs records WHY userEmail resolved the way it did, captured
 	// from the SAME request that resolved it (#3077). Diagnostic only — read
@@ -604,12 +633,22 @@ func RegisterMCPServerHandler(r *mux.Router) {
 	r.PathPrefix("/.well-known/oauth-protected-resource").HandlerFunc(mcpOAuthDiscoveryHandler).Methods("GET")
 	r.PathPrefix("/.well-known/oauth-authorization-server").HandlerFunc(mcpOAuthDiscoveryHandler).Methods("GET")
 	log.Println("[MCP-Server] Registered OAuth-discovery well-known endpoints (Basic-auth advisory)")
+
+	// #4766: the public MCP connector's route (Enterprise build, only when
+	// configured). Same handler, bearer access tokens only.
+	registerConnectorMCPRoutes(r)
 }
 
 // mcpOAuthDiscoveryHandler answers OAuth-discovery probes with a parseable,
 // machine-readable advisory instead of a plaintext 404. The MCP server is
 // Basic-auth, not OAuth.
 func mcpOAuthDiscoveryHandler(w http.ResponseWriter, r *http.Request) {
+	// #4766: on the connector's host the resource IS OAuth-protected, and the
+	// probe gets RFC 9728 metadata naming its authorization server. Every
+	// other host keeps the Basic-auth advisory below.
+	if serveConnectorDiscovery(w, r) {
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	// 404: the resource genuinely has no OAuth metadata. The body is JSON so a
 	// client that parses 401/404 bodies as OAuth errors does not choke; the
@@ -676,7 +715,8 @@ func handleMCPPost(w http.ResponseWriter, r *http.Request) {
 	// Validate protocol version header if present.
 	// Accept both current (2025-06-18) and legacy (2024-11-05) MCP versions
 	// so that clients on either spec revision can connect.
-	if pv := r.Header.Get(mcpProtocolHeader); pv != "" && pv != mcpProtocolVersion && pv != mcpProtocolLegacy {
+	if pv := r.Header.Get(mcpProtocolHeader); pv != "" && pv != mcpProtocolVersion && pv != mcpProtocolLegacy &&
+		!connectorProtocolVersionSupported(r, pv) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(jsonRPCResponse{
@@ -742,7 +782,7 @@ func handleMCPSessionDelete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify the caller has valid credentials for this session's tenant
-	_, _, _, _, _, clientID, _, auth, err := authenticateMCPServerRequest(r)
+	tenantID, orgID, userID, userEmail, _, clientID, _, auth, err := authenticateMCPServerRequest(r)
 	// #4249 row 5682255301: a tier admission refusal keeps its own status and
 	// headers here too, not the 401 an unauthenticated delete gets. It is read
 	// BEFORE the community branch below, because Community authenticates no
@@ -782,7 +822,14 @@ func handleMCPSessionDelete(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
-	if !isCommunityMode() && clientID != session.clientID {
+	// #4781 review: the caller must be the session's identity, grant included,
+	// not merely the same client. Another member's connector token, or the
+	// tenant's Basic credential on a connector session, is refused.
+	caller := &mcpSession{tenantID: tenantID, orgID: orgID, userID: userID, userEmail: userEmail, clientID: clientID}
+	if auth != nil {
+		caller.client = auth.Client
+	}
+	if !isCommunityMode() && !caller.sameIdentityAs(session) {
 		// #2641 (MCPSRV-SESSIONDELETE-AUTHZ): a cross-client session-delete attempt is
 		// an authz refusal that previously left no audit trail. Record the "blocked"
 		// decision against the target session's tenant.
@@ -815,6 +862,9 @@ func handleMCPInitialize(w http.ResponseWriter, r *http.Request, req *jsonRPCReq
 			return
 		}
 		if writeMCPPaymentRequired(w, req.ID, err) {
+			return
+		}
+		if writeMCPAuthUnavailable(w, req.ID, err) {
 			return
 		}
 		// #4249 row 5682255301: a valid credential past its organization's
@@ -902,6 +952,9 @@ func handleMCPInitialize(w http.ResponseWriter, r *http.Request, req *jsonRPCReq
 		negotiatedVersion = mcpProtocolLegacy
 	} else if clientProtocolVersion == mcpProtocolLegacy {
 		negotiatedVersion = mcpProtocolLegacy
+	} else if connectorProtocolVersionSupported(r, clientProtocolVersion) {
+		// #4766: 2025-11-25 (Enterprise build), echoed when the client asks.
+		negotiatedVersion = clientProtocolVersion
 	}
 
 	result := mcpInitializeResult{}
@@ -931,7 +984,7 @@ func handleMCPToolsList(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 	}
 	_ = r // r stamped by requireMCPAuth; tools/list doesn't consume r below
 	writeJSONRPCResult(w, req.ID, map[string]interface{}{
-		"tools": getMCPToolsForCaller(session.tier),
+		"tools": mcpCatalogForRequest(r, session),
 	})
 }
 
@@ -1008,6 +1061,7 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 	// Cached MCP sessions must not outlive a paid entitlement. Recheck before
 	// every governance tool call, including sessions created before rollout.
 	hostedGateApplies := false
+	connectorTrial, connectorTrialLimit := false, int64(0)
 	if isCommunitySaasMode() {
 		var hostedGateErr error
 		hostedGateApplies, hostedGateErr = hostedPaidGateAppliesToTenant(r.Context(), authDB, session.tenantID)
@@ -1026,7 +1080,18 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 			writeJSONRPCError(w, req.ID, jsonRPCInternalError, "Hosted entitlement verification is temporarily unavailable")
 			return
 		}
-		if !paid {
+		// #4766: on the connector route an active connector trial admits the
+		// connector catalog (the only tools this route calls); it is metered
+		// below against its own allowance.
+		if !paid && isConnectorRoute(r.Context()) {
+			allowance, active, trialErr := connectorTrialAllowance(r.Context(), authDB, session.tenantID)
+			if trialErr != nil {
+				writeJSONRPCError(w, req.ID, jsonRPCInternalError, "Hosted entitlement verification is temporarily unavailable")
+				return
+			}
+			connectorTrial, connectorTrialLimit = active, allowance
+		}
+		if !paid && !connectorTrial {
 			paymentErr := hostedPaymentRequiredError(session.tenantID)
 			_ = writeMCPPaymentRequired(w, req.ID, &AuthError{
 				Code: "hosted_payment_required", Message: paymentErr.Message,
@@ -1036,8 +1101,9 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 		}
 	}
 	if session.client != nil {
-		session.client.HostedPaid = hostedGateApplies
+		session.client.HostedPaid = hostedGateApplies && !connectorTrial
 	}
+	session.connectorMetered = isConnectorRoute(r.Context()) && hostedGateApplies
 
 	// #3766: the ADR-065 capability handshake on the MCP server plane.
 	//
@@ -1092,6 +1158,13 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 		writeJSONRPCError(w, req.ID, jsonRPCInvalidParams, "Missing tool name in tools/call")
 		return
 	}
+	// #4766: the connector route lists and calls only connector tools. The
+	// existing tools (unannotated, two of them state-changing) stay on
+	// /api/v1/mcp-server; naming one here is answered as an unknown tool.
+	if isConnectorRoute(r.Context()) && !connectorToolAllowed(params.Name) {
+		writeJSONRPCError(w, req.ID, jsonRPCMethodNotFound, "Tool not available on this connector: "+params.Name)
+		return
+	}
 
 	if hostedGateApplies &&
 		(params.Name == "check_policy" || params.Name == "check_output") {
@@ -1105,10 +1178,19 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 			writeJSONRPCError(w, req.ID, jsonRPCInternalError, "Hosted request could not be safely metered")
 			return
 		}
-		allowed, meterErr := reserveHostedGovernanceEvent(r.Context(), authDB, session.tenantID, hostedEventID(r), fingerprint, hostedMonthlyAllowance())
+		eventID, eventIDErr := hostedEventID(r)
+		if eventIDErr != nil {
+			writeJSONRPCError(w, req.ID, jsonRPCInternalError, "Hosted usage metering is temporarily unavailable")
+			return
+		}
+		allowed, meterErr := reserveHostedGovernanceEvent(r.Context(), authDB, session.tenantID, eventID, fingerprint, hostedMonthlyAllowance(), hostedReplayIdempotent)
 		if meterErr != nil {
 			if errors.Is(meterErr, errHostedEventIDConflict) {
 				writeMCPEventIDConflict(w, req.ID)
+				return
+			}
+			if errors.Is(meterErr, errHostedEventIDUnverifiable) {
+				writeMCPEventIDUnverifiable(w, req.ID)
 				return
 			}
 			writeJSONRPCError(w, req.ID, jsonRPCInternalError, "Hosted usage metering is temporarily unavailable")
@@ -1140,9 +1222,7 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 	// daily-cap middleware (apiAuthMiddleware / proxyAuthMiddleware
 	// don't wrap MCP), so we run the cap check here at tools/call
 	// before the per-tool gate. Affects every governance call —
-	// plugins' pre/post-tool hooks all flow through tools/call. The
-	// matrix harness at runtime-e2e/v1_pro_full_matrix exercises this
-	// path on real wire traffic.
+	// plugins' pre/post-tool hooks all flow through tools/call.
 	if refusedBy := enforceMCPSessionLimits(w, req, session); refusedBy != "" {
 		// #2641 (MCPSRV-DAILYCAP-DENY): the daily-cap 429 was portal-invisible.
 		// #4261: the row names the limit that refused the call.
@@ -1184,6 +1264,31 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 		}
 	}
 
+	// #4766: a connector tool answers here and returns. It reads the session
+	// for its audit row only; nothing below (the legacy tools and their usage
+	// metrics) applies to it.
+	if isConnectorRoute(r.Context()) {
+		// Metered under the Hosted gate: a trial against its own allowance, a
+		// paid tenant against the plan's. Refusals are tool errors naming
+		// the limit, and leave a row.
+		if hostedGateApplies {
+			limit := hostedMonthlyAllowance()
+			if connectorTrial {
+				limit = connectorTrialLimit
+			}
+			if refusal := meterConnectorCall(r.Context(), session.tenantID, r, params.Name, params.Arguments, connectorTrial, limit); refusal != nil {
+				code, _ := refusal.StructuredContent.(map[string]interface{})["limit_type"].(string)
+				auditMCPServerDeny(r.Context(), session, "mcp_connector_tool", params.Name, mcpVerdictBlocked,
+					"connector call refused: "+code, []string{code}, time.Since(startTime).Milliseconds())
+				writeJSONRPCResult(w, req.ID, *refusal)
+				return
+			}
+		}
+		writeJSONRPCResult(w, req.ID, callConnectorTool(r.Context(), session, params.Name, params.Arguments, startTime))
+		recordMCPToolCallUsage(r, session, params.Name, nil, nil, startTime)
+		return
+	}
+
 	switch params.Name {
 	case "check_policy":
 		// The retry's approval id may ride the header (#4370); the tool body
@@ -1219,8 +1324,13 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 		result, toolErr = mcpToolCreateTenantPolicy(session, params.Arguments)
 	case mcpToolNameGetCostEstimate:
 		result, toolErr = mcpToolGetCostEstimate(session, params.Arguments)
+	case mcpToolNameListHostedStarterFeatures:
+		result, toolErr = mcpToolListHostedStarterFeatures(session)
 	case mcpToolNameListProFeatures:
-		result, toolErr = mcpToolListProFeatures(session)
+		// Deprecated alias (#4821 PR-2): answered like the new tool, logged
+		// once per MCP session, and absent from tools/list.
+		logDeprecatedMCPToolOnce(session, mcpToolNameListProFeatures, mcpToolNameListHostedStarterFeatures)
+		result, toolErr = mcpToolListHostedStarterFeatures(session)
 	default:
 		writeJSONRPCError(w, req.ID, jsonRPCInvalidParams, fmt.Sprintf("Unknown tool: %s", params.Name))
 		return
@@ -1411,8 +1521,15 @@ func requireMCPAuthOrRateLimit(w http.ResponseWriter, r *http.Request, req *json
 		if writeMCPPaymentRequired(w, req.ID, err) {
 			return nil, r, mcpRefusedUnauthenticated
 		}
+		if writeMCPAuthUnavailable(w, req.ID, err) {
+			return nil, r, mcpRefusedUnauthenticated
+		}
 		if writeMCPAdmissionRefused(w, req.ID, err) {
 			return nil, r, mcpRefusedTierLimit
+		}
+		if errors.Is(err, errMCPSessionCredentialMismatch) {
+			writeJSONRPCAuthError(w, req.ID, errMCPSessionCredentialMismatch.Error())
+			return nil, r, mcpRefusedUnauthenticated
 		}
 		writeJSONRPCAuthError(w, req.ID, "Authentication required")
 		return nil, r, mcpRefusedUnauthenticated
@@ -1487,8 +1604,9 @@ func authenticateMCPSession(r *http.Request) (tenantID, orgID, userID, userEmail
 	SetTelemetryTenantID(r.Context(), auth.TenantID)
 
 	// V1 Plugin Pro tier capture (umbrella #1958). For community-saas auth
-	// the validateCommunitySaasAuth flow has already resolved the tier from
-	// X-License-Token + plugin_user_licenses lookup. For non-SaaS auth
+	// the validateCommunitySaasAuth flow has already resolved the tier (Free,
+	// or the paid rung an active Hosted Starter subscription earns; the
+	// Plugin Pro licence token is retired, #4821). For non-SaaS auth
 	// (enterprise self-hosted, internal-service) auth.Client may be nil and
 	// tier stays empty — that's fine, downstream tier-gating treats empty
 	// tier as "ungated" so self-hosted enterprise sees every tool.
@@ -1606,6 +1724,15 @@ func authenticateMCPSession(r *http.Request) (tenantID, orgID, userID, userEmail
 	// resolve to "" here and the client-scoped pseudo-identity below applies;
 	// per-developer attribution requires AXONFLOW_TRUST_IDENTITY_HEADERS=true
 	// (the JumpCloud-managed plugin fleet is exactly the trusted case).
+	// #4766 / #4781 review: a connector token resolves to one verified Hosted
+	// member. That member is the session's user identity, never a header, so
+	// two members of one tenant are distinct in audit and in sameIdentityAs.
+	// The role stays least-privilege, as on every shared-credential path.
+	if auth.Client != nil && auth.Client.ConnectorMemberEmail != "" {
+		member := sharedidentity.CanonicalEmail(auth.Client.ConnectorMemberEmail)
+		return auth.TenantID, auth.OrgID, member, member, "", auth.ClientID, resolvedTier, auth, idInputs, nil
+	}
+
 	headerEmail := trustedIdentityHeader(r, identityHeaderUserEmail, maxAttributedEmailLen)
 	headerUserID := trustedIdentityHeader(r, identityHeaderUserID, maxAttributedUserIDLen)
 
@@ -1673,9 +1800,9 @@ func resolveMCPSession(r *http.Request) *mcpSession {
 
 // resolveMCPSessionWithErr is resolveMCPSession with the authentication
 // error kept, so requireMCPAuth can answer a rate-limited credential with a
-// 429 instead of the 401 every other refusal gets (#4261). The error is nil
-// when no session is returned for a reason other than authentication (a
-// session owned by another client).
+// 429 instead of the 401 every other refusal gets (#4261), and a valid
+// credential for another identity than a session's with its own message
+// (errMCPSessionCredentialMismatch, #4770).
 func resolveMCPSessionWithErr(r *http.Request) (*mcpSession, error) {
 	sessionID := r.Header.Get(mcpSessionHeaderKey)
 	if sessionID != "" {
@@ -1689,32 +1816,53 @@ func resolveMCPSessionWithErr(r *http.Request) (*mcpSession, error) {
 				mcpSessionsMu.Unlock()
 				// Fall through to re-auth
 			} else {
-				// In enterprise/community-saas mode, verify the caller matches the session owner
-				if !isCommunityMode() {
-					callerClientID := extractClientID(r)
-					if callerClientID != "" && callerClientID != session.clientID {
-						log.Printf("[MCP-Server] Session %s: client ID mismatch (session=%s, caller=%s)",
-							logutil.MaskSecret(sessionID, 8), logutil.Sanitize(session.clientID), logutil.Sanitize(callerClientID))
-						return nil, nil
-					}
+				// #4770: EVERY request on a session re-presents and re-validates
+				// its credential, through the same authentication the opening
+				// request used (authenticateMCPSession: the shared
+				// authenticator, the paid gate, revocation). A request that
+				// carries only the session id is refused 401; a credential that
+				// resolves to another tenant, organization, client or user than
+				// the session's is refused; a revoked credential or an ended
+				// entitlement fails authentication here, so it ends every
+				// session it opened at the next request. The session id is a
+				// handle to the session's state, never a credential.
+				//
+				// Community mode (self-hosted, no credentials) has no credential
+				// to re-check and no identity a session could be taken from: it
+				// keeps the session as before.
+				if isCommunityMode() {
+					mcpSessionsMu.Lock()
+					session.lastUsed = time.Now()
+					mcpSessionsMu.Unlock()
+					SetTelemetryTenantID(r.Context(), session.tenantID)
+					return session, nil
+				}
+				fresh, err := buildMCPSession(r)
+				if err != nil {
+					return nil, err
+				}
+				if !fresh.sameIdentityAs(session) {
+					log.Printf("[MCP-Server] Session %s: refused, the credential resolves to another identity (session tenant=%s client=%s, request tenant=%s client=%s)",
+						logutil.MaskSecret(sessionID, 8), logutil.Sanitize(session.tenantID), logutil.Sanitize(session.clientID),
+						logutil.Sanitize(fresh.tenantID), logutil.Sanitize(fresh.clientID))
+					return nil, errMCPSessionCredentialMismatch
 				}
 				// Refresh lastUsed
 				mcpSessionsMu.Lock()
 				session.lastUsed = time.Now()
 				mcpSessionsMu.Unlock()
-				// #2753: do NOT mutate the shared cached session's clientSessionID
-				// here. That field is set once at session-create (cache-miss build
-				// / handleMCPInitialize) and stays immutable-after-create — like
-				// userEmail/tenantID — so the unlocked reads in requireMCPAuth and
-				// mcpProxyToOrchestrator stay race-free under concurrent reuse of
-				// one MCP-protocol session. The plugin's X-Session-Id travels ONLY
-				// on the hook path (a fresh, non-shared cache-miss session per
-				// request); the MCP-protocol session path (the only one that reaches
-				// this cache-hit branch) carries no per-call X-Session-Id, so a
-				// stamp here would be empty anyway.
-				// Populate telemetry for cached sessions (container is per-request)
-				SetTelemetryTenantID(r.Context(), session.tenantID)
-				return session, nil
+				// #2753: do NOT mutate the shared cached session. The answer is
+				// a per-request view: the session's own handle and history (id,
+				// createdAt, clientSessionID) with what THIS request's
+				// authentication resolved (tier, client, auth kind, role,
+				// identity inputs), so a tier or role that changed since the
+				// session opened applies now. authenticatedThisRequest is true
+				// because Authenticate counted this request (#4261).
+				view := *fresh
+				view.id, view.createdAt, view.clientSessionID = session.id, session.createdAt, session.clientSessionID
+				view.lastUsed = time.Now()
+				SetTelemetryTenantID(r.Context(), view.tenantID)
+				return &view, nil
 			}
 		}
 	}
@@ -1727,6 +1875,22 @@ func resolveMCPSessionWithErr(r *http.Request) (*mcpSession, error) {
 	// surfaced. The cache-miss session now stashes *Client + AuthKind so
 	// requireMCPAuth's caller can stamp r.Context() via stampAuthContext
 	// before invoking downstream handlers.
+	return buildMCPSession(r)
+}
+
+// errMCPSessionCredentialMismatch refuses a request on a session whose
+// credential is VALID but resolves to another identity than the session's
+// (another tenant, client or user, or a per-user token the session was not
+// opened with). Still 401; the message tells the client the session, not its
+// credential, is the problem, and how to proceed (#4770).
+var errMCPSessionCredentialMismatch = errors.New("credential does not match this session; re-initialize")
+
+// buildMCPSession authenticates r (authenticateMCPSession) and returns the
+// session that authentication resolves, for this request. It is the one check
+// both a request without a session and a request on one run (#4770), so a
+// credential path added later (a bearer token) is checked on both by adding it
+// to the authenticator once.
+func buildMCPSession(r *http.Request) (*mcpSession, error) {
 	tenantID, orgID, userID, userEmail, userRole, clientID, tier, auth, idInputs, err := authenticateMCPSession(r)
 	if err != nil {
 		return nil, err
@@ -1757,6 +1921,29 @@ func resolveMCPSessionWithErr(r *http.Request) (*mcpSession, error) {
 
 		authenticatedThisRequest: true, // #4261: Authenticate counted this request
 	}, nil
+}
+
+// sameIdentityAs reports whether a request's freshly authenticated identity is
+// the session's: the same tenant, organization, client, user id and user email
+// (#4770). The role, tier and client record may differ (they are read fresh);
+// who the session belongs to may not.
+func (s *mcpSession) sameIdentityAs(session *mcpSession) bool {
+	return s.tenantID == session.tenantID && s.orgID == session.orgID && s.clientID == session.clientID &&
+		s.userID == session.userID && s.userEmail == session.userEmail &&
+		// #4766: a session opened with a connector grant's token accepts only
+		// that grant's tokens, and one opened with any other credential accepts
+		// no connector token: the grant is part of who the session belongs to.
+		connectorGrantOf(s) == connectorGrantOf(session)
+}
+
+// mcpCatalogForRequest is the tool list a request may see: the connector's own
+// tools on the connector route, the tier-filtered catalog everywhere else.
+func mcpCatalogForRequest(r *http.Request, session *mcpSession) []mcpTool {
+	tier := session.tier
+	if isConnectorRoute(r.Context()) {
+		return connectorMCPToolsFor(r.Context(), session)
+	}
+	return getMCPToolsForCaller(tier)
 }
 
 func getSessionByID(id string) *mcpSession {
@@ -1972,7 +2159,8 @@ func mcpToolCheckPolicy(ctx context.Context, session *mcpSession, args map[strin
 		// Dual-write so explainDecision(id) resolves against audit_logs. The
 		// query column carries a NON-PII descriptor; the statement hash keeps it
 		// correlatable (#2641).
-		writeExplainableAuditLog(ctx, usageDB,
+		// #4711: a held call's row is a hold (needs_approval), not a block.
+		writeExplainableAuditLogAs(ctx, usageDB, mcpRefusalAuditVerdict(held),
 			decisionID, uuid.New().String(),
 			session.tenantID, session.orgID, session.clientID, session.userEmail,
 			session.userID, session.userRole,
@@ -2742,11 +2930,11 @@ func mcpToolListRecentDecisions(session *mcpSession, args map[string]interface{}
 		req.Header.Set("X-Session-Id", session.clientSessionID)
 	}
 	// Forward the per-tenant SaaS Plugin tier so the orchestrator-side
-	// resolveDecisionListTier picks Free/Pro/Premium correctly. The agent
-	// captured this tier at authenticate time from the X-License-Token
-	// DB lookup; mcpSession persists it across the MCP session lifetime.
+	// resolveDecisionListTier picks Free or Hosted Starter correctly. The agent
+	// captured this tier at authenticate time (the Hosted Starter
+	// subscription, #4821); mcpSession persists it across the MCP session.
 	if session.tier != "" {
-		req.Header.Set("X-Axonflow-Effective-Tier", session.tier)
+		req.Header.Set(license.EffectiveTierHeader, license.EffectiveTierHeaderValue(license.Tier(session.tier)))
 	}
 	// #2922: validated per-user role over the trusted channel (see
 	// mcpProxyToOrchestrator for the trust rationale) so listDecisionsHandler
@@ -2954,6 +3142,26 @@ func writeJSONRPCAuthError(w http.ResponseWriter, id interface{}, message string
 	}
 }
 
+// writeMCPAuthUnavailable answers an authentication that could not be decided
+// (a database or entitlement lookup failed) with 503 and Retry-After, never
+// 401: a client discards its credential on 401, so a 401 for an outage signs
+// every connected user out (#4781 review).
+func writeMCPAuthUnavailable(w http.ResponseWriter, id interface{}, err error) bool {
+	var authErr *AuthError
+	if !errors.As(err, &authErr) || authErr.HTTPStatus != http.StatusServiceUnavailable {
+		return false
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Retry-After", "5")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_ = json.NewEncoder(w).Encode(jsonRPCResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error:   &jsonRPCError{Code: jsonRPCInternalError, Message: authErr.Message},
+	})
+	return true
+}
+
 func writeMCPPaymentRequired(w http.ResponseWriter, id interface{}, err error) bool {
 	var authErr *AuthError
 	if !errors.As(err, &authErr) || authErr.Code != "hosted_payment_required" {
@@ -2989,6 +3197,15 @@ func writeMCPEventIDConflict(w http.ResponseWriter, id interface{}) {
 	_ = json.NewEncoder(w).Encode(jsonRPCResponse{
 		JSONRPC: "2.0", ID: id,
 		Error: &jsonRPCError{Code: -32044, Message: "This hosted event ID was already used for a different governance request."},
+	})
+}
+
+func writeMCPEventIDUnverifiable(w http.ResponseWriter, id interface{}) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(jsonRPCResponse{
+		JSONRPC: "2.0", ID: id,
+		Error: &jsonRPCError{Code: -32044, Message: hostedEventIDUnverifiableMessage},
 	})
 }
 

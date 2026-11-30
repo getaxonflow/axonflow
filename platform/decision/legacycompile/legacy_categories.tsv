@@ -6,10 +6,13 @@ compliance-fairlending
 compliance-gdpr
 compliance-glba
 compliance-hipaa
+compliance-kr-ai
 compliance-masfeat
 compliance-nydfs
+compliance-prepaid-risk
 compliance-rbi
 compliance-sebi
+compliance-voice-risk
 data-exfiltration
 dynamic-budget
 dynamic-rate-limit

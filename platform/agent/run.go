@@ -39,6 +39,7 @@ import (
 	"axonflow/platform/agent/node_enforcement"
 	"axonflow/platform/agent/telemetry"
 	"axonflow/platform/common/usage"
+	"axonflow/platform/decision/contract"
 	"axonflow/platform/orchestrator/cost"
 	"axonflow/platform/shared/anchoredenforcer"
 	"axonflow/platform/shared/deploymode"
@@ -548,6 +549,12 @@ type ClientRequest struct {
 	// from client JSON. It binds the Orchestrator forward, canonical usage row
 	// and governed-model receipt to one identifier.
 	RequestID string `json:"-"`
+
+	// recordPrompt is the query as a record of this request must store it,
+	// masked by this process's detectors (the installed packs' included), for
+	// the Orchestrator to store if it refuses or fails the forward (#4726,
+	// sharedidentity.HeaderRecordPrompt). Unexported: client JSON cannot set it.
+	recordPrompt string
 }
 
 // MediaContentRequest represents a media item in the client API request.
@@ -695,20 +702,46 @@ type Client struct {
 
 	// EffectiveTier is the per-tenant SaaS Plugin tier resolved inline by
 	// `validateCommunitySaasAuth` (per ADR-049 §3 + ADR-050 §9 Pattern B):
-	// the tenant's tier scales WITHIN the deployment ceiling. Free baseline
-	// when no X-License-Token header is presented; promotes to the row's
-	// tier (Pro / Premium) when a valid token + matching plugin_user_licenses
-	// row are present. Self-hosted callers leave this empty — they read the
+	// the tenant's tier scales WITHIN the deployment ceiling. Free baseline;
+	// an active Hosted Starter subscription promotes it to the paid rung.
+	// The Plugin Pro licence token (X-License-Token) is retired and earns
+	// nothing (#4821). Self-hosted callers leave this empty — they read the
 	// process-wide tier via `license.GetCurrentTier(ctx)`. Downstream
 	// handlers that need tenant-scoped limits (audit retention, daily
 	// quota, capability gates) read EffectiveTier and call
 	// `license.GetTierLimits(EffectiveTier)`.
 	EffectiveTier string `json:"effective_tier,omitempty"`
 
+	// hostedReservation is the Hosted governed event this request reserved
+	// in authentication, on a route that runs work (#4809). It is released
+	// when the handler refuses before the work starts, so a request that
+	// never ran is neither billed nor told "already processed" on retry.
+	hostedReservation *hostedEventReservation
+
+	// hostedHandlerMeter is set when the Hosted paid gate applies to a paid
+	// tenant on a handler_metered route (#4835 PR-B, AuthZEN): authentication
+	// reserved nothing, and the handler reserves one event per evaluation
+	// through it before any evaluation runs. Nil everywhere else, so a handler
+	// meters exactly when authentication would have.
+	hostedHandlerMeter *hostedHandlerMeter
+
 	// HostedPaid marks a request that passed the subscription gate. Downstream
 	// quota code uses it to avoid applying the retired daily prepaid quota on
 	// top of the monthly Hosted Starter allowance.
 	HostedPaid bool `json:"hosted_paid,omitempty"`
+
+	// ConnectorGrantID is set when the request authenticated with a public MCP
+	// connector access token (#4766, ADR-074 decision 3): the Hosted Portal
+	// grant the token belongs to. Empty for every other credential. An MCP
+	// session opened with one grant accepts no other credential.
+	ConnectorGrantID string `json:"connector_grant_id,omitempty"`
+	// ConnectorClientFamily is the grant's client family (claude, chatgpt,
+	// cursor, other), for attribution only.
+	ConnectorClientFamily string `json:"connector_client_family,omitempty"`
+	// ConnectorMemberEmail is the grant's verified member, which becomes the
+	// MCP session's user identity, so two members of one tenant are told apart
+	// in audit and in the per-request session check.
+	ConnectorMemberEmail string `json:"connector_member_email,omitempty"`
 }
 
 // substituteGrafanaPassword substitutes {{GRAFANA_PASSWORD}} in SQL.
@@ -920,6 +953,11 @@ func readinessAwareHealthHandler(w http.ResponseWriter, r *http.Request) {
 // container that will not start is the failure an operator sees immediately.
 func wireEnforcingSeams(db *sql.DB) {
 	if err := installAnchoredEnforcer(db, identityAdmission); err != nil {
+		log.Fatalf("❌ %v", err)
+	}
+	// #4706: the per-tenant kr-ai-governance pack, instantiated now that the
+	// realms are settled, so a pack that cannot be refuses the process here.
+	if err := instantiateKRAIGovernanceAtBoot(); err != nil {
 		log.Fatalf("❌ %v", err)
 	}
 	serving := servingSeams()
@@ -1690,6 +1728,14 @@ func Run() {
 	//       "x-ai-agent,x-session-id,x-leader-identity,x-tenant-*" (#2509).
 	RegisterDecisionHandlers(globalRouter)
 	RegisterPolicyPackSummaryHandler(globalRouter)
+	// #4771: the orchestrator's step-gate review events, signed here
+	// (Enterprise; nothing is registered on Community).
+	registerStepGateChainHandler(globalRouter)
+	// #4722: an organization binds a pack's approver pool to a directory group
+	// (Enterprise; a no-op on Community).
+	RegisterPackPoolBindingRoutes(globalRouter)
+	// #4728: the portal-managed approver group (Hosted only; 404 elsewhere).
+	RegisterPackPoolApproverRoutes(globalRouter)
 
 	// Register the AuthZEN surface (POST /api/v1/access/evaluation) -- ADR-065
 	// compatibility plan, #3603. It is an ADAPTER over the same evaluation
@@ -2083,19 +2129,11 @@ func Run() {
 		RegisterBillingWebhook(globalRouter, deleteDB)
 		RegisterHostedBillingRoutes(globalRouter, usageDB)
 
-		// SaaS Plugin license validation lives inline in
-		// validateCommunitySaasAuth per ADR-049 §3 + ADR-050 §9 — there
-		// is no separate plugin-claim middleware. The X-License-Token
-		// header, X-Axonflow-Client header, plugin_user_licenses row
-		// lookup, and per-tenant tier resolution all happen in the
-		// existing community-saas auth path. Downstream handlers read
-		// the resolved tier from `Client.EffectiveTier`.
-
-		// V1 SaaS Plugin Pro paid-tier observability gauges (issue #1886).
-		// Background poll over plugin_user_licenses → Prometheus gauges
-		// (active_total, total, issued_today, expiring_7d). 60s interval.
-		// No-op on community builds (build-tagged file).
-		startPluginLicenseMetricsPoller(deleteDB)
+		// #4821: the retired Plugin Pro licence token (X-License-Token) is
+		// stripped from every request and answered with a notice; nothing
+		// reads it. The licence-metrics poller over plugin_user_licenses is
+		// gone with it.
+		globalRouter.Use(retiredLicenseTokenNotice)
 
 		// Usage telemetry middleware — sends to SQS (disabled when queue URL is empty).
 		// Post-#2010 the agent never writes DDB direct: the ingest Lambda
@@ -2262,8 +2300,10 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 	delete(req.Context, governedModelDisableFailoverContextKey)
 	parseTime := time.Since(startTime)
 	log.Printf("[TIMING] Request parse: %v", parseTime)
-	log.Printf("   Request body: ClientID='%s', RequestType='%s', SkipLLM=%v, Query='%s'",
-		logutil.Sanitize(req.ClientID), logutil.Sanitize(req.RequestType), req.SkipLLM, logutil.Sanitize(truncateString(req.Query, 50)))
+	// The prompt's LENGTH, never its text (#4710): a prefix of a prompt is where
+	// an identifier most often sits, and the log is a copy nobody masks.
+	log.Printf("   Request body: ClientID='%s', RequestType='%s', SkipLLM=%v, QueryLength=%d",
+		logutil.Sanitize(req.ClientID), logutil.Sanitize(req.RequestType), req.SkipLLM, len(req.Query))
 
 	// 1. Validate client authentication via unified authenticator
 	validateClientStart := time.Now()
@@ -2289,6 +2329,9 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 			writeHostedMonthlyLimitReached(w)
 			return
 		}
+		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
+			return
+		}
 		// #4276: the licence ceiling refusing the credential's service
 		// principal, in the one shape both tier-limit branches answer.
 		if isTierLimitAuthError(authErr) {
@@ -2302,6 +2345,18 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := auth.Client
+	// #4809: a Hosted event reserved in authentication is released only if
+	// this handler refuses for a service fault before any byte of the request
+	// left for the orchestrator: the circuit breaker, enforcement unavailable,
+	// or a DIAL failure (refused, no such host). The request never ran, so it
+	// uses no allowance and its retry under the same event ID is not "already
+	// processed". Any other forward error keeps the row, since the work may
+	// have run; a policy refusal is a decision made and stays metered.
+	if client != nil && client.hostedReservation != nil {
+		var release func()
+		w, release = client.hostedReservation.guard(r.Context(), w)
+		defer release()
+	}
 
 	validateClientTime := time.Since(validateClientStart)
 	log.Printf("[TIMING] Client validation: %v (mode: %s)", validateClientTime, auth.Kind)
@@ -2384,6 +2439,20 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 		proxyTraceID = governedCorrelation.TraceID
 	}
 	req.RequestID = proxyDecisionID
+	// proxyOpts are the options the detector pass runs with, and so the options
+	// every masking of this prompt runs with (#4710, #4718).
+	proxyOpts, proxyDetects := proxyDetectorOptions(r.Context(), user)
+	// The context members forwarded to a provider as text are scanned with the
+	// prompt by the PII policies of a recorded posture (#4718 R3 M2, #4727 N1),
+	// and masked with it by an in-line redaction.
+	if reach := proxySystemPromptReach(proxyOpts.ActionOverrides); reach != nil {
+		proxyOpts.Parameters = proxyScannedMembers(req.Context)
+		proxyOpts.ParameterCategories = reach
+	}
+	// THE RECORD NEVER HOLDS THE RAW PROMPT OF A REFUSED REQUEST (#4710). A deny
+	// row stores the prompt as the in-line redaction masked it, when one ran
+	// (promptRecorded), and otherwise masked for the record by the writer
+	// itself (queryForDecisionRecord), so no deny branch below can forget.
 	proxyAudit := &decisionAuditInput{
 		clientID:      client.ClientID,
 		requestID:     proxyDecisionID,
@@ -2447,7 +2516,11 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 	log.Printf("📋 Evaluating static policies for request type: %s", req.RequestType)
 	// proxyEvaluation is the shared engine's evaluation, whose row facts are the
 	// anchored engine's detector inputs below; nil when nothing evaluated.
-	proxyEvaluation := proxyDetectorPass(r.Context(), req.Query, user)
+	// The detector pass runs with proxyOpts, the options every masking of this
+	// prompt runs with, resolved once.
+	proxyEvaluation := proxyDetectorPass(r.Context(), req.Query, proxyOpts, proxyDetects)
+	// Every deny row below must mask what these detectors matched (#4710 M1).
+	proxyAudit.recordMustMask = promptMatchedDetectors(proxyEvaluation)
 	if proxyEvaluation != nil {
 		// #3365: evaluation-time display names for the ids the deny audit rows
 		// below record. The pre-evaluation deny (the circuit breaker) carries only
@@ -2470,6 +2543,9 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 		user:         user,
 		userIdentity: callerUserIdentity(auth.Kind, userAuthErr, req.UserToken),
 		observation:  observationOf(proxyEvaluation),
+		// The route discharges a redaction of the prompt in line (#4718), so it is
+		// decided as an enforcement point that can (proxyRequestPEPProfile).
+		pep: proxyRequestPEPProfile(),
 	})
 	proxyAudit.decisionEngine = proxyEnforced.engine
 	proxyAudit.decisionSubjectType = proxyEnforced.subjectType
@@ -2497,6 +2573,46 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 	proxyAudit.decisionPolicyBundle = proxyEnforced.policyBundle
 	proxyAudit.decisionReasonCode = proxyReason
 	proxyAudit.carryAnchoredIdentity(proxyEnforced)
+
+	// THE REDACTION IS DISCHARGED IN LINE (#4718): the prompt is masked by the
+	// one masking pass for request content and the MASKED text is what is
+	// forwarded and what every record of this request stores. A redaction this
+	// route cannot apply refuses below, through the ordinary block branch; one
+	// the pass could not attempt fails closed, forwarding nothing.
+	proxyRedacted := false
+	if !policyResult.Blocked && policyResult.RequiresRedaction {
+		discharged := dischargeProxyRequestRedaction(r.Context(), client.OrgID, proxyEnforced, req.Query, req.RequestType, req.Context, proxyOpts, observationOf(proxyEvaluation))
+		switch {
+		case discharged.unavailable != "":
+			recordAnchoredEnforcement(proxyRequestSeamScope, proxyEnforced.engine, anchoredenforcer.VerdictUnavailable, discharged.unavailable)
+			auditProxyDeny(AuditVerdictError, []string{"decision_enforcement_unavailable"}, []string{discharged.unavailable})
+			promRequestsTotal.WithLabelValues("error").Inc()
+			writeProxyResponse(w, http.StatusServiceUnavailable, ClientResponse{
+				Success:     false,
+				Blocked:     true,
+				BlockReason: enforceCauseMessages[discharged.unavailable],
+				PolicyInfo: &PolicyEvaluationInfo{
+					MatchedPolicies:   []string{"decision_enforcement_unavailable"},
+					PoliciesEvaluated: []string{"decision_enforcement_unavailable"},
+					ProcessingTime:    time.Since(startTime).String(),
+					TenantID:          user.TenantID,
+				},
+			}, proxyEnforced)
+			return
+		case discharged.refusal != "":
+			policyResult = &StaticPolicyResult{Blocked: true, TriggeredPolicies: policyResult.TriggeredPolicies, Reason: discharged.refusal}
+			proxyReason = string(contract.ReasonUnsupportedObligation)
+			proxyAudit.decisionReasonCode = proxyReason
+		default:
+			req.Query = discharged.masked
+			for k, v := range discharged.maskedMembers {
+				req.Context[k] = v
+			}
+			proxyAudit.query, proxyAudit.promptRecorded = discharged.masked, true
+			proxyAudit.redactedFields = discharged.fields
+			proxyRedacted = true
+		}
+	}
 
 	policyEvalTime := time.Since(policyEvalStart)
 	log.Printf("✅ Policy evaluation complete: Blocked=%v, TriggeredPolicies=%d", policyResult.Blocked, len(policyResult.TriggeredPolicies))
@@ -2704,12 +2820,32 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	recordAnchoredEnforcement(proxyRequestSeamScope, proxyEnforced.engine, VerdictAllow, proxyReason)
+	if proxyRedacted {
+		// The agent's own decision on this request differs from a plain allow, so
+		// it is recorded here as redacted, with what was masked, beside the row the
+		// orchestrator writes for the masked request it receives (#4718).
+		recordDecideDecision(r.Context(), proxyDecisionID, user.OrgID, user.TenantID,
+			DecisionStageLLM, AuditVerdictRedacted, policyResult.TriggeredPolicies, time.Since(startTime).Milliseconds(),
+			nil, proxyTraceID, nil, false, proxyAudit)
+	}
+
+	// THE RECORD TEXT FOR THE ORCHESTRATOR (#4726): forwardRecordText.
+	req.recordPrompt = forwardRecordText(r.Context(), req.Query, proxyOpts, proxyEvaluation, proxyRedacted, proxyAudit.recordMustMask)
 
 	// 6. Forward to AxonFlow Orchestrator (include skip_llm flag for hourly tests)
 	orchestratorStart := time.Now()
 	log.Printf("🚀 Forwarding request to orchestrator: ClientID=%s, RequestType=%s", req.ClientID, req.RequestType)
 	orchestratorResp, err := forwardToOrchestrator(req, user, client, auth.Synthetic, strictGovernedModel)
 	orchestratorTime := time.Since(orchestratorStart)
+	if client.hostedReservation != nil && (err == nil || !isDialFailure(err)) {
+		// The bytes left: the orchestrator may have received the request and
+		// run the work upstream, so the reservation stands whatever happens
+		// next - a reset, a timeout, a non-JSON or cut-off answer, or an
+		// outcome_unknown (master R3 round 2 on #4831: releasing on those gave
+		// free re-runs). Only a dial failure, where nothing was sent, leaves
+		// the reservation releasable.
+		client.hostedReservation.markForwarded()
+	}
 	if err != nil {
 		log.Printf("❌ Orchestrator forward failed: %v (time: %v)", err, orchestratorTime)
 	} else {
@@ -3012,6 +3148,9 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 	// response itself (#4291).
 	body := proxyResponseFor(response, proxyEnforced)
 	body.ResponsePlane = responsePlane
+	if proxyRedacted {
+		body.Redacted, body.RedactedFields = true, proxyAudit.redactedFields
+	}
 	responseBytes, err := json.Marshal(body)
 	if err != nil {
 		log.Printf("[ERROR] Failed to marshal response: %v", err)
@@ -3283,6 +3422,11 @@ func forwardToOrchestrator(req ClientRequest, user *User, client *Client, synthe
 	if disableLLMFailover {
 		orchReq.Header.Set(sharedidentity.HeaderDisableLLMFailover, sharedidentity.DisableLLMFailoverAsserted)
 	}
+	// The record text (#4726), on the same freshly built, proxy-authenticated
+	// request: no inbound header survives onto it.
+	if value := recordPromptHeaderValue(req.recordPrompt); value != "" {
+		orchReq.Header.Set(sharedidentity.HeaderRecordPrompt, value)
+	}
 
 	// #3179: stamp the VALIDATED per-user identity onto this hop.
 	//
@@ -3454,17 +3598,26 @@ func createClientHandler(w http.ResponseWriter, r *http.Request) {
 // the preview evaluates exactly what the route evaluates. nil when detection is
 // disabled for the organization or no shared engine is initialized; every
 // detector is then ABSENT to the anchored engine.
-func proxyDetectorPass(ctx context.Context, query string, user *User) *sharedpolicy.RequestResult {
+//
+// It takes the options proxyDetectorOptions resolved rather than resolving
+// them itself, so a handler that masks the prompt later masks it under the
+// options it was detected with (#4718): the posture is read once per request.
+func proxyDetectorPass(ctx context.Context, query string, opts sharedpolicy.EvalOptions, detects bool) *sharedpolicy.RequestResult {
+	if !detects {
+		return nil
+	}
+	return sharedpolicy.GetGlobalEngine().EvaluateRequest(ctx, query, opts)
+}
+
+// proxyDetectorOptions are the options /api/request's detector pass runs with
+// for user, and whether it runs: not when the organization's posture disables
+// detection or no engine is installed. The options are returned either way,
+// because the prompt is masked for the record under them too (promptForRecord),
+// and the record of a request no detector looked at must still not hold an
+// identifier.
+func proxyDetectorOptions(ctx context.Context, user *User) (sharedpolicy.EvalOptions, bool) {
 	// #2581: resolve per-org posture (org with no override → the stored policy actions decide).
 	gatewayDetectionCfg := ResolveGatewayDetectionConfig(ctx, user.OrgID)
-	if !gatewayDetectionCfg.Enabled {
-		return nil
-	}
-	sharedEngine := sharedpolicy.GetGlobalEngine()
-	if sharedEngine == nil {
-		log.Println("[Proxy] WARNING: No policy engine available (shared engine not initialized)")
-		return nil
-	}
 	skipCats := append([]sharedpolicy.PolicyCategory(nil), gatewayDetectionCfg.SkipCategories...)
 	// #3001: routed through the shared role predicate rather than a literal
 	// `== "admin"`. The literal excluded `owner`, so an owner - a strict SUPERSET
@@ -3478,7 +3631,7 @@ func proxyDetectorPass(ctx context.Context, query string, user *User) *sharedpol
 	if sharedidentity.RoleIsAdministrative(user.Role) {
 		skipCats = append(skipCats, sharedpolicy.CategoryAdminAccess)
 	}
-	return sharedEngine.EvaluateRequest(ctx, query, sharedpolicy.EvalOptions{
+	opts := sharedpolicy.EvalOptions{
 		TenantID:        user.TenantID,
 		OrgID:           user.OrgID,
 		OrgScope:        sharedpolicy.OrgScopePtr(user.OrgID), // #3048 R3 HIGH-3 (N2)
@@ -3487,7 +3640,15 @@ func proxyDetectorPass(ctx context.Context, query string, user *User) *sharedpol
 		Categories:      proxyPolicyCategories,
 		SkipCategories:  skipCats,
 		ActionOverrides: gatewayDetectionCfg.BuildActionOverrides(),
-	})
+	}
+	if !gatewayDetectionCfg.Enabled {
+		return opts, false
+	}
+	if sharedpolicy.GetGlobalEngine() == nil {
+		log.Println("[Proxy] WARNING: No policy engine available (shared engine not initialized)")
+		return opts, false
+	}
+	return opts, true
 }
 
 // policyTestHandler previews what /api/request would decide for the calling
@@ -3553,7 +3714,8 @@ func policyTestHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	evaluation := proxyDetectorPass(r.Context(), testReq.Query, user)
+	testOpts, testDetects := proxyDetectorOptions(r.Context(), user)
+	evaluation := proxyDetectorPass(r.Context(), testReq.Query, testOpts, testDetects)
 	enforced := enforceRequestPass(r.Context(), proxyRequestSeamScope, requestPassInput{
 		orgID:        auth.OrgID,
 		decisionID:   uuid.New().String(),
@@ -3563,6 +3725,8 @@ func policyTestHandler(w http.ResponseWriter, r *http.Request) {
 		user:         user,
 		userIdentity: callerUserIdentity(auth.Kind, nil, ""),
 		observation:  observationOf(evaluation),
+		// The preview is decided as the route is (#4718).
+		pep: proxyRequestPEPProfile(),
 	})
 
 	checks := []string{}
@@ -3589,6 +3753,9 @@ func policyTestHandler(w http.ResponseWriter, r *http.Request) {
 		body["blocked"] = result.Blocked
 		body["reason"] = result.Reason
 		body["triggered_policies"] = triggered
+		// The route would mask the prompt in line and forward the masked text
+		// (#4718); the preview says so rather than reading as a plain allow.
+		body["requires_redaction"] = !result.Blocked && result.RequiresRedaction
 	}
 
 	w.Header().Set("Content-Type", "application/json")

@@ -307,6 +307,7 @@ func expireEvalApprovals(db *sql.DB) {
 			continue
 		}
 		// Extract workflow_id and step_id from request_context JSON
+		recorded := false
 		if len(contextJSON) > 0 {
 			var rc map[string]interface{}
 			if err := json.Unmarshal(contextJSON, &rc); err == nil {
@@ -316,8 +317,14 @@ func expireEvalApprovals(db *sql.DB) {
 				if sid, ok := rc["step_id"].(string); ok {
 					ea.stepID = sid
 				}
+				recorded = queue.IsRecordedForm(rc, ea.requestID)
 			}
 		}
+		// #4730: the name goes into log lines and the workflow's abort reason.
+		// A row an earlier build wrote may hold a caller's text there; it is
+		// read through the record transform (the UPDATE has returned, so no
+		// lock is held).
+		ea.stepName = queue.ReadText(ctx, ea.tenantID, ea.tenantID, recorded, ea.stepName)
 		expired = append(expired, ea)
 	}
 	if err := rows.Err(); err != nil {

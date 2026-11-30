@@ -216,15 +216,40 @@ func lookupPolicyVersionsByID(ctx context.Context, db *sql.DB, policyIDs []strin
 // The MCP-plane names are retained (provenance + call-site readability); the
 // VALUES come from the shared package so they can never drift from the other
 // planes. The full canonical set is allowed | blocked | redacted |
-// needs_approval | error; needs_approval is not a terminal verdict any MCP
-// surface produces today, so it is intentionally not aliased here (the `unused`
-// linter is a CI gate). Add it when a needs_approval-emitting MCP path lands.
+// needs_approval | error. needs_approval is what the row of a call HELD for a
+// person's approval records (#4711, mcpRefusalAuditVerdict): the request
+// routes hold a challenge as a pending approval since #4370, and until #4711
+// recorded that hold as blocked, the same word as a refusal nobody can release.
 const (
-	mcpVerdictAllowed  = sharedaudit.DecisionAllowed
-	mcpVerdictBlocked  = sharedaudit.DecisionBlocked
-	mcpVerdictRedacted = sharedaudit.DecisionRedacted
-	mcpVerdictError    = sharedaudit.DecisionError
+	mcpVerdictAllowed       = sharedaudit.DecisionAllowed
+	mcpVerdictBlocked       = sharedaudit.DecisionBlocked
+	mcpVerdictRedacted      = sharedaudit.DecisionRedacted
+	mcpVerdictNeedsApproval = sharedaudit.DecisionNeedsApproval
+	mcpVerdictError         = sharedaudit.DecisionError
 )
+
+// mcpRefusalAuditVerdict is the policy_decision the audit row of a request the
+// MCP request pass did not admit records (#4711), on every route that can
+// hold (resources/query, tools/execute, check-input, the check_policy tool):
+//
+//   - needs_approval when the answer carries a pending approval: the call is
+//     waiting for a person (queued, still pending on a retry, or approved and
+//     waiting for the retry that spends it). This is the decide route's rule
+//     (held.pending != nil answers needs_approval there), so one hold is one
+//     word on every route.
+//   - blocked for everything else, including a challenge that could not be
+//     queued (approval_required), and a retry whose approval was rejected,
+//     expired, already spent or granted for a different call: nobody is
+//     waiting on those, and no review releases them.
+//
+// The HTTP answer is not derived from this: a held tool call is still 403
+// approval_pending.
+func mcpRefusalAuditVerdict(held approvalHoldResult) string {
+	if held.pending != nil {
+		return mcpVerdictNeedsApproval
+	}
+	return mcpVerdictBlocked
+}
 
 // mcpUnauthenticatedTenant is the fixed tenant_id stamped on a canonical
 // audit_logs row recorded for an UNAUTHENTICATED MCP deny (#2641 — the JSON-RPC
@@ -578,6 +603,31 @@ func writeExplainableAuditLog(
 	latencyMs int64,
 	toolIdentity ...string,
 ) {
+	writeExplainableAuditLogAs(ctx, db, mcpVerdictBlocked,
+		decisionID, requestID, tenantID, orgID, clientID, userEmail, userIDStr, userRole,
+		requestType, statement, statementHash, blockReason, topRisk, matches, correlationID, latencyMs, toolIdentity...)
+}
+
+// writeExplainableAuditLogAs is writeExplainableAuditLog recording
+// policyDecision: blocked for a refusal, needs_approval for a call held for a
+// person's approval (#4711, mcpRefusalAuditVerdict). Any other value is
+// recorded as blocked: this writer has only ever been a refusal's.
+func writeExplainableAuditLogAs(
+	ctx context.Context,
+	db *sql.DB,
+	policyDecision string,
+	decisionID, requestID string,
+	tenantID, orgID, clientID, userEmail string,
+	userIDStr, userRole string,
+	requestType, statement, statementHash, blockReason, topRisk string,
+	matches []RicherPolicyMatch,
+	correlationID string,
+	latencyMs int64,
+	toolIdentity ...string,
+) {
+	if policyDecision != mcpVerdictNeedsApproval {
+		policyDecision = mcpVerdictBlocked
+	}
 	if db == nil || decisionID == "" {
 		return
 	}
@@ -668,8 +718,10 @@ func writeExplainableAuditLog(
 			// writer used to hardcode, which the audit-summary only mapped to a block by
 			// special-case and which the audit-page action filter ('blocked') never
 			// matched. All three callers of this writer are static-block paths, so the
-			// literal is unconditionally "blocked".
-			mcpVerdictBlocked,                        // policy_decision
+			// literal was unconditionally "blocked" - until #4711: a call HELD
+			// for a person's approval is refused on the wire the same way and is
+			// recorded needs_approval (writeExplainableAuditLogAs).
+			policyDecision,                           // policy_decision
 			detailsJSON,                              // policy_details (JSONB) - decision_id still mirrored here
 			decisionID,                               // decision_id (first-class column; #2592)
 			PlaneMCP,                                 // plane

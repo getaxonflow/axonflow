@@ -1317,8 +1317,18 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 	if observation != nil {
 		decisionAudit.decisionCapabilityScoped = observation.CapabilityScoped
 	}
+	// Every row written from here must mask what these detectors matched in the
+	// prompt TEXT (#4710 M1). Read here, before resolveOutcomeModulePolicy adds
+	// the rows a fact-deciding pack states, which no text contains.
+	decisionAudit.recordMustMask = promptMatchedDetectors(outcome.StaticResult)
+	// #4707: the voice risk signal is bound to the whole request (query
+	// included), and only the approval retry it was held for may replay it.
+	moduleApprovalID, _ := approvalIDFor(r.Header.Get(approvalIDHeader), req.ApprovalID)
+	moduleCall := moduleDecideCall{query: req.Query, approvalID: moduleApprovalID,
+		clientID: client.ID, callerEmail: verifiedCallerEmail(authResult, user, userErr, req.UserToken),
+		replay: &voiceRiskReplayClaim{}}
 	modulePacks, modulePacksResolved, observation, moduleActivationErr := resolveOutcomeModulePolicy(
-		ctx, usageDB, client.OrgID, client.TenantID, stage, req.Target, req.Context, observation)
+		ctx, usageDB, client.OrgID, client.TenantID, stage, req.Target, req.Context, observation, moduleCall)
 	enforced := enforceRequestPass(ctx, decideSeamScope, requestPassInput{
 		orgID:               client.OrgID,
 		tenantID:            client.TenantID,
@@ -1393,6 +1403,12 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	enforced = held.enforced
+	// #4707: a pending approval queued for this request is linked to the voice
+	// risk signal's decision for exactly this request, so that its retry, and
+	// nothing else, may be answered after the signal expires.
+	if held.pending != nil && held.approvalID != "" {
+		linkVoiceRiskSignalApproval(ctx, usageDB, client.OrgID, client.TenantID, stage, req.Target, req.Context, moduleCall, held.approvalID)
+	}
 	decisionAudit.decisionEngine = enforced.engine
 	decisionAudit.decisionSubjectType = enforced.subjectType
 	if len(enforced.legacyValidators) > 0 {
@@ -1411,6 +1427,9 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 	}
 	decisionAudit.decisionPolicyBundle = enforced.policyBundle
 	decisionAudit.decisionPolicyPacks = enforced.policyPacks
+	if enforced.act != nil {
+		decisionAudit.hostedModuleApprovalScope = enforced.act.PEP.ScopedApprovalSources()
+	}
 	decisionAudit.fincrimeRiskScore = enforced.riskScore.auditDetail()
 	decisionAudit.fincrimeDecision = enforced.finCrimeDecision
 	decisionAudit.carryAnchoredIdentity(enforced)
@@ -1491,6 +1510,21 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 	if held.pending != nil && verdict == VerdictDeny {
 		verdict = VerdictNeedsApproval
 	}
+	// #4707: a voice risk signal's no-block that stood on an approval past its
+	// signal's expiry spends that approval's ONE replay here, on the final
+	// allow and not before: a retry the approval hold or a gate refused leaves
+	// the person's approval usable. Claimed atomically; a request that finds
+	// it already claimed is refused, so the replay stays single use even where
+	// nothing engaged the approval hold. A claim that refuses AFTER the hold
+	// spent the approval leaves it consumed: the payment then needs a fresh
+	// approval.
+	if verdict == VerdictAllow {
+		if code, reason, refused := voiceRiskClaimRefusal(claimVoiceRiskSignalReplay(ctx, usageDB, client.OrgID, client.TenantID, moduleCall.replay, enforced.principal)); refused {
+			verdict, obligations = VerdictDeny, nil
+			reasons = []string{reason}
+			decisionAudit.decisionReasonCode = code
+		}
+	}
 
 	// Persist the structured obligations (e.g. redact_pii) onto the audit row
 	// instead of flattening them into the reason text. Only the terminal
@@ -1511,6 +1545,12 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 	if decisionAudit.approvalID != "" {
 		decisionAudit.approvalBindingDigest = held.bindingDigest
 	}
+
+	// The record stores the prompt as the caller is told to forward it: masked
+	// as check-input hands it back when the decision composed a redaction, and
+	// masked for the record when it was refused (#4710).
+	decisionAudit.query = promptForDecisionRecord(ctx, req.Query, enforced, verdict != VerdictAllow, outcome.Options, observation, decisionAudit.recordMustMask)
+	decisionAudit.promptRecorded = true
 
 	traceID = recordDecideDecision(ctx, decisionID, client.OrgID, client.TenantID, stage, verdict, evaluatedPolicies, time.Since(startTime).Milliseconds(), reasons, traceID, reqContext, contextTruncated, decisionAudit)
 
@@ -2148,6 +2188,16 @@ type decisionAuditInput struct {
 	userRole  string
 	userID    int
 	query     string
+	// promptRecorded marks query as ALREADY the text the record stores (#4710):
+	// the handler masked it as the request was redacted, or for the record.
+	// Unset, writeDecisionAuditLog decides what a model request's row stores
+	// itself (queryForDecisionRecord), so a writer that forgot cannot store a
+	// refused prompt raw.
+	promptRecorded bool
+	// recordMustMask names the detectors that matched when the request was
+	// decided, set by a handler whose detector pass ran: the record mask must
+	// locate each value-category one, or the row is withheld (#4710 M1).
+	recordMustMask []string
 	// gatewayID is the gateway-asserted origin (caller_identity.gateway_id),
 	// e.g. "claude_desktop.<host>" for the Claude Desktop governance proxy
 	// (#2520). Recorded at policy_details->>'gateway_id' so Desktop traffic is
@@ -2293,6 +2343,14 @@ type decisionAuditInput struct {
 	// decisionPolicyPacks are the installed policy packs that bound, at
 	// policy_details->'policy_packs' (PRD v11 §1.9).
 	decisionPolicyPacks []string
+	// hostedModuleApprovalScope (#4742) is the Hosted module approval scope the
+	// deciding engine CARRIED, at policy_details->'hosted_module_approval_scope':
+	// the exact pack policy ids whose approval_challenge@1 that engine
+	// discharges on a Community plane edition. Policy ids only. It is recorded
+	// on every decision such an engine makes, whether or not an approval was
+	// challenged, and is empty, so omitted, for a decision by an engine that
+	// carries no scope.
+	hostedModuleApprovalScope []string
 	// approvalID names the single-use HITL grant consumed for this decision.
 	// It is copied from the server-side approval hold result, never from the
 	// request selector, so downstream action gateways can bind a final allow to
@@ -2463,6 +2521,7 @@ func writeDecisionAuditLog(ctx context.Context, db *sql.DB, decisionID, orgID, t
 		decideAuditWriteFailures.WithLabelValues("empty_decision_id").Inc()
 		return
 	}
+	audit.query = queryForDecisionRecord(ctx, orgID, tenantID, verdict, audit)
 	if policyIDs == nil {
 		policyIDs = []string{}
 	}
@@ -2599,6 +2658,9 @@ func buildDecisionAuditDetails(decisionID, stage string, policyIDs, reasons []st
 	}
 	if len(audit.decisionPolicyPacks) > 0 {
 		details["policy_packs"] = audit.decisionPolicyPacks
+	}
+	if len(audit.hostedModuleApprovalScope) > 0 {
+		details["hosted_module_approval_scope"] = audit.hostedModuleApprovalScope
 	}
 	if audit.approvalID != "" {
 		details["approval_id"] = audit.approvalID

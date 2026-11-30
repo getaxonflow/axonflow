@@ -80,7 +80,7 @@ func TestWriteMCPGateError_AnswersTheStatusOfTheLimitType(t *testing.T) {
 		// writeMinuteRateLimitErrorJSONRPC) always send Retry-After.
 		{LimitTypeDailyQuota, http.StatusTooManyRequests},
 		{LimitTypePerMinute, http.StatusTooManyRequests},
-		{LimitTypeFeatureProOnly, http.StatusForbidden},
+		{LimitTypeFeatureHostedStarterOnly, http.StatusForbidden},
 		{LimitTypeHITLApprovalsWindow, http.StatusForbidden},
 	}
 	for _, tc := range cases {
@@ -126,11 +126,11 @@ func TestWriteMCPGateError_RetryAfterFollowsTheResetTime(t *testing.T) {
 func TestEnforceMCPToolGate_FeatureProOnlyAnswers403WithoutRetryAfter(t *testing.T) {
 	rr := httptest.NewRecorder()
 	session := &mcpSession{tier: "Free", tenantID: "cs_4274_feature"}
-	tool := mcpTool{Name: mcpToolNameGetCostEstimate, RequiredTier: "Pro"}
+	tool := mcpTool{Name: mcpToolNameGetCostEstimate, RequiredTier: "HostedStarter"}
 	if !enforceMCPToolGate(context.Background(), rr, &jsonRPCRequest{ID: 1}, session, tool, nil) {
 		t.Fatal("a Free caller on a Pro-only tool was not refused")
 	}
-	assertTierGateAnswer(t, rr, LimitTypeFeatureProOnly)
+	assertTierGateAnswer(t, rr, LimitTypeFeatureHostedStarterOnly)
 	assertNoRetryAfter(t, rr)
 }
 
@@ -167,15 +167,14 @@ func TestHandleMCPToolsCall_ATierGateRefusalAnswers403OnTheWire(t *testing.T) {
 		).
 		WillReturnResult(sqlmock.NewResult(1, 1))
 
-	now := time.Now()
 	sessionID := "sess-4274-gate"
-	cacheMCPSession(t, &mcpSession{id: sessionID, createdAt: now, lastUsed: now,
-		tenantID: key, orgID: key, clientID: key, userEmail: "u@e.com", userRole: "user", tier: "Free"})
+	// #4770: the request on the session re-presents its credential.
+	authz := cacheCredentialedSession(t, sessionID, key, "secret-"+key)
 	w := mcpServerPost(t, setupMCPServerRouter(), "tools/call", "gate-4274",
 		map[string]interface{}{"name": mcpToolNameGetCostEstimate, "arguments": map[string]interface{}{"plan": "summarise the quarter"}},
-		mcpSessionHeaderKey, sessionID)
+		mcpSessionHeaderKey, sessionID, "Authorization", authz)
 
-	assertTierGateAnswer(t, w, LimitTypeFeatureProOnly)
+	assertTierGateAnswer(t, w, LimitTypeFeatureHostedStarterOnly)
 	assertNoRetryAfter(t, w)
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatalf("the refusal was not audited as the tier gate: %v", err)

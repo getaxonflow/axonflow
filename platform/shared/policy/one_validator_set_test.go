@@ -216,7 +216,7 @@ func TestEveryValidatorBearingRowDetectsTheSameOnRequestAndResponse(t *testing.T
 		if r.Class == classAlgorithmic {
 			algorithmic++
 		}
-		v := censusResolveValidator(r.PolicyID, r.Category)
+		v := censusResolveValidator(r.PolicyID, r.Category, r.Tier)
 		if v == nil {
 			continue
 		}

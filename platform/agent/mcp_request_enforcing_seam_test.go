@@ -390,6 +390,56 @@ func TestARequestRedactionIsDischargedOnlyWhereTheWireHandsTheStatementBack(t *t
 	})
 }
 
+// #4759: A STATEMENT HANDED BACK REDACTED CARRIES NO VALUE A DETECTOR OF THE
+// DECISION FOUND, WHATEVER ITS CATEGORY. Under pii=redact the permit's
+// redaction obligation names only the PII detector; an API key in the same
+// statement matched the credential detector under its stored action, and was
+// handed back raw beside `redacted: true`. A caller that forwards
+// redacted_statement forwarded the key. Every detector the decision matched in
+// a value category (sharedpolicy.RecordMasksCategory, the record's rule) now
+// masks the statement with the obligation's, in the same single mask.
+func TestARedactedStatementKeepsNoValueAnyMatchedDetectorFound(t *testing.T) {
+	w := mrsSetup(t)
+	row, probe := mrqRedactWorld(t, w.org)
+	const key = "sk-live-abcdef1234567890abcdef1234"
+	enfInstallDetectors(t, map[string]string{row: regexp.QuoteMeta(probe), "sys_sensitive_api_key": `api_key=` + regexp.QuoteMeta(key)}, nil)
+	w.mrsWire(t, w.docs)
+	statement := mrsRedactContent(probe) + ", api_key=" + key
+
+	code, raw, r := mrqCheckInput(t, mrsToken(t), statement, "")
+	if code != http.StatusOK || !r.Allowed || !r.Redacted {
+		t.Fatalf("got HTTP %d allowed=%v redacted=%v; want a redacted 200. body=%s", code, r.Allowed, r.Redacted, raw)
+	}
+	if strings.Contains(r.RedactedStatement, probe) || strings.Contains(r.RedactedStatement, key) || strings.Contains(r.RedactedStatement, "abcdef1234") {
+		t.Fatalf("the redacted statement keeps a matched value: %q", r.RedactedStatement)
+	}
+	if !strings.Contains(r.RedactedStatement, "order note:") {
+		t.Fatalf("the redacted statement lost what no detector matched: %q", r.RedactedStatement)
+	}
+	matched := false
+	for _, m := range r.PolicyInfo.MatchedPolicies {
+		matched = matched || strings.HasSuffix(m.PolicyID, "sys_sensitive_api_key") || strings.Contains(m.PolicyID, "sys__sensitive__api__key")
+	}
+	if !matched {
+		t.Fatalf("the plant needs the API key detector among the matched policies: %v", r.PolicyInfo.MatchedPolicies)
+	}
+
+	t.Run("a matched value that cannot be masked whole is refused, never handed back", func(t *testing.T) {
+		enfInstallDetectors(t, map[string]string{row: regexp.QuoteMeta(probe), "sys_sensitive_api_key": `api_key\s*[=:]`}, nil)
+		code, raw, r := mrqCheckInput(t, mrsToken(t), mrsRedactContent(probe)+"\napi_key: |\n  "+key, "")
+		if code != http.StatusForbidden || r.Allowed || strings.Contains(raw, key) || !strings.Contains(raw, string(contract.ReasonUnsupportedObligation)) {
+			t.Fatalf("got HTTP %d allowed=%v; want 403 unsupported_obligation and no key. body=%s", code, r.Allowed, raw)
+		}
+	})
+
+	t.Run("CONTROL: with no redaction obligation nothing is handed back", func(t *testing.T) {
+		code, raw, r := mrqCheckInput(t, mrsToken(t), "order note: api_key="+key, "")
+		if code != http.StatusOK || r.Redacted || r.RedactedStatement != "" {
+			t.Fatalf("got HTTP %d redacted=%v statement %q; a permit with no redaction hands nothing back. body=%s", code, r.Redacted, r.RedactedStatement, raw)
+		}
+	})
+}
+
 // TestARedactionThePassCannotPerformFailsClosed: after the engine permitted a
 // statement with a redaction of it, a redaction the pass cannot attempt fails
 // the request closed as an OUTAGE naming its cause (no engine: the enforcer not
@@ -1153,5 +1203,32 @@ func assertAnAllowNamesItsDecision(t *testing.T, out map[string]interface{}, raw
 	t.Helper()
 	if id, _ := out["decision_id"].(string); id == "" || out["policy_info"] == nil || out["engine"] != decisionEngineAnchored {
 		t.Fatalf("an allow with decision_id %v, policy_info %v, engine %v; want an anchored decision named. body=%s", out["decision_id"], out["policy_info"], out["engine"], raw)
+	}
+}
+
+// maskedBy: a discharge whose masks come only from matched detectors outside
+// the obligation masked nothing the obligation required (refused, as before
+// #4759); one the obligation's own detector masked is discharged.
+func TestMaskedByTellsTheObligationsMaskFromAMatchedDetectors(t *testing.T) {
+	res := func(ids ...string) *sharedpolicy.ResponseResult {
+		r := &sharedpolicy.ResponseResult{}
+		for _, id := range ids {
+			r.RedactedFields = append(r.RedactedFields, sharedpolicy.RedactedField{PolicyID: id})
+		}
+		return r
+	}
+	for _, c := range []struct {
+		name      string
+		results   []*sharedpolicy.ResponseResult
+		also, req bool
+	}{
+		{"nothing masked", []*sharedpolicy.ResponseResult{res()}, false, false},
+		{"the obligation's detector", []*sharedpolicy.ResponseResult{res("pii")}, false, true},
+		{"only a matched credential detector", []*sharedpolicy.ResponseResult{res("key")}, true, false},
+		{"both, across the statement and a parameter", []*sharedpolicy.ResponseResult{res("key"), res("pii")}, true, true},
+	} {
+		if also, req := maskedBy(c.results, []string{"pii"}); also != c.also || req != c.req {
+			t.Errorf("%s: also=%v req=%v; want %v %v", c.name, also, req, c.also, c.req)
+		}
 	}
 }

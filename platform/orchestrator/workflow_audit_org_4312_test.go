@@ -36,15 +36,17 @@ func (c *wcpAuditCapture) LogWorkflowOperation(_ context.Context, entry *workflo
 // plan's own OrgID is a DIFFERENT string from the org parameter on purpose: the
 // entry must carry the org the executor was called with, not the plan's.
 func TestMAPModes_WorkflowCreatedAuditCarriesTheOrg(t *testing.T) {
+	// #4779: confirm mode decides its first step at the gate.
+	withMAPEngine(t, allowedStepVerdict())
 	for _, mode := range []struct {
 		name string
 		run  func(e *MAPWCPExecutor, plan *planning.Plan, wf *Workflow) (*MAPWCPExecutionResult, error)
 	}{
 		{"confirm", func(e *MAPWCPExecutor, plan *planning.Plan, wf *Workflow) (*MAPWCPExecutionResult, error) {
-			return e.ExecuteWithConfirm(context.Background(), plan, wf, "tenant-4312", "org-4312", "user-1", "client-1")
+			return e.ExecuteWithConfirm(mapSubjectContext(), plan, wf, "tenant-4312", "org-4312", "user-1", "client-1")
 		}},
 		{"step", func(e *MAPWCPExecutor, plan *planning.Plan, wf *Workflow) (*MAPWCPExecutionResult, error) {
-			return e.ExecuteWithStep(context.Background(), plan, wf, "tenant-4312", "org-4312", "user-1", "client-1")
+			return e.ExecuteWithStep(mapSubjectContext(), plan, wf, "tenant-4312", "org-4312", "user-1", "client-1")
 		}},
 	} {
 		t.Run(mode.name, func(t *testing.T) {

@@ -9,7 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -167,12 +169,21 @@ func (e *UnifiedPolicyEngine) EvaluateRequest(ctx context.Context, input string,
 	// MatchedPolicies — closing both the enforcement and the reporting leak.
 	policies = e.filterBySegments(policies, opts.Segments)
 
+	// What this pass establishes about input for a record mask of the same text
+	// (record_decided.go, #4726): the compiled detectors that ran and accepted
+	// nothing.
+	scan := &detectorScan{text: input, unmatched: make([]scannedDetector, 0, len(policies))}
+	result.scan = scan
+
 	// Evaluate each policy
 	for i := range policies {
 		policy := &policies[i]
 
 		trace.markRan(policy.PolicyID)
 		match := e.evaluator.Evaluate(input, policy)
+		if match == nil && policy.Pattern != nil {
+			scan.unmatched = append(scan.unmatched, scannedDetector{policyID: policy.PolicyID, pattern: policy.Pattern})
+		}
 		if match != nil {
 			action := policy.GetActionForPhase(PhaseRequest)
 			// #3360: keep the row's EXPLICIT stored action beside the
@@ -246,6 +257,9 @@ func (e *UnifiedPolicyEngine) EvaluateRequest(ctx context.Context, input string,
 
 			for i := range policies {
 				policy := &policies[i]
+				if opts.ParameterCategories != nil && !opts.ParameterCategories(policy.Category) {
+					continue
+				}
 				trace.markRan(policy.PolicyID)
 				match := e.evaluator.Evaluate(paramStr, policy)
 				if match != nil {
@@ -528,32 +542,72 @@ func (e *UnifiedPolicyEngine) RedactDecided(ctx context.Context, content interfa
 // naming the content's policies. RedactDecided is this with one content, so the
 // two cannot disagree.
 func (e *UnifiedPolicyEngine) RedactDecidedBatch(ctx context.Context, contents []interface{}, phase Phase, opts EvalOptions, policyIDs []string) ([]*ResponseResult, error) {
-	if phase != PhaseRequest && phase != PhaseResponse {
-		return nil, fmt.Errorf("policy engine: redacting needs the request or the response phase, got %q", phase)
-	}
-	if opts.TenantID == "" {
-		opts.TenantID = e.config.DefaultTenant
-	}
-	loaded, err := e.loader.GetPolicies(ctx, opts.TenantID, opts.OrgScope, phase)
+	return e.RedactDecidedBatchWithMatched(ctx, contents, phase, opts, policyIDs, nil)
+}
+
+// RedactDecidedBatchWithMatched is RedactDecidedBatch that ALSO masks with
+// every detector in matched whose category is a value category (one a record
+// masks, RecordMasksCategory), in the same single mask (#4759). policyIDs are
+// required, as for RedactDecidedBatch; a matched detector the phase does not
+// load under opts, or one in a category a refusal is about (a SQL statement, a
+// dangerous command, whose text the statement IS), is not used.
+//
+// It is for a wire that hands back content it has redacted: the decision's
+// redaction obligation names the detectors its posture redacts, and a value
+// another detector of the same decision found (a credential under its stored
+// action) is otherwise handed back beside `redacted: true`.
+func (e *UnifiedPolicyEngine) RedactDecidedBatchWithMatched(ctx context.Context, contents []interface{}, phase Phase, opts EvalOptions, policyIDs, matched []string) ([]*ResponseResult, error) {
+	policies, loadedCount, opts, err := e.redactablePolicies(ctx, phase, opts)
 	if err != nil {
-		return nil, fmt.Errorf("policy engine: loading the %s-phase policies to redact: %w", phase, err)
+		return nil, err
 	}
-	policies := loaded
-	if len(opts.Categories) > 0 || len(opts.SkipCategories) > 0 {
-		policies = e.filterByCategories(policies, opts.Categories, opts.SkipCategories)
-	}
-	policies = e.filterByToolCapability(policies, opts.ToolIdentity)
-	policies = e.filterBySegments(policies, opts.Segments)
 
 	want := make(map[string]bool, len(policyIDs))
 	for _, id := range policyIDs {
 		want[id] = true
 	}
+	also := make(map[string]bool, len(matched))
+	for _, id := range matched {
+		also[id] = true
+	}
 	var named []*CompiledPolicy
+	// Each content on its own: a label ending one content is not the start of
+	// a value in the next (#4775 review).
+	var scannables []string
+	if len(also) > 0 {
+		for _, c := range contents {
+			scannables = append(scannables, e.toScannable(c))
+		}
+	}
 	for i := range policies {
-		if want[policies[i].PolicyID] {
-			delete(want, policies[i].PolicyID)
+		id := policies[i].PolicyID
+		switch {
+		case want[id]:
+			delete(want, id)
 			named = append(named, &policies[i])
+		case also[id] && RecordMasksCategory(policies[i].Category):
+			delete(also, id)
+			// As a record masks it (redactForRecord): an assignment detector,
+			// which finds a LABEL, masks from the label through the value it
+			// assigns, and a value whose extent cannot be stated is not handed
+			// back (ErrValueCannotBeMasked).
+			span, label := recordSpan(&policies[i])
+			if label != nil {
+				present := false
+				for _, text := range scannables {
+					if !label.MatchString(text) {
+						continue
+					}
+					present = true
+					if !recordAssignmentExtentsKnown(label, span.Pattern, text) {
+						return nil, fmt.Errorf("policy engine: %s matched a label whose value's extent cannot be stated: %w", id, ErrValueCannotBeMasked)
+					}
+				}
+				if !present {
+					continue
+				}
+			}
+			named = append(named, span)
 		}
 	}
 	if len(want) > 0 {
@@ -566,13 +620,372 @@ func (e *UnifiedPolicyEngine) RedactDecidedBatch(ctx context.Context, contents [
 	}
 	results := make([]*ResponseResult, 0, len(contents))
 	for _, content := range contents {
-		r, err := e.redactOne(content, phase, opts, named, len(loaded))
+		r, err := e.redactOne(content, phase, opts, named, loadedCount)
 		if err != nil {
 			return nil, err
 		}
 		results = append(results, r)
 	}
 	return results, nil
+}
+
+// recordLabelSource is the part of an assignment detector's pattern up to and
+// including its assignment operator, `[=:]` at the top level of the pattern:
+// a detector that finds the LABEL of a secret (`api_key=`, `token:`,
+// `credentials=`), as five of the six shipped sensitive-data rows do, or a
+// label and a value it stops early (`password=` then a run of non-space,
+// non-quote characters, the sixth; migrations/core/035). A label inside
+// groups that close at the very end of the pattern counts too. ok is false
+// for a pattern with no such operator.
+func recordLabelSource(src string) (string, bool) {
+	depth := 0
+	for i := 0; i < len(src); i++ {
+		switch c := src[i]; {
+		case c == '\\':
+			i++
+		case strings.HasPrefix(src[i:], "[=:]") || strings.HasPrefix(src[i:], "[:=]"):
+			// The operator class in either order: a tenant-authored detector
+			// written `[:=]` finds a label as the shipped `[=:]` ones do (#4759).
+			rest := src[i+4:]
+			if depth == 0 {
+				return src[:i+4], true
+			}
+			if rest == strings.Repeat(")", depth) {
+				return src, true
+			}
+			return "", false
+		case c == '[':
+			for i++; i < len(src) && src[i] != ']'; i++ {
+				if src[i] == '\\' {
+					i++
+				}
+			}
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+		}
+	}
+	return "", false
+}
+
+// recordAssignmentValue is what a record mask appends to such a pattern: the
+// whole value the label assigns, and the rest of the line it ends on (#4727
+// N2, #4732 residuals 2 and 3). A quoted value runs through its closing quote,
+// spaces, commas and escaped quotes included, and a JSON object or array
+// through its matching bracket, to recordValueDepth levels of nesting; after
+// either, the rest of that line is masked too, so a second quoted part
+// (a doubled SQL quote, `"a" + "b"`) or a value after an empty one (`"" s3cret`) is
+// never left readable. Anything else (a bare token, `Bearer <token>`,
+// `abc,def;ghi`) runs through the end of the line. A value whose extent this
+// cannot state is refused by recordAssignmentExtentsKnown instead, so the
+// record is withheld.
+var recordAssignmentValue = `[ \t]*(?:(?:` + recordQuoted + `|` + recordJSON(recordValueDepth) + `)[^\n]*|[^\n]*)`
+
+const (
+	recordQuoted     = `"(?:[^"\\]|\\[\s\S])*"|'(?:[^'\\]|\\[\s\S])*'`
+	recordValueDepth = 4
+)
+
+// recordJSON matches a JSON object or array with up to depth levels nested
+// inside it, its strings read as JSON strings (a bracket inside one does not
+// count).
+func recordJSON(depth int) string {
+	inner := `(?:"(?:[^"\\]|\\[\s\S])*"|[^{}\[\]"]`
+	if depth > 0 {
+		inner += `|` + recordJSON(depth-1)
+	}
+	inner += `)*`
+	return `\{` + inner + `\}|\[` + inner + `\]`
+}
+
+// recordAssignmentExtentsKnown reports whether every value the label pattern
+// assigns in content has an extent the record span covers: it reads the
+// extent independently (a quote to its closing quote, a bracket to its match,
+// then the rest of the line; a bare value to the end of the line) and requires
+// span to reach at least that far from the label. It is false, so the record is
+// withheld, for an unterminated quote; a bracket that does not close, nests
+// deeper than recordValueDepth or holds a single quote (a quoting the span does
+// not read); a label that ends its line with more text after it; and a bare
+// value that continues onto later lines (a YAML block indicator `|` or `>`,
+// alone or after a tag or an anchor; a trailing backslash, after a bare or a
+// quoted value; a PEM `-----BEGIN` block; a comment where the value should be,
+// with the value on the lines below) (#4732 residuals 1 and 3, #4753 round 2).
+// The multi-line shapes it does NOT recognise, and so masks to the end of the
+// first line only, are listed on #4732: a triple-quoted string, wrapped base64
+// with no PEM header, a plain multi-line scalar, `=( ... )`, a multi-line
+// backtick string and a heredoc.
+func recordAssignmentExtentsKnown(label, span *regexp.Regexp, content string) bool {
+	for _, loc := range label.FindAllStringIndex(content, -1) {
+		i := loc[1]
+		for i < len(content) && (content[i] == ' ' || content[i] == '\t') {
+			i++
+		}
+		if i == len(content) {
+			continue
+		}
+		end := 0
+		switch c := content[i]; c {
+		case '"', '\'':
+			n, ok := recordQuoteEnd(content[i+1:], c)
+			if !ok {
+				return false
+			}
+			end = recordLineEnd(content, i+1+n)
+			if recordLineContinues(content[i+1+n : end]) {
+				return false
+			}
+		case '{', '[':
+			n, ok := recordBracketEnd(content[i:])
+			if !ok {
+				return false
+			}
+			end = recordLineEnd(content, i+n)
+			if recordLineContinues(content[i+n : end]) {
+				return false
+			}
+		case '\n', '\r':
+			if strings.TrimSpace(content[i:]) != "" {
+				return false
+			}
+			continue
+		default:
+			end = recordLineEnd(content, i)
+			rest := strings.TrimSpace(content[i:end])
+			if recordBlockIndicator(rest) || recordLineContinues(rest) || strings.Contains(rest, "-----BEGIN") {
+				return false
+			}
+			// A comment where the value should be, and more text below: the
+			// value is on the following lines.
+			if strings.HasPrefix(rest, "#") && strings.TrimSpace(content[end:]) != "" {
+				return false
+			}
+		}
+		m := span.FindStringIndex(content[loc[0]:])
+		if m == nil || m[0] != 0 || loc[0]+m[1] < end {
+			return false
+		}
+	}
+	return true
+}
+
+// recordLineContinues reports whether the rest of a line ends in a backslash:
+// the value continues on the next line.
+func recordLineContinues(rest string) bool {
+	return strings.HasSuffix(strings.TrimSpace(rest), "\\")
+}
+
+// recordBlockIndicator reports whether a bare value opens a YAML block scalar:
+// `|` or `>`, alone or after tags and anchors (`!!binary |`, `&key >-`).
+func recordBlockIndicator(rest string) bool {
+	for {
+		rest = strings.TrimLeft(rest, " \t")
+		if !strings.HasPrefix(rest, "!") && !strings.HasPrefix(rest, "&") {
+			break
+		}
+		n := strings.IndexAny(rest, " \t")
+		if n < 0 {
+			return false
+		}
+		rest = rest[n:]
+	}
+	return strings.HasPrefix(rest, "|") || strings.HasPrefix(rest, ">")
+}
+
+// recordLineEnd is the index of the end of the line holding position i.
+func recordLineEnd(content string, i int) int {
+	if n := strings.IndexByte(content[i:], '\n'); n >= 0 {
+		return i + n
+	}
+	return len(content)
+}
+
+// recordQuoteEnd is the offset just past the quote q that closes s, a
+// backslash escaping the next byte; ok is false when none does.
+func recordQuoteEnd(s string, q byte) (int, bool) {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case q:
+			return i + 1, true
+		}
+	}
+	return 0, false
+}
+
+// recordBracketEnd is the offset just past the bracket that closes the one s
+// opens, double-quoted strings read as JSON strings; ok is false when it does
+// not close, nests deeper than recordValueDepth, or a single quote appears
+// outside a string.
+func recordBracketEnd(s string) (int, bool) {
+	depth, inString := 0, false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inString {
+			switch c {
+			case '\\':
+				i++
+			case '"':
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '\'':
+			return 0, false
+		case '{', '[':
+			depth++
+			if depth > recordValueDepth+1 {
+				return 0, false
+			}
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				return i + 1, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// recordSpan is the policy a RECORD masks with: the policy itself, or, for an
+// assignment detector (recordLabelSource), a copy whose pattern is its label
+// followed by the whole value assigned (recordAssignmentValue), and the label
+// alone, for recordAssignmentExtentsKnown. Masking the label alone, or a value
+// cut at its first space, comma or quote, would leave a refused credential
+// readable in the record (#4710 R3 M1, #4727 N2). Only the record pass uses
+// it; live redaction is unchanged. Both expressions were compiled with the
+// policy (recordExpressionsFor, from the COMPILED pattern, so the flags the
+// loader applied are kept): nothing is compiled here (#4726).
+func recordSpan(p *CompiledPolicy) (*CompiledPolicy, *regexp.Regexp) {
+	if p.Pattern == nil {
+		return p, nil
+	}
+	exprs := recordExpressionsOf(p)
+	if exprs.label == nil {
+		return p, nil
+	}
+	c := *p
+	c.Pattern, c.PatternStr = exprs.span, exprs.span.String()
+	return &c, exprs.label
+}
+
+// redactablePolicies loads the phase's policies and filters them exactly as
+// the phase's evaluation filters them under opts, for a redaction: the one load
+// RedactDecidedBatch and RedactForRecord share, so the two can never mask with
+// a different policy set for the same options. It returns the filtered set, how
+// many the loader returned and opts with the default tenant applied.
+func (e *UnifiedPolicyEngine) redactablePolicies(ctx context.Context, phase Phase, opts EvalOptions) ([]CompiledPolicy, int, EvalOptions, error) {
+	if phase != PhaseRequest && phase != PhaseResponse {
+		return nil, 0, opts, fmt.Errorf("policy engine: redacting needs the request or the response phase, got %q", phase)
+	}
+	if opts.TenantID == "" {
+		opts.TenantID = e.config.DefaultTenant
+	}
+	loaded, err := e.loader.GetPolicies(ctx, opts.TenantID, opts.OrgScope, phase)
+	if err != nil {
+		return nil, 0, opts, fmt.Errorf("policy engine: loading the %s-phase policies to redact: %w", phase, err)
+	}
+	policies := loaded
+	if len(opts.Categories) > 0 || len(opts.SkipCategories) > 0 {
+		policies = e.filterByCategories(policies, opts.Categories, opts.SkipCategories)
+	}
+	policies = e.filterByToolCapability(policies, opts.ToolIdentity)
+	policies = e.filterBySegments(policies, opts.Segments)
+	return policies, len(loaded), opts, nil
+}
+
+// RedactForRecord masks content with every enabled policy the phase loads
+// under opts whose category keep admits, whatever action each row stores
+// (#4710). It is the transform a RECORD of a request uses: a refused model
+// request is stored with every value a detector matches masked, except in the
+// categories a refusal is ABOUT (a SQL statement, a dangerous command), which
+// stay readable. It is RedactDecidedBatch's load, filter and redactor with a
+// different selection, and so not a second masking implementation.
+//
+// mustMask names the detectors that matched when the request was decided. Each
+// one in a category keep admits must be among the policies this pass masked
+// with a match: a deciding detector whose value the record pass cannot locate
+// (a policy the phase no longer loads, a pattern that changed, a match the cap
+// would drop) FAILS the call, so the caller stores the withheld text rather
+// than a record that still holds the value the decision was about.
+//
+// A disabled policy needs no filter here: the evaluator redactOne matches with
+// skips it (PatternEvaluator.EvaluateAll), as it does for RedactDecidedBatch.
+func (e *UnifiedPolicyEngine) RedactForRecord(ctx context.Context, content interface{}, phase Phase, opts EvalOptions, keep func(PolicyCategory) bool, mustMask []string) (*ResponseResult, error) {
+	return e.redactForRecord(ctx, content, phase, opts, keep, mustMask, nil)
+}
+
+// redactForRecord is RedactForRecord, given what a decision's detector pass
+// already established about this content (record_decided.go): decided is the
+// scan of the request evaluation that read EXACTLY this text, or nil. A
+// detector that scan ran, as the compiled pattern this pass would mask with,
+// and that accepted nothing, is not run again: its answer here would be the
+// same. An assignment detector is masked with a longer expression than the
+// decision matched with, so the scan never clears it; its label is tried
+// first, and where the label is absent its long expression cannot match
+// either (the expression starts with the label) and is not run.
+func (e *UnifiedPolicyEngine) redactForRecord(ctx context.Context, content interface{}, phase Phase, opts EvalOptions, keep func(PolicyCategory) bool, mustMask []string, decided *detectorScan) (*ResponseResult, error) {
+	policies, loadedCount, opts, err := e.redactablePolicies(ctx, phase, opts)
+	if err != nil {
+		return nil, err
+	}
+	var named []*CompiledPolicy
+	categoryOf := make(map[string]PolicyCategory, len(policies))
+	scannable := e.toScannable(content)
+	var cleared map[string]*regexp.Regexp
+	if phase == PhaseRequest {
+		cleared = decided.foundNothingIn(scannable)
+	}
+	for i := range policies {
+		categoryOf[policies[i].PolicyID] = policies[i].Category
+		if keep(policies[i].Category) {
+			span, label := recordSpan(&policies[i])
+			if label == nil {
+				if policies[i].Pattern != nil && cleared[policies[i].PolicyID] == policies[i].Pattern {
+					continue
+				}
+				named = append(named, span)
+				continue
+			}
+			if !label.MatchString(scannable) {
+				continue
+			}
+			if !recordAssignmentExtentsKnown(label, span.Pattern, scannable) {
+				return nil, fmt.Errorf("policy engine: %s matched a label whose value's extent the record pass cannot state: %w", policies[i].PolicyID, ErrValueCannotBeMasked)
+			}
+			named = append(named, span)
+		}
+	}
+	result, err := e.redactOne(content, phase, opts, named, loadedCount)
+	if err != nil {
+		return nil, err
+	}
+	if len(mustMask) == 0 {
+		return result, nil
+	}
+	masked := make(map[string]bool, len(result.MatchedPolicies))
+	for _, m := range result.MatchedPolicies {
+		masked[m.PolicyID] = true
+	}
+	var unlocated []string
+	for _, id := range mustMask {
+		cat, loaded := categoryOf[id]
+		switch {
+		case loaded && !keep(cat):
+			// A category the record keeps readable: nothing to mask.
+		case !loaded || !masked[id]:
+			unlocated = append(unlocated, id)
+		}
+	}
+	if len(unlocated) > 0 {
+		sort.Strings(unlocated)
+		return nil, fmt.Errorf("policy engine: the decision matched %v and the record pass could not locate that match to mask it", unlocated)
+	}
+	return result, nil
 }
 
 // redactOne masks one content with the named policies RedactDecidedBatch

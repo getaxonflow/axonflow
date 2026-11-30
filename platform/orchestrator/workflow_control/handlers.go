@@ -4,6 +4,7 @@
 package workflow_control
 
 import (
+	"axonflow/platform/agent/hitl/queue"
 	"encoding/json"
 	"errors"
 	"log"
@@ -454,6 +455,8 @@ func (h *Handler) StepGate(w http.ResponseWriter, r *http.Request) {
 	// from the agent's governed forward, so the header cannot be a direct
 	// caller's self-asserted value.
 	req.Email = r.Header.Get("X-User-Email")
+	// The hold's requester: the verified email, else the credential (#4816 R3).
+	req.Requester = GateRequester(r.Context(), req.Email, clientID)
 
 	response, err := h.service.StepGate(r.Context(), workflowID, stepID, &req, tenantID, orgID, userID, clientID)
 	if err != nil {
@@ -873,7 +876,10 @@ func (h *Handler) ApproveStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.service.ApproveStep(r.Context(), workflowID, stepID, scope.TenantID, scope.OrgID, approvedBy, comment); err != nil {
+	// #4724: the reviewer a clause-bearing step is checked against, from a
+	// verified identity only (ReviewerFromRequest).
+	ctx := WithStepReviewer(r.Context(), ReviewerFromRequest(r))
+	if err := h.service.ApproveStep(ctx, workflowID, stepID, scope.TenantID, scope.OrgID, approvedBy, comment); err != nil {
 		h.writeApproveStepError(w, workflowID, stepID, err)
 		return
 	}
@@ -896,6 +902,11 @@ func (h *Handler) ApproveStep(w http.ResponseWriter, r *http.Request) {
 // writeApproveStepError answers a refused ApproveStep: each named refusal with
 // its status and code, anything else as an internal error.
 func (h *Handler) writeApproveStepError(w http.ResponseWriter, workflowID, stepID string, err error) {
+	// #4724: a reviewer the step's clause does not admit is FORBIDDEN, told
+	// the reason code only, as on the agent queue.
+	if h.writeReviewerRefusal(w, err) {
+		return
+	}
 	// #4254: an approval after its queue row's expiry is refused, and an
 	// expiry that cannot be read refuses rather than approving blind. Each
 	// is named, never answered as an internal error.
@@ -984,7 +995,15 @@ func (h *Handler) RejectStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.service.RejectStep(r.Context(), workflowID, stepID, scope.TenantID, scope.OrgID, rejectedBy, reason); err != nil {
+	ctx := WithStepReviewer(r.Context(), ReviewerFromRequest(r))
+	if err := h.service.RejectStep(ctx, workflowID, stepID, scope.TenantID, scope.OrgID, rejectedBy, reason); err != nil {
+		if h.writeReviewerRefusal(w, err) {
+			return
+		}
+		if errors.Is(err, ErrApprovalStateUnreadable) {
+			h.writeError(w, http.StatusServiceUnavailable, "APPROVAL_STATE_UNREADABLE", err.Error())
+			return
+		}
 		if strings.Contains(err.Error(), "not found") {
 			h.writeError(w, http.StatusNotFound, "NOT_FOUND", "Step not found")
 			return
@@ -1350,4 +1369,19 @@ func (h *Handler) ResumeFromCheckpoint(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.writeJSON(w, http.StatusOK, resp)
+}
+
+// writeReviewerRefusal answers a reviewer-clause refusal 403 with its reason
+// code (queue.ReviewerRefusal.Public), and reports whether err was one.
+func (h *Handler) writeReviewerRefusal(w http.ResponseWriter, err error) bool {
+	if !errors.Is(err, queue.ErrReviewerNotEligible) {
+		return false
+	}
+	msg := queue.ErrReviewerNotEligible.Error()
+	var refusal *queue.ReviewerRefusal
+	if errors.As(err, &refusal) {
+		msg = refusal.Public()
+	}
+	h.writeError(w, http.StatusForbidden, "REVIEWER_NOT_ELIGIBLE", msg)
+	return true
 }

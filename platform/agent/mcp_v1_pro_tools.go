@@ -5,11 +5,16 @@
 // existing platform capabilities to AI agents via MCP, with tier gates
 // per the locked freemium model:
 //
-//   axonflow_get_tenant_id       — Free + Pro, no gate; returns tenant identity + tier + upgrade prompt
-//   axonflow_request_approval    - Free=2 per rolling 7d, Pro=20; wraps HITL queue create
+//   axonflow_get_tenant_id       — every tier, no gate; returns tenant identity + tier + upgrade prompt
+//   axonflow_request_approval    - Free=2 per rolling 7d, Hosted Starter=20; wraps HITL queue create
 //   axonflow_create_tenant_policy - retired in v11 (PRD v11 §1.2): refuses on every deployment and writes nothing
-//   axonflow_get_cost_estimate   — Pro only; wraps cost_estimation_handler
-//   axonflow_list_pro_features   — Free + Pro, pure data tool; surfaces locked Pro feature list
+//   axonflow_get_cost_estimate   — Hosted Starter only; wraps cost_estimation_handler
+//   axonflow_list_hosted_starter_features — every tier, pure data tool; what Hosted Starter adds
+//
+// The paid rung was "Pro" (Plugin Pro) until #4821 retired that product and
+// renamed it Hosted Starter. axonflow_list_pro_features is kept for one minor
+// as a deprecated alias of axonflow_list_hosted_starter_features (callable by
+// name, absent from tools/list), because the OpenClaw plugin calls it by name.
 //
 // Tier gating is enforced centrally by enforceMCPToolGate() at tools/call
 // dispatch — each tool body assumes the gate has already passed. On gate
@@ -41,7 +46,13 @@ const (
 	mcpToolNameRequestApproval    = "axonflow_request_approval"
 	mcpToolNameCreateTenantPolicy = "axonflow_create_tenant_policy"
 	mcpToolNameGetCostEstimate    = "axonflow_get_cost_estimate"
-	mcpToolNameListProFeatures    = "axonflow_list_pro_features"
+	// mcpToolNameListHostedStarterFeatures replaced axonflow_list_pro_features
+	// in #4821 PR-2.
+	mcpToolNameListHostedStarterFeatures = "axonflow_list_hosted_starter_features"
+	// mcpToolNameListProFeatures is the DEPRECATED alias (master's ruling C on
+	// #4821): answered like the new tool, never listed, removed a minor after
+	// the OpenClaw plugin stops calling it.
+	mcpToolNameListProFeatures = "axonflow_list_pro_features"
 )
 
 // v1ProMCPTools returns the 5 V1 Plugin Pro tool definitions with their
@@ -51,7 +62,7 @@ func v1ProMCPTools() []mcpTool {
 	return []mcpTool{
 		{
 			Name:        mcpToolNameGetTenantID,
-			Description: "Return the calling tenant's identity, current tier, and Pro upgrade URL. Use when the user asks how to upgrade, what tier they're on, or for their tenant ID for Stripe Checkout. Available to all tiers.",
+			Description: "Return the calling tenant's identity, current tier, and Hosted Starter upgrade URL. Use when the user asks how to upgrade, what tier they're on, or for their tenant ID for Stripe Checkout. Available to all tiers.",
 			InputSchema: map[string]interface{}{
 				"type":       "object",
 				"properties": map[string]interface{}{},
@@ -129,7 +140,7 @@ func v1ProMCPTools() []mcpTool {
 		},
 		{
 			Name:        mcpToolNameGetCostEstimate,
-			Description: "Estimate the LLM token cost of a planned multi-step operation BEFORE running it. Pro-tier feature. Returns input/output token estimates, total cost in USD, and per-step breakdown.",
+			Description: "Estimate the LLM token cost of a planned multi-step operation BEFORE running it. Hosted Starter feature. Returns input/output token estimates, total cost in USD, and per-step breakdown.",
 			InputSchema: map[string]interface{}{
 				"type": "object",
 				"properties": map[string]interface{}{
@@ -144,12 +155,12 @@ func v1ProMCPTools() []mcpTool {
 				},
 				"required": []string{"plan"},
 			},
-			RequiredTier:   "Pro",
+			RequiredTier:   string(license.TierHostedStarter),
 			FreeUsageLimit: nil,
 		},
 		{
-			Name:        mcpToolNameListProFeatures,
-			Description: "Return the locked V1 Plugin Pro feature list as data. Use when the user asks 'what would I get if I upgraded?' Available to all tiers.",
+			Name:        mcpToolNameListHostedStarterFeatures,
+			Description: "Return what the Hosted Starter plan includes, as data. Use when the user asks 'what would I get if I upgraded?' Available to all tiers.",
 			InputSchema: map[string]interface{}{
 				"type":       "object",
 				"properties": map[string]interface{}{},
@@ -183,18 +194,16 @@ func filterMCPToolsByTier(tools []mcpTool, callerTier string) []mcpTool {
 	return out
 }
 
-// saasPluginTierRank ranks SaaS Plugin tiers for the tier-gating framework.
-// Free=0, Pro=1, Premium=2. Unknown tiers return 0 (most-restrictive). The
+// saasPluginTierRank ranks Hosted tiers for the tier-gating framework:
+// Free=0, Hosted Starter=1. Unknown tiers return 0 (most-restrictive). The
 // rank is internal to the framework — the same Tier strings are still
 // stored verbatim in DB / envelopes / wire responses.
 func saasPluginTierRank(tier string) int {
 	switch tier {
 	case string(license.TierFree):
 		return 0
-	case string(license.TierPro):
+	case string(license.TierHostedStarter):
 		return 1
-	case string(license.TierPremium):
-		return 2
 	default:
 		return 0 // unknown → most-restrictive (gates fail closed)
 	}
@@ -210,7 +219,7 @@ func saasPluginTierRank(tier string) int {
 //     no-op; underlying API services (e.g. policy_api_service.CreatePolicy
 //     gates on IsPaidTier; hitl/handler.go gates on IsHITLApprovalEnabled)
 //     remain authoritative for the self-hosted license tier axis.
-//  2. RequiredTier non-empty + SaaS caller below it → emit feature_pro_only envelope
+//  2. RequiredTier non-empty + SaaS caller below it → emit the feature-gate envelope (limit_type feature_pro_only)
 //  3. FreeUsageLimit non-nil + SaaS caller is Free + count check fails → emit graduated envelope
 //
 // Every refusal goes through writeMCPGateError, which answers the gate's
@@ -224,18 +233,18 @@ func enforceMCPToolGate(ctx context.Context, w http.ResponseWriter, req *jsonRPC
 		return false
 	}
 
-	// Gate 1: RequiredTier (binary Pro-only / Premium-only)
+	// Gate 1: RequiredTier (binary: Hosted Starter only)
 	if tool.RequiredTier != "" {
 		callerRank := saasPluginTierRank(session.tier)
 		neededRank := saasPluginTierRank(tool.RequiredTier)
 		if callerRank < neededRank {
-			writeMCPGateError(w, req, LimitTypeFeatureProOnly, session.tier, 0, 0, "", nil)
+			writeMCPGateError(w, req, LimitTypeFeatureHostedStarterOnly, session.tier, 0, 0, "", nil)
 			return true
 		}
 	}
 
 	// Gate 2: Graduated usage caps. Resolve limits from the caller's
-	// tier (Free=2 HITL, Pro=20, Enterprise=-1 unlimited).
+	// tier (Free=2 HITL, Hosted Starter=20, Enterprise=-1 unlimited).
 	// Self-hosted tiers (Community/Evaluation/Enterprise) have -1 for
 	// SaaS-specific fields and skip this gate.
 	if tool.FreeUsageLimit != nil {
@@ -285,7 +294,7 @@ func writeMCPGateError(w http.ResponseWriter, req *jsonRPCRequest, limitType, ti
 		Window:    window,
 		ResetsAt:  resetsAt,
 		Upgrade: upgradeBlock{
-			Tier:       "Pro",
+			Tier:       string(license.TierHostedStarter),
 			Wording:    wording,
 			CompareURL: v1ProUpgradeCompareURL,
 			BuyURL:     v1ProUpgradeBuyURL,
@@ -519,7 +528,7 @@ func mcpToolCreateTenantPolicy(_ *mcpSession, _ map[string]interface{}) (interfa
 
 // mcpToolGetCostEstimate — Tool 4: proxies to the orchestrator's
 // authoritative cost-estimation pipeline. Gate has already verified
-// caller is Pro+ (per RequiredTier="Pro" on the tool definition).
+// caller is on Hosted Starter (per RequiredTier on the tool definition).
 //
 // Implementation per umbrella #1958 + sub-issue #1972 (PR3). Builds a
 // single-step workflow from the user's free-text plan + model and
@@ -529,7 +538,7 @@ func mcpToolCreateTenantPolicy(_ *mcpSession, _ map[string]interface{}) (interfa
 //   - Per-model pricing lookup via pricingConfig
 //   - Per-step breakdown (returned for Evaluation+ tier; SaaS Pro
 //     buyers get aggregate only since the deployment runs at the
-//     baseline tier — Pro/Premium SaaS Plugin tiers are tenant-scoped,
+//     baseline tier — the Hosted Starter tier is tenant-scoped,
 //     not deployment-scoped)
 //   - Per-tenant daily rate-limit (MaxCostEstimatesPerDay; bumping
 //     for SaaS Plugin tiers is a separate follow-up)
@@ -612,54 +621,57 @@ func deriveProviderFromModel(model string) string {
 	}
 }
 
-// mcpToolListProFeatures — Tool 5: pure data tool. Returns the locked V1
-// Plugin Pro feature list per umbrella #1958. So a Free user's AI can
-// answer "what would I get if I upgraded?" without reading docs.
+// mcpToolListHostedStarterFeatures — Tool 5: pure data tool. Returns what the
+// Hosted Starter plan includes, so a user's AI can answer "what would I get
+// if I upgraded?" without reading docs. It answered Plugin Pro's
+// $9.99 / 90-day list until #4821 retired that product.
 //
-// All values are derived from package-level constants in
-// community_saas_ratelimit_response.go + tier_support.go; never
-// hand-typed here so the locked numbers stay consistent across surfaces.
-func mcpToolListProFeatures(session *mcpSession) (interface{}, error) {
+// The plan's numbers are the deployment's own Hosted Starter configuration
+// (hostedStarterPlanLimits, the source the checkout and billing status read),
+// never hand-typed here. Where the deployment has no Hosted Starter plan
+// configured, the answer says so and names no numbers.
+func mcpToolListHostedStarterFeatures(session *mcpSession) (interface{}, error) {
 	currentTier := session.tier
 	if currentTier == "" {
 		currentTier = "self-hosted"
 	}
-	return map[string]interface{}{
+	out := map[string]interface{}{
 		"success":      true, // explicit success flag for LLM consumers (#1986)
 		"current_tier": currentTier,
+		"plan":         "Hosted Starter",
+		"tier":         string(license.TierHostedStarter),
 		"pricing": map[string]interface{}{
-			"price_usd":     9.99,
-			"duration_days": 90,
-			"renewal":       "one-time (re-purchase to extend; no auto-renewal)",
-		},
-		"differentiators": []map[string]interface{}{
-			{
-				"id":         "daily_quota",
-				"capability": "Daily quota",
-				"free":       "200 events/day",
-				"pro":        "2,000 events/day (10× Free)",
-			},
-			{
-				"id":         "audit_retention",
-				"capability": "Audit retention",
-				"free":       "3 days",
-				"pro":        "30 days (10× Free)",
-			},
-			{
-				"id":         "hitl_approvals",
-				"capability": "HITL approval gating",
-				"free":       "2 per rolling 7 days",
-				"pro":        "Up to 20/week",
-			},
-			{
-				"id":         "cost_preflight",
-				"capability": "LLM cost pre-flight",
-				"free":       "Not available",
-				"pro":        "Available",
-			},
+			"price_usd_monthly": hostedStarterPriceUSDMonthly,
+			"renewal":           "monthly subscription",
 		},
 		"upgrade_url": v1ProUpgradeCompareURL,
 		"buy_url":     v1ProUpgradeBuyURL,
-		"tone":        "Free validates the workflow. Pro raises the caps when AxonFlow becomes part of your real workflow.",
-	}, nil
+		"tone":        "Hosted Starter raises the limits for hosted governance; self-hosted Community Edition stays free.",
+	}
+	limits, err := hostedStarterPlanLimits()
+	if err != nil {
+		out["plan_configured"] = false
+		return out, nil
+	}
+	out["plan_configured"] = true
+	out["included"] = map[string]interface{}{
+		"governed_events_per_month":  limits.GovernedEvents,
+		"case_evaluations_per_month": limits.Cases,
+		"seats":                      limits.Seats,
+		"standard_integrations":      limits.Integrations,
+		"audit_retention_days":       limits.RetentionDays,
+		"burst_per_minute":           limits.BurstPerMinute,
+	}
+	// No "free" column (#4821 PR-2 R3 on #4872): under the enforcing Hosted
+	// paid gate an unsubscribed tenant is refused 402 before any of these
+	// apply, and the numbers were hand-typed (the audit retention a
+	// non-subscribed Hosted tenant actually gets is #4870). Free use is
+	// self-hosted Community Edition.
+	out["differentiators"] = []map[string]interface{}{
+		{"id": "governed_events", "capability": "Governed events", "hosted_starter": fmt.Sprintf("%d per month", limits.GovernedEvents)},
+		{"id": "audit_retention", "capability": "Audit retention", "hosted_starter": fmt.Sprintf("%d days", limits.RetentionDays)},
+		{"id": "hitl_approvals", "capability": "HITL approval gating", "hosted_starter": fmt.Sprintf("Up to %d/week", license.GetTierLimits(license.TierHostedStarter).MaxHITLApprovalsPerWeek)},
+		{"id": "cost_preflight", "capability": "LLM cost pre-flight", "hosted_starter": "Available"},
+	}
+	return out, nil
 }

@@ -1,6 +1,6 @@
 {
   "schema": "1.1",
-  "platform_version": "11.5.1",
+  "platform_version": "11.6.0",
   "generated": "2026-11-06",
   "scan_roots": [
     "platform/agent",
@@ -235,6 +235,38 @@
       },
       "matrix_disagreement": "matrix_cites_wrong_mechanism",
       "notes": "Held to Enterprise by the build tag, which is the row's own build_tag and sync. This row and the living feature matrix disagree about the MECHANISM; the class is on matrix_disagreement and the narrative is in technical-docs/capability-census-disagreements.tsv, which the community sync excludes."
+    },
+    {
+      "id": "compliance.kr_ai_governance",
+      "title": "Korean AI governance typed policy pack",
+      "family": "compliance",
+      "summary": "The versioned Enterprise kr-ai-governance policy pack (#4706, ADR-071) and its fact producer: typed Korean AI governance facts and an operator-reviewed applicability profile become detector facts the pack's typed controls decide on the Decision API, for the organizations, tenants and tool targets the profile activates.",
+      "minimum_edition": "enterprise",
+      "source_classification": "enterprise_implementation",
+      "build_tag": "split",
+      "sync": "stub",
+      "topologies": [
+        "self_hosted"
+      ],
+      "refusal_reasons": [
+        "edition_required"
+      ],
+      "implementation": [
+        "ee/policy-packs/kr-ai-governance",
+        "platform/agent/krgovernance",
+        "platform/agent/kr_ai_governance_enterprise.go",
+        "platform/agent/kr_ai_governance_community.go",
+        "platform/cmd/kr-ai-evidence"
+      ],
+      "owner": "platform/agent/kr_ai_governance_enterprise_test.go",
+      "health_absent_reason": "Static /health cannot report whether this pack is installed and which organizations and tenants its operator profile activates. Advertising it there would turn artifact presence into a false claim of coverage; the decision's own policy_packs field names the pack only where it applied.",
+      "score": {
+        "basis": "MEASURED",
+        "community": "none",
+        "evaluation": "none",
+        "enterprise": "full"
+      },
+      "notes": "Implementation evidence only: the pack makes no legal-compliance claim. Production activation requires the customer's own AI system classification and sign-off from Korean counsel or a compliance owner (technical-docs/KR_AI_GOVERNANCE_PACK_OPERATOR_GUIDE.md). The Community build carries a no-op stub and refuses the pack name at boot."
     },
     {
       "id": "compliance.ojk",
@@ -1362,6 +1394,34 @@
       }
     },
     {
+      "id": "governance.mcp_connector",
+      "title": "Public MCP connector route",
+      "family": "governance",
+      "summary": "POST /mcp is the public MCP connector (#4766, ADR-074): the same MCP server, accepting only connector bearer access tokens the Hosted Portal issues, resolved per request through csaas_oauth_access_lookup and passed through the same paid gate as Basic credentials, with a connector-only tool catalog and RFC 9728 protected resource metadata on the connector host.",
+      "minimum_edition": "enterprise",
+      "source_classification": "enterprise_implementation",
+      "build_tag": "enterprise",
+      "sync": "excluded",
+      "implementation": [
+        "platform/agent/mcp_connector_enterprise.go"
+      ],
+      "owner": "platform/agent/mcp_connector_realpg_test.go",
+      "routes": [
+        "/mcp"
+      ],
+      "planes": [
+        "agent"
+      ],
+      "health_absent_reason": "Registered only on a community-saas deployment that sets AXONFLOW_CONNECTOR_RESOURCE_URL and AXONFLOW_CONNECTOR_AUTHORIZATION_SERVER; the agent's own health covers the handler it shares with /api/v1/mcp-server.",
+      "score": {
+        "basis": "MEASURED",
+        "community": "none",
+        "evaluation": "none",
+        "enterprise": "full"
+      },
+      "notes": "The Community build carries stubs (mcp_connector_community.go) that never register the route or read a bearer token."
+    },
+    {
       "id": "governance.mcp_server",
       "title": "Hosted MCP server",
       "family": "governance",
@@ -1388,7 +1448,7 @@
       "health": {
         "name": "v1_pro_mcp_tools",
         "since": "7.8.0",
-        "description": "Five new MCP tools on /api/v1/mcp-server (axonflow_get_tenant_id, axonflow_request_approval, axonflow_create_tenant_policy, axonflow_get_cost_estimate, axonflow_list_pro_features) with tier-aware tools/list filtering and graduated FreeUsageLimit gates",
+        "description": "Five new MCP tools on /api/v1/mcp-server (axonflow_get_tenant_id, axonflow_request_approval, axonflow_create_tenant_policy, axonflow_get_cost_estimate, axonflow_list_hosted_starter_features; axonflow_list_pro_features answers as a deprecated, unlisted alias until a later minor) with tier-aware tools/list filtering and graduated FreeUsageLimit gates",
         "planes": [
           "agent"
         ],
@@ -1511,6 +1571,39 @@
       "notes": "Added on the v11.1.0 train by Step 0b of RUNBOOK_RELEASE_PREP (lane T1): #4375 (#4370) shipped this header contract and response shape with no route of its own, the class TestEveryRegisteredRouteHasACapabilityEntry cannot see. Agent-only: the header is read in decision_handler.go, mcp_handler.go and mcp_server_handler.go and documented in agent-api.yaml only. Served on every build like the other enterprise-minimum /health names (AdvertisedButAbsentInCommunity), which is why the description states the Community answer."
     },
     {
+      "id": "audit.step_gate_chain",
+      "title": "Step-gate reviews on the signed decision chain",
+      "family": "audit",
+      "summary": "The orchestrator forwards each workflow and multi-agent step-gate review (a refusal by the reviewer clause, a committed approve or reject, a plan step's hold and its spend) to POST /api/v1/internal/decision-chain/step-gate-events, and the agent writes it as a signed human_review record on the approval's chain from what the approval row proves.",
+      "minimum_edition": "enterprise",
+      "source_classification": "enterprise_implementation",
+      "build_tag": "split",
+      "sync": "stub",
+      "implementation": [
+        "platform/agent/step_gate_chain_enterprise.go",
+        "platform/agent/step_gate_chain_community.go",
+        "platform/orchestrator/decision_chain_forward_enterprise.go",
+        "platform/orchestrator/decision_chain_forward_community.go"
+      ],
+      "owner": "platform/agent/step_gate_chain_realpg_enterprise_test.go",
+      "routes": [
+        "/api/v1/internal/decision-chain/step-gate-events"
+      ],
+      "planes": [
+        "agent",
+        "orchestrator"
+      ],
+      "docs": "docs/api/agent-api.yaml",
+      "health_absent_reason": "An internal route the orchestrator alone calls with the internal-service credential; a client never calls it, and the records it writes are verified through audit.verification's routes.",
+      "score": {
+        "basis": "MEASURED",
+        "community": "none",
+        "evaluation": "none",
+        "enterprise": "full"
+      },
+      "notes": "#4771. The route answers only the fleet internal-service credential with no delegation subject; the Community build registers nothing and the orchestrator's forwarder is a no-op there."
+    },
+    {
       "id": "governance.mcp_parameter_redaction_handback",
       "title": "Masked request parameters handed back on the MCP request plane",
       "family": "governance",
@@ -1550,6 +1643,42 @@
         "enterprise": "full"
       },
       "notes": "Added at v11.1.0 release execution by master, under Step 0b of RUNBOOK_RELEASE_PREP: #4427 (#4264) shipped this hand-back as a second schema version of the existing handshake vocabulary, with no route of its own, so the class TestEveryRegisteredRouteHasACapabilityEntry cannot see it, and the pep_capability_handshake entry (since 10.4.0) describes field_redact@1 only. Agent-only: the version is read in pep_handshake_mcp.go (mcpParameterRedactionObligation, schema version 2) and the edition split is pepSubstitutesParameters, whose Community twin is always false (row 5803523870 holds the operator's call on honouring a declaration there). The shipped Google ADK plugin presents no handshake and keeps the 403 (row 5803520785)."
+    },
+    {
+      "id": "governance.proxy_inline_redaction",
+      "title": "In-line redaction of a prompt on Proxy Mode",
+      "family": "governance",
+      "summary": "Under an organization's pii=redact posture, Proxy Mode (POST /api/request) masks a prompt in line and forwards the masked text to the model, instead of refusing it with unsupported_obligation, and says what it masked in redacted and redacted_fields on the response; request types that run or look up the text as sent keep the refusal.",
+      "minimum_edition": "community",
+      "source_classification": "community_core",
+      "build_tag": "none",
+      "sync": "mirrored",
+      "implementation": [
+        "platform/agent/proxy_request_enforcing_seam.go",
+        "platform/agent/stored_prompt.go",
+        "platform/shared/policy/engine.go"
+      ],
+      "owner": "platform/agent/proxy_inline_redaction_4718_test.go",
+      "planes": [
+        "agent"
+      ],
+      "docs": "docs/api/agent-api.yaml",
+      "health": {
+        "name": "proxy_inline_redaction",
+        "since": "11.6.0",
+        "description": "Proxy Mode discharges a required redaction itself. Under an organization's pii=redact posture, a prompt request (request types chat, llm_chat, completion, multi-agent-plan, generate-plan) on POST /api/request has its detected values masked in line, and the masked text is what the model receives; the response carries redacted: true and redacted_fields naming what was masked (query, context.<key>). Before 11.6.0 the same request was refused with unsupported_obligation. Every other request type (sql, mcp-query, execute-plan and the rest) is run or looked up as sent, so it keeps the refusal, whose reason now names POST /api/v1/mcp/check-input as the route that performs the redaction.",
+        "planes": [
+          "agent"
+        ],
+        "order": 32
+      },
+      "score": {
+        "basis": "MEASURED",
+        "community": "full",
+        "evaluation": "full",
+        "enterprise": "full"
+      },
+      "notes": "Added at v11.6.0 release prep under Step 0b of RUNBOOK_RELEASE_PREP: #4727 (#4718) changed what an existing route does with an obligation and added two response members, with no route of its own, so TestEveryRegisteredRouteHasACapabilityEntry cannot see it. The request-type split is proxyPromptRequestTypes in proxy_request_enforcing_seam.go."
     },
     {
       "id": "governance.proxy_request",
@@ -1702,11 +1831,18 @@
       "sync": "stub",
       "implementation": [
         "platform/agent/hitl/handler.go",
-        "platform/agent/hitl/hitl_community.go"
+        "platform/agent/hitl/hitl_community.go",
+        "platform/agent/pack_pool_binding_enterprise.go",
+        "platform/agent/pack_pool_binding_community.go",
+        "platform/agent/pack_pool_approvers_enterprise.go"
       ],
       "owner": "platform/agent/hitl/hitl_community_test.go",
       "routes": [
-        "/api/v1/hitl"
+        "/api/v1/hitl",
+        "/api/v1/policy-packs/approval-pools",
+        "/api/v1/policy-packs/{pack}/approval-pool",
+        "/api/v1/policy-packs/{pack}/approvers",
+        "/api/v1/policy-packs/{pack}/approvers/{email}"
       ],
       "planes": [
         "agent"
@@ -2331,6 +2467,70 @@
       "notes": "The registry is descriptive and grants nothing. Limited means the signed packaging and entitlement foundation exists while end-to-end action execution and tenant-effective runtime health remain release gates."
     },
     {
+      "id": "prepaid_payment_risk.policy_pack",
+      "title": "Prepaid payment risk typed policy pack",
+      "family": "prepaid_payment_risk",
+      "summary": "The versioned Enterprise prepaid-payment-risk policy pack (#4708, ADR-073), its fact producer and its decision store: typed prepaid-wallet payment events and an operator-reviewed threshold profile become detector facts the pack's typed controls decide on the Decision API, for the organizations and tenants the profile activates, with an idempotent decision record per event. It decides and records; it executes no money movement.",
+      "minimum_edition": "enterprise",
+      "source_classification": "enterprise_implementation",
+      "build_tag": "split",
+      "sync": "stub",
+      "topologies": [
+        "self_hosted"
+      ],
+      "refusal_reasons": [
+        "edition_required",
+        "dependency_unreachable"
+      ],
+      "implementation": [
+        "ee/policy-packs/prepaid-payment-risk",
+        "platform/agent/prepaidrisk",
+        "platform/agent/prepaid_payment_risk_enterprise.go",
+        "platform/agent/prepaid_payment_risk_community.go"
+      ],
+      "owner": "platform/agent/prepaid_payment_risk_enterprise_test.go",
+      "health_absent_reason": "Static /health cannot report whether this pack is installed and which organizations and tenants its operator profile activates. Advertising it there would turn artifact presence into a false claim of coverage; the decision's own policy_packs field names the pack only where it applied.",
+      "score": {
+        "basis": "MEASURED",
+        "community": "none",
+        "evaluation": "none",
+        "enterprise": "full"
+      },
+      "notes": "Its own capability: no fincrime, payment_exception or support_refund grant activates it, and it activates none of them; activation is the operator-reviewed profile alone. The rules are explainable first-pass rules over caller-supplied facts, not a trained model, and the pack makes no legal-compliance claim and no detection-accuracy claim (technical-docs/PREPAID_PAYMENT_RISK_PACK_OPERATOR_GUIDE.md). Decision API only; Hosted is out of scope. Its decision table is migrations/enterprise/172. The Community build carries a no-op stub and refuses the pack name at boot."
+    },
+    {
+      "id": "voice_risk_signal.policy_pack",
+      "title": "Voice risk signal overlay policy pack",
+      "family": "voice_risk_signal",
+      "summary": "The versioned Enterprise voice-risk-signal policy pack (#4707, ADR-072), its signal verifier and its decision store: a partner detector's Ed25519-signed voice risk signal is checked for authenticity, action binding, freshness and a reviewed model, and becomes detector facts the pack's typed controls decide on the Decision API, for the organizations, tenants and tool targets an operator-reviewed profile gates. An overlay: it is added beside whatever already decides the request and has no allowing control. It runs no audio model and stores no audio.",
+      "minimum_edition": "enterprise",
+      "source_classification": "enterprise_implementation",
+      "build_tag": "split",
+      "sync": "stub",
+      "topologies": [
+        "self_hosted"
+      ],
+      "refusal_reasons": [
+        "edition_required",
+        "dependency_unreachable"
+      ],
+      "implementation": [
+        "ee/policy-packs/voice-risk-signal",
+        "platform/agent/voicerisk",
+        "platform/agent/voice_risk_signal_enterprise.go",
+        "platform/agent/voice_risk_signal_community.go"
+      ],
+      "owner": "platform/agent/voice_risk_signal_enterprise_test.go",
+      "health_absent_reason": "Static /health cannot report whether this pack is installed and which organizations, tenants and targets its operator profile gates. Advertising it there would turn artifact presence into a false claim of coverage; the decision's own policy_packs field names the pack only where it applied.",
+      "score": {
+        "basis": "MEASURED",
+        "community": "none",
+        "evaluation": "none",
+        "enterprise": "full"
+      },
+      "notes": "Its own capability: no fincrime, payment_exception, support_refund or prepaid_payment_risk grant activates it, and it activates none of them; activation is the operator-reviewed profile alone. It verifies a signal a detector outside AxonFlow produced; it ships no detector, and the pack makes no detection-accuracy claim and no legal-compliance claim (technical-docs/VOICE_RISK_SIGNAL_PACK_OPERATOR_GUIDE.md). The reference adapter and evaluation harness (platform/agent/voicerisk/adapter, platform/agent/voicerisk/eval, platform/cmd/voice-risk-reference) are customer-side tools the agent does not import. Decision API only; Hosted is out of scope. Its decision table is migrations/enterprise/173. The Community build carries a no-op stub and refuses the pack name at boot."
+    },
+    {
       "id": "platform.health",
       "title": "Health endpoint",
       "family": "platform",
@@ -2769,7 +2969,7 @@
       "id": "saas.graduated_freemium",
       "title": "Graduated freemium caps",
       "family": "saas",
-      "summary": "The Free tier gets a taste of Pro — a HITL approval cap per rolling seven days — with a structured 403 on cap hit.",
+      "summary": "The Free tier gets a taste of Hosted Starter — a HITL approval cap per rolling seven days — with a structured 403 on cap hit.",
       "minimum_edition": "community",
       "source_classification": "evaluation_preview",
       "build_tag": "none",
@@ -2784,7 +2984,7 @@
       "health": {
         "name": "v1_pro_graduated_freemium",
         "since": "7.8.0",
-        "description": "Free tier exposes a taste of Pro capabilities — a HITL approval cap per rolling 7d — with structured 403 envelope on cap-hit; Pro tier raises the cap (Community SaaS only)",
+        "description": "Free tier exposes a taste of Hosted Starter capabilities — a HITL approval cap per rolling 7d — with structured 403 envelope on cap-hit; Hosted Starter raises the cap (Community SaaS only)",
         "planes": [
           "agent"
         ],
@@ -2799,9 +2999,9 @@
     },
     {
       "id": "saas.plugin_license",
-      "title": "Hosted billing, Checkout, and plugin licence validation",
+      "title": "Hosted billing and Checkout",
       "family": "saas",
-      "summary": "Hosted billing routes create tenant-bound Checkout and Portal sessions, process verified Stripe events, render safe success/cancel results, and revalidate the credential that carries entitlement.",
+      "summary": "Hosted billing routes create tenant-bound Checkout and Portal sessions, process verified Stripe events, render safe success/cancel results, and revalidate the credential that carries entitlement. The retired Plugin Pro licence (#4821) is neither issued nor accepted; the id keeps its historical name.",
       "minimum_edition": "enterprise",
       "source_classification": "enterprise_protocol",
       "build_tag": "split",
@@ -2829,7 +3029,7 @@
       "health": {
         "name": "plugin_claim_license",
         "since": "7.7.0",
-        "description": "Stripe-driven Pro v1 plugin license issuance (POST /api/v1/billing/stripe-webhook) + per-request X-License-Token validation (Community SaaS only)",
+        "description": "Stripe-driven Hosted Starter subscription billing (POST /api/v1/billing/stripe-webhook, Community SaaS only); the Plugin Pro licence it once issued and validated is retired (#4821)",
         "planes": [
           "agent"
         ],
@@ -3007,7 +3207,7 @@
     },
     {
       "id": "saas.upgrade_envelope",
-      "title": "Structured Pro upgrade envelope",
+      "title": "Structured Hosted Starter upgrade envelope",
       "family": "saas",
       "summary": "Every Free-tier limit hit returns a structured envelope with a locked compare_url, buy_url and Retry-After.",
       "minimum_edition": "community",

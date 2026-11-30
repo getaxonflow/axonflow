@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 
 	"axonflow/platform/decision/contract"
 	"axonflow/platform/orchestrator/planning"
@@ -133,6 +134,27 @@ func (a *WCPPolicyAdapter) createHITLApproval(ctx context.Context, step *workflo
 		return uuid.Nil, "", nil
 	}
 
+	req := stepHoldApprovalRequest(step, result, wcpSeamScope.String())
+	resp, err := a.hitlApproval.CreateApproval(ctx, req)
+	if err != nil {
+		return uuid.Nil, "", err
+	}
+	if resp == nil {
+		// A nil response with a nil error is a broken HITLApprovalCreator.
+		// Report it as an enqueue error rather than returning uuid.Nil with
+		// no classification, which is the shape this change exists to remove.
+		return uuid.Nil, "", fmt.Errorf("HITL approval creator returned no response and no error")
+	}
+
+	return resp.ApprovalID, resp.Enqueue, nil
+}
+
+// stepHoldApprovalRequest is the approval request a held step's queue row is
+// written from: the step's identity, the triggering policy and, for a typed
+// challenge, the hold's terms recorded under plane. The workflow step gate
+// (plane wcp) and the multi-agent confirm/step gate (plane map, #4779) build
+// their rows with it, so the two rows differ only in what each plane adds.
+func stepHoldApprovalRequest(step *workflow_control.StepGateContext, result *PolicyEvaluationResult, plane string) *HITLApprovalRequest {
 	// Determine the triggering policy for the HITL queue entry.
 	// Prefer the policy that contributed the highest severity (SeverityPolicyID),
 	// since that's the policy driving the routing behavior. Fall back to the first
@@ -170,29 +192,27 @@ func (a *WCPPolicyAdapter) createHITLApproval(ctx context.Context, step *workflo
 			"tool_type":     toolTypeForContext(step),
 		},
 	}
+	// THE REQUESTER is the party the hold is raised for (#4816 R3): the
+	// gate's verified email, else its calling credential
+	// (workflow_control.GateRequester); for a plan step, the plan's executor.
+	// Never the attribution id (a plan's stored user id is "0") and never a
+	// raw X-User-Email. The reviewer gate refuses it as the step's reviewer
+	// (queue.CheckReviewer reads request_context.requester) and a plan step's
+	// spend excludes it.
+	if requester := strings.TrimSpace(step.Requester); requester != "" {
+		req.RequestContext["requester"] = requester
+	}
 	// #4254: a typed challenge holds the step with an approval requirement.
 	// The queue row carries it, and lives no longer than it: timeout is deny.
 	if result.hold != nil {
-		for k, v := range result.hold.requestContext(wcpSeamScope.String()) {
+		for k, v := range result.hold.requestContext(plane) {
 			req.RequestContext[k] = v
 		}
 		if result.hold.approval != nil {
 			req.ExpiresAt = result.hold.approval.ExpiresAt
 		}
 	}
-
-	resp, err := a.hitlApproval.CreateApproval(ctx, req)
-	if err != nil {
-		return uuid.Nil, "", err
-	}
-	if resp == nil {
-		// A nil response with a nil error is a broken HITLApprovalCreator.
-		// Report it as an enqueue error rather than returning uuid.Nil with
-		// no classification, which is the shape this change exists to remove.
-		return uuid.Nil, "", fmt.Errorf("HITL approval creator returned no response and no error")
-	}
-
-	return resp.ApprovalID, resp.Enqueue, nil
+	return req
 }
 
 // convertToOrchestratorRequest converts WCP step context to orchestrator request format.

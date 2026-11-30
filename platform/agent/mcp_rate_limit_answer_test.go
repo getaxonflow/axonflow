@@ -157,9 +157,8 @@ func TestPerMinuteWordingNamesProOnlyToAFreeCaller(t *testing.T) {
 		limit int
 		want  string
 	}{
-		{"Free", 25, "Per-minute limit reached on Free tier (25 requests). Pro raises this to 200/min. Try again in a minute."},
-		{"Pro", 200, "Per-minute limit reached (200 requests). Try again in a minute."},
-		{"Premium", 200, "Per-minute limit reached (200 requests). Try again in a minute."},
+		{"Free", 25, "Per-minute limit reached on Free tier (25 requests). Hosted Starter raises this to 200/min. Try again in a minute."},
+		{"HostedStarter", 200, "Per-minute limit reached (200 requests). Try again in a minute."},
 		// The pre-credential limiter runs before the tier is known.
 		{"", 200, "Per-minute limit reached (200 requests). Try again in a minute."},
 	}
@@ -402,6 +401,17 @@ func TestHandleMCPToolsCall_ALimitRefusalIsAuditedAsTheLimitThatRefused(t *testi
 			origDB := usageDB
 			usageDB = db
 			defer func() { usageDB = origDB }()
+			if tc.policyID == dailyLimitBackendUnavailable {
+				// #4770: the request on the session authenticates, so its
+				// context names the organization, and the audit row's policy
+				// versions are read under the organization's scope and the
+				// global one, as on a request without a session. (The other two
+				// ids are built-in guards, which name no stored policy.)
+				for _, scope := range []string{key, GlobalOrgSentinel} {
+					expectOrgScopedQuery(mock, scope, "FROM static_policies").
+						WillReturnRows(sqlmock.NewRows([]string{"policy_id", "version"}))
+				}
+			}
 			expectOrgScopedExec(mock, sqlmock.AnyArg(), "INSERT INTO audit_logs").
 				WithArgs(
 					sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
@@ -415,13 +425,12 @@ func TestHandleMCPToolsCall_ALimitRefusalIsAuditedAsTheLimitThatRefused(t *testi
 				).
 				WillReturnResult(sqlmock.NewResult(1, 1))
 
-			now := time.Now()
 			sessionID := "sess-4261-audit-" + tc.name
-			cacheMCPSession(t, &mcpSession{id: sessionID, createdAt: now, lastUsed: now,
-				tenantID: key, orgID: key, clientID: key, userEmail: "u@e.com", userRole: "user", tier: "Free"})
+			// #4770: the request on the session re-presents its credential.
+			authz := cacheCredentialedSession(t, sessionID, key, "secret-"+key)
 			w := mcpServerPost(t, setupMCPServerRouter(), "tools/call", "audit-"+tc.name,
 				map[string]interface{}{"name": "check_policy", "arguments": map[string]interface{}{"connector_type": "claude_code", "statement": "ls"}},
-				mcpSessionHeaderKey, sessionID)
+				mcpSessionHeaderKey, sessionID, "Authorization", authz)
 			if w.Code != tc.status {
 				t.Fatalf("status = %d, want %d\n%s", w.Code, tc.status, w.Body.String())
 			}
@@ -560,5 +569,45 @@ func TestMCPSessionDelete_ARateLimitedCredentialIsAnswered429(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("the refused DELETE was not audited as per_minute: %v", err)
+	}
+}
+
+// The generic daily quota is skipped only for a connector call the
+// connector's own meter governs (connectorMetered: connector route and the
+// Hosted gate applies, set per request by the tools/call handler). A
+// connector session the meter does not govern, and any other session, still
+// get the daily quota (#4874; master R3 on #4879). The per-minute limit
+// applies either way. The real-PG test covers the gate states end to end.
+func TestEnforceMCPSessionLimits_AConnectorSessionIsNotAnsweredByTheDailyQuota(t *testing.T) {
+	pinMinuteLimits(t)
+	dailyRan := 0
+	stubDailyChecker(t, func(context.Context, string, int, *sql.DB) error { dailyRan++; return ErrDailyLimitExceeded })
+	key := "cs_4874_connector"
+	useRateLimitKey(t, key)
+	grant := &Client{TenantID: key, ConnectorGrantID: "8b2f3d4e-0000-4000-8000-000000000001"}
+
+	metered := &mcpSession{tenantID: key, tier: "Free", authenticatedThisRequest: true, client: grant, connectorMetered: true}
+	rr := httptest.NewRecorder()
+	if got := enforceMCPSessionLimits(rr, &jsonRPCRequest{ID: "c"}, metered); got != "" {
+		t.Fatalf("a metered connector call was refused with %q:\n%s", got, rr.Body.String())
+	}
+	if dailyRan != 0 {
+		t.Fatalf("the daily quota was consulted for a metered connector call (%d times)", dailyRan)
+	}
+	for name, s := range map[string]*mcpSession{
+		"connector grant, meter not running": {tenantID: key, tier: "Free", authenticatedThisRequest: true, client: grant},
+		"not a connector session":            {tenantID: key, tier: "Free", authenticatedThisRequest: true, client: &Client{TenantID: key}},
+	} {
+		rr = httptest.NewRecorder()
+		if got := enforceMCPSessionLimits(rr, &jsonRPCRequest{ID: "p"}, s); got != LimitTypeDailyQuota {
+			t.Fatalf("%s at the daily cap answered %q, want %s", name, got, LimitTypeDailyQuota)
+		}
+	}
+	// The connector's organization budget is its own key (master R3 round 2).
+	useRateLimitKey(t, connectorTenantMinuteKey(key))
+	seedRateLimitCount(connectorTenantMinuteKey(key), 100)
+	rr = httptest.NewRecorder()
+	if got := enforceMCPSessionLimits(rr, &jsonRPCRequest{ID: "m"}, metered); got != LimitTypePerMinute {
+		t.Fatalf("a metered connector call over the minute limit answered %q, want %s", got, LimitTypePerMinute)
 	}
 }

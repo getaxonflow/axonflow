@@ -143,6 +143,14 @@ func rejectionCases() []rejectionCase {
 			},
 		},
 		{
+			// #4742 R3 M1: req.audit attaches an obligation that names another
+			// policy as its source.
+			code: pdp.RuleObligationSourceNotItsPolicy, detail: "\"perm.refund\" as its source_policy",
+			edit: func(_ *Metadata, d *pdp.Document) {
+				policyByIDIn(d, "req.audit").Obligations = []contract.Obligation{auditObligation("perm.refund")}
+			},
+		},
+		{
 			code: pdp.RuleRootMismatch, detail: "inside a \"system\" document",
 			edit: func(_ *Metadata, d *pdp.Document) {
 				policyByIDIn(d, "perm.refund").Root = pdp.RootOrganization

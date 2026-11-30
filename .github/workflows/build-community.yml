@@ -47,6 +47,11 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # #4782: docker/build-push-action and docker/bake-action upload a build-record
+  # artifact per build by default and nothing reads them; they filled Actions storage.
+  # Guarded by tests/regression-test-required/actions_storage_test.sh.
+  DOCKER_BUILD_RECORD_UPLOAD: false
+  DOCKER_BUILD_SUMMARY: false
   AXONFLOW_TELEMETRY: 'off'
 
 jobs:

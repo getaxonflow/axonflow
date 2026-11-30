@@ -581,6 +581,7 @@ func Activate(ctx context.Context, in Inputs) (*Activation, error) {
 	// the same terms: implicit or published, each composes what binds here.
 	var packs []PackActivation
 	packSignals := map[string]bool{}
+	var hostedApprovalSources []string
 	for _, ip := range in.Packs {
 		scoped, err := packForScope(scope, ip)
 		if err != nil {
@@ -596,6 +597,9 @@ func Activate(ctx context.Context, in Inputs) (*Activation, error) {
 		composed := notCarried(scoped.Policies, authored, scopeUnbound)
 		for _, p := range composed {
 			origins[p.ID] = policyOrigin{source: SourcePack, version: ip.Pack.Source.Version}
+			if ip.HostedModuleApproval {
+				hostedApprovalSources = append(hostedApprovalSources, p.ID)
+			}
 		}
 		additions = append(additions, composed...)
 		schemas = append(schemas, scoped.Attributes...)
@@ -665,6 +669,10 @@ func Activate(ctx context.Context, in Inputs) (*Activation, error) {
 		}
 	}
 
+	pep, err = hostedModuleApprovalProfile(pep, in.Snapshot.Edition, in.Plane, hostedApprovalSources)
+	if err != nil {
+		return nil, err
+	}
 	registry, err := in.Snapshot.Registry.PDPRegistry()
 	if err != nil {
 		return nil, fmt.Errorf("activation: %w", err)

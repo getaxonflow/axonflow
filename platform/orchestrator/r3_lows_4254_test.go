@@ -167,7 +167,7 @@ func TestExecuteWithStepRefusesAStepTypeTheMapDoesNotNameAtItsFirstStep(t *testi
 	// the listing does see a workflow a refusal leaves behind.
 	confirmRepo := workflow_control.NewMockRepository()
 	plan, wf := unmapped()
-	if _, err := NewMAPWCPExecutor(workflow_control.NewService(confirmRepo, nil, nil), nil).ExecuteWithConfirm(context.Background(), plan, wf, "t1", "o1", "u1", "c1"); err == nil {
+	if _, err := NewMAPWCPExecutor(workflow_control.NewService(confirmRepo, nil, nil), nil).ExecuteWithConfirm(mapSubjectContext(), plan, wf, "t1", "o1", "u1", "c1"); err == nil {
 		t.Fatal("PREMISE: confirm mode admitted a step of an unmapped type")
 	}
 	if n := workflows(t, confirmRepo); n != 1 {
@@ -176,7 +176,7 @@ func TestExecuteWithStepRefusesAStepTypeTheMapDoesNotNameAtItsFirstStep(t *testi
 
 	repo := workflow_control.NewMockRepository()
 	plan, wf = unmapped()
-	result, err := NewMAPWCPExecutor(workflow_control.NewService(repo, nil, nil), nil).ExecuteWithStep(context.Background(), plan, wf, "t1", "o1", "u1", "c1")
+	result, err := NewMAPWCPExecutor(workflow_control.NewService(repo, nil, nil), nil).ExecuteWithStep(mapSubjectContext(), plan, wf, "t1", "o1", "u1", "c1")
 	if err == nil {
 		t.Fatalf("step mode admitted a first step of an unmapped type: %+v", result)
 	}

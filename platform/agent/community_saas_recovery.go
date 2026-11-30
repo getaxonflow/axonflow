@@ -520,6 +520,20 @@ func handleRecoveryVerify(db *sql.DB) http.HandlerFunc {
 		// silent downgrade. See community_saas_register.go for rationale.
 		registerTenantAndOrg(db, newTenantID, newTenantID, csaasOrgTier, csaasOrgMaxNodes)
 
+		// #4017 / #4716: a recovery mints a NEW organization, so it records the
+		// same sqli=block a registration does, with its audit row, before the
+		// credentials leave this handler. It fails closed exactly as
+		// registration does: on failure the secret is never disclosed, and the
+		// tenant row left behind is unusable because nobody holds its secret.
+		// The recovery token is already consumed; the caller requests a new
+		// link.
+		if err := recordRegistrationDetectionPosture(ctx, db, newTenantID, extractClientIP(r), r.UserAgent()); err != nil {
+			log.Printf("[CSAAS-RECOVERY-VERIFY] Failed to record the detection posture for tenant %s: %v",
+				logutil.Sanitize(newTenantID), err)
+			writeJSONError(w, "Failed to complete recovery", http.StatusInternalServerError)
+			return
+		}
+
 		log.Printf("[CSAAS-RECOVERY-VERIFY] Recovered tenant %s for email %s (expires %s)",
 			logutil.Sanitize(newTenantID), logutil.Sanitize(email), expiresAtNew.Format(time.RFC3339))
 

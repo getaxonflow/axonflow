@@ -301,6 +301,9 @@ type GrantSpend struct {
 type Spent struct {
 	TenantID   string
 	ReviewerID string
+	// RequestID is the spent row's id: set by SpendStepHoldGrant, whose row is
+	// found by derivation rather than named by the caller (#4771).
+	RequestID uuid.UUID
 }
 
 // SpendBindingGrant spends a call's approval, or says why it cannot, in ONE
@@ -479,6 +482,16 @@ func classifyGrant(r grantRow, bindingDigest string, excluded []string) GrantOut
 		return GrantNotFound
 	case r.binding != bindingDigest:
 		return GrantBindingMismatch
+	}
+	return classifyLifecycle(r, excluded)
+}
+
+// classifyLifecycle is the part of a grant's classification that follows its
+// identity checks: its lifecycle, then who approved it. classifyGrant (a
+// call-binding hold) and classifyStepHoldGrant (a plan step's requirement hold,
+// #4779) share it, so the two can never order these refusals differently.
+func classifyLifecycle(r grantRow, excluded []string) GrantOutcome {
+	switch {
 	case r.consumed:
 		return GrantConsumed
 	case r.status == "pending":
@@ -501,4 +514,99 @@ func classifyGrant(r grantRow, bindingDigest string, excluded []string) GrantOut
 		}
 	}
 	return GrantConsumed
+}
+
+// SpendableGrant reports whether the call-binding approval approvalID of the
+// organization is one a retry by this caller could spend now - approved by an
+// attributed reviewer who is not the caller, unconsumed and unexpired -
+// without spending it and without knowing the call's binding (classifyGrant
+// with the row's own binding). Separation of duties is the spend's: excluded
+// is the caller's identifiers (its client and verified email), and the row's
+// own requester (the admitted principal the hold was queued for) and that
+// principal's subject are excluded as well, so an approval the requester gave
+// themselves is not spendable here when the spend would refuse it. It is a
+// read for a caller that must know a person granted the approval before it
+// relies on it (#4796: the voice risk signal's replay past expiry); the spend
+// itself stays SpendBindingGrant's.
+func SpendableGrant(ctx context.Context, db *sql.DB, orgID string, approvalID uuid.UUID, excluded []string) (bool, error) {
+	if db == nil {
+		return false, errors.New("spendable grant: no database")
+	}
+	spendable := false
+	err := rls.WithOrgScope(ctx, db, orgID, func(tx *sql.Tx) error {
+		var r grantRow
+		var requester string
+		err := tx.QueryRowContext(ctx, spendableGrantSQL, approvalID, orgID).
+			Scan(&r.requestID, &r.requestType, &r.status, &r.binding, &r.hold, &r.consumed, &r.live, &r.reviewerRole, &r.reviewerID, &r.reviewerEmail, &r.reviewed, &requester)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read approval %s: %w", approvalID, err)
+		}
+		all := append([]string(nil), excluded...)
+		if requester != "" {
+			all = append(all, requester)
+			if sub := PrincipalSubject(requester); sub != "" {
+				all = append(all, sub)
+			}
+		}
+		for i := range all {
+			all[i] = strings.ToLower(strings.TrimSpace(all[i]))
+		}
+		spendable = !r.consumed && classifyGrant(r, r.binding, all) == GrantConsumed
+		return nil
+	})
+	return spendable, err
+}
+
+// spendableGrantSQL is ClassifyGrantSQL with the row's requester.
+const spendableGrantSQL = `
+	SELECT request_id, request_type, status,
+	       COALESCE(request_context->>'binding_digest', ''),
+	       COALESCE(request_context->>'binding_hold', ''),
+	       consumed_at IS NOT NULL,
+	       expires_at > CURRENT_TIMESTAMP,
+	       COALESCE(reviewer_role, ''),
+	       lower(COALESCE(reviewer_id, '')),
+	       lower(COALESCE(reviewer_email, '')),
+	       reviewed_at IS NOT NULL,
+	       COALESCE(user_id, '')
+	  FROM hitl_approval_queue
+	 WHERE request_id = $1 AND org_id = $2`
+
+// ReviewedByAny reports whether the approval approvalID of the organization was
+// reviewed by any of identifiers - an id or an email, compared trimmed and
+// case-folded as the spend compares them. A caller that relies on an approval
+// it does not spend checks the admitted principal against it here (#4813: the
+// voice risk signal's replay claim, which runs once the principal is known).
+// An approval that does not exist was reviewed by no one.
+func ReviewedByAny(ctx context.Context, db *sql.DB, orgID string, approvalID uuid.UUID, identifiers []string) (bool, error) {
+	if db == nil {
+		return false, errors.New("reviewed by: no database")
+	}
+	want := map[string]bool{}
+	for _, id := range identifiers {
+		if v := strings.ToLower(strings.TrimSpace(id)); v != "" {
+			want[v] = true
+		}
+	}
+	if len(want) == 0 {
+		return false, nil
+	}
+	found := false
+	err := rls.WithOrgScope(ctx, db, orgID, func(tx *sql.Tx) error {
+		var reviewerID, reviewerEmail string
+		err := tx.QueryRowContext(ctx, `SELECT lower(trim(COALESCE(reviewer_id, ''))), lower(trim(COALESCE(reviewer_email, '')))
+			  FROM hitl_approval_queue WHERE request_id = $1 AND org_id = $2`, approvalID, orgID).Scan(&reviewerID, &reviewerEmail)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("read approval %s: %w", approvalID, err)
+		}
+		found = (reviewerID != "" && want[reviewerID]) || (reviewerEmail != "" && want[reviewerEmail])
+		return nil
+	})
+	return found, err
 }

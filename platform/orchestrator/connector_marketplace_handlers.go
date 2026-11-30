@@ -281,6 +281,26 @@ func installConnectorHandler(w http.ResponseWriter, r *http.Request) {
 		tenantID = "*"
 	}
 
+	// #4717: a tenancy that came from the request BODY, not from the headers
+	// the agent's auth chain stamps, is caller-supplied. Until migration
+	// core/197 the foreign key from connector_configs to `customers` refused
+	// such a write for a tenant nobody had registered; with the key gone this
+	// check does. An authenticated tenancy is not checked here: the agent
+	// vouched for it.
+	if usageDB != nil && !tenancyIsAuthenticated(r) {
+		registered, regErr := marketplaceTenantIsRegistered(r.Context(), usageDB, tenantID)
+		if regErr != nil {
+			sendErrorResponse(w, "Failed to persist connector config: "+regErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		if !registered {
+			sendErrorResponse(w, fmt.Sprintf(
+				"Cannot install connector: tenant_id %q is not a registered organization in this deployment. Onboard the organization, or send the request through the agent so its tenancy is authenticated.",
+				logutil.Sanitize(tenantID)), http.StatusConflict)
+			return
+		}
+	}
+
 	// Create config with properly constructed ConnectionURL
 	displayName := req.Name
 	if displayName == "" {
@@ -387,6 +407,57 @@ func resolveTenantID(r *http.Request, requested string) string {
 		return requested
 	}
 	return ""
+}
+
+// tenancyIsAuthenticated reports whether resolveTenantID would take the
+// request's tenancy from a header the agent's auth chain stamps, rather than
+// from the caller-controlled body. It mirrors resolveTenantID's first two
+// branches and must change with them.
+func tenancyIsAuthenticated(r *http.Request) bool {
+	if h := r.Header.Get("X-Tenant-ID"); h != "" && h != registry.SharedTenant {
+		return true
+	}
+	if h := r.Header.Get("X-Org-ID"); h != "" && h != registry.SharedTenant {
+		return true
+	}
+	return false
+}
+
+// marketplaceTenantIsRegistered reports whether tenantID names something this
+// deployment has registered: an organizations row, or a row in the legacy
+// `customers` table (the parent connector_configs referenced before migration
+// core/197, so a tenancy that could be written before can still be).
+//
+// It runs in the same organization scope as the upsert that follows
+// (tenantID == org at this writer), so under row-level security it sees that
+// organization's own rows and no other.
+func marketplaceTenantIsRegistered(ctx context.Context, db *sql.DB, tenantID string) (bool, error) {
+	var registered bool
+	err := agent.WithOrgScope(ctx, db, tenantID, func(tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM organizations WHERE org_id = $1)`, tenantID,
+		).Scan(&registered); err != nil {
+			return err
+		}
+		if registered {
+			return nil
+		}
+		var haveCustomers bool
+		if err := tx.QueryRowContext(ctx,
+			`SELECT to_regclass('public.customers') IS NOT NULL`).Scan(&haveCustomers); err != nil {
+			return err
+		}
+		if !haveCustomers {
+			return nil
+		}
+		return tx.QueryRowContext(ctx,
+			`SELECT EXISTS (SELECT 1 FROM customers WHERE tenant_id = $1)`, tenantID,
+		).Scan(&registered)
+	})
+	if err != nil {
+		return false, fmt.Errorf("look up tenant %q: %w", tenantID, err)
+	}
+	return registered, nil
 }
 
 func upsertConnectorConfig(ctx context.Context, connectorID, connectorType, tenantID string, req *ConnectorInstallRequest, config *base.ConnectorConfig) error {

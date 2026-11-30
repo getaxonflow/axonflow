@@ -45,6 +45,10 @@ func initRedis(redisURL string) error {
 //
 //nolint:unused // Used in tests
 func checkRateLimitRedis(ctx context.Context, customerID string, limitPerMinute int) error {
+	// Zero or less is "no limit", as in the in-memory limiter (#4879 R3).
+	if limitPerMinute <= 0 {
+		return nil
+	}
 	if redisClient == nil {
 		// Fallback to in-memory rate limiting if Redis unavailable
 		return checkRateLimit(customerID, limitPerMinute)
@@ -83,7 +87,10 @@ func checkRateLimitRedis(ctx context.Context, customerID string, limitPerMinute 
 	// Get count from ZCARD result (index 1)
 	count := cmds[1].(*redis.IntCmd).Val()
 
-	if count > int64(limitPerMinute) {
+	// count was read before this request was added, so the request is the
+	// (count+1)th: refuse at count >= limit, as the in-memory limiter does.
+	// count > limit admitted limit+1 per minute (master R3 on #4879).
+	if count >= int64(limitPerMinute) {
 		return fmt.Errorf("rate limit exceeded: %d requests/minute (limit: %d)", count, limitPerMinute)
 	}
 

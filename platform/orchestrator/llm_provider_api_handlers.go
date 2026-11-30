@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/gorilla/mux"
 
@@ -27,6 +28,12 @@ type LLMProviderAPIHandler struct {
 	registry *llm.Registry
 	router   *llm.Router
 	logger   *log.Logger
+
+	// healthCache holds health results per tenant per provider for 60s
+	// (#4835): a health check can be a completion (Bedrock, SDK custom
+	// providers), so polling must not run up model cost.
+	healthCacheOnce sync.Once
+	healthCache     *llmProviderHealthCache
 }
 
 // NewLLMProviderAPIHandler creates a new LLM provider API handler.
@@ -515,7 +522,9 @@ func (h *LLMProviderAPIHandler) handleProviderHealthMux(w http.ResponseWriter, r
 		return
 	}
 
-	result, err := h.registry.HealthCheckSingle(r.Context(), tenantID, providerName)
+	// #4835: answered from the per-tenant cache within 60s of the last check;
+	// the result's last_checked says when the provider was checked.
+	result, err := h.cachedProviderHealth(r.Context(), tenantID, providerName)
 	if err != nil {
 		h.logger.Printf("[LLMProviderAPI] health check error provider %s: %v", providerName, err)
 		h.writeError(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to perform health check")
@@ -708,14 +717,20 @@ func (h *LLMProviderAPIHandler) handleAllProvidersStatusMux(w http.ResponseWrite
 		return
 	}
 
-	// Perform health check on the providers this tenant can see (#3067 S-3):
-	// this used to health-check every tenant's provider and return every
-	// result keyed by name.
-	h.registry.HealthCheck(r.Context(), tenantID)
-
-	// Collect results
+	// Health-check only the providers this tenant OWNS (#3067 S-3): this used
+	// to health-check every tenant's provider and return every result keyed
+	// by name. A deployment provider the tenant can see reports the result the
+	// periodic sweep cached. #4835: each owned provider is answered from the
+	// per-tenant cache within 60s of its last check, so polling this route
+	// runs a completion-backed health check at most once a minute.
 	results := make(map[string]*llm.HealthCheckResult)
 	for _, name := range h.registry.List(tenantID) {
+		if h.registry.OwnsProvider(tenantID, name) {
+			if result, err := h.cachedProviderHealth(r.Context(), tenantID, name); err == nil {
+				results[name] = result
+				continue
+			}
+		}
 		results[name] = h.registry.GetHealthResult(tenantID, name)
 	}
 

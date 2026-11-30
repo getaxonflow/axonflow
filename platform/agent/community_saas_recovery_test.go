@@ -189,6 +189,7 @@ func TestRecoveryVerify_FormBody_HappyPath(t *testing.T) {
 	mock.ExpectCommit()
 	mock.ExpectExec("SELECT register_org").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("SELECT register_tenant").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectRegistrationPosture(mock, sqlmock.AnyArg())
 
 	req := postVerifyForm("formtoken")
 	w := httptest.NewRecorder()
@@ -673,6 +674,7 @@ func TestRecoveryVerify_HappyPath_Returns200WithCredentials(t *testing.T) {
 	// register_tenant + register_org SQL function calls (fire-and-forget)
 	mock.ExpectExec("SELECT register_org").WillReturnResult(sqlmock.NewResult(0, 0))
 	mock.ExpectExec("SELECT register_tenant").WillReturnResult(sqlmock.NewResult(0, 0))
+	expectRegistrationPosture(mock, sqlmock.AnyArg())
 
 	req := postVerifyJSON("valid")
 	w := httptest.NewRecorder()

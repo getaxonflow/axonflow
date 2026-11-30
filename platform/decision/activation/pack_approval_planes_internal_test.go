@@ -67,20 +67,56 @@ var stepUpsOnHoldingPlanes = map[string]bool{
 	"fincrime/pack:fincrime:fincrime__structuring__pattern__stepup/mcp:request": true,
 	"fincrime/pack:fincrime:fincrime__velocity__frequency__stepup/decide":       true,
 	"fincrime/pack:fincrime:fincrime__velocity__frequency__stepup/mcp:request":  true,
-	"mas-feat/pack:mas-feat:mas__feat__credit__scoring/decide":                  true,
-	"mas-feat/pack:mas-feat:mas__feat__credit__scoring/mcp:request":             true,
-	"mas-feat/pack:mas-feat:mas__feat__insurance__underwriting/decide":          true,
-	"mas-feat/pack:mas-feat:mas__feat__insurance__underwriting/mcp:request":     true,
-	"mas-feat/pack:mas-feat:mas__feat__investment__advisory/decide":             true,
-	"mas-feat/pack:mas-feat:mas__feat__investment__advisory/mcp:request":        true,
-	"rbi/pack:rbi:rbi__board__reporting__trigger/decide":                        true,
-	"rbi/pack:rbi:rbi__board__reporting__trigger/mcp:request":                   true,
-	"rbi/pack:rbi:rbi__high__risk__ai__oversight/decide":                        true,
-	"rbi/pack:rbi:rbi__high__risk__ai__oversight/mcp:request":                   true,
-	"sebi/pack:sebi:sebi__cross__border__transfer/decide":                       true,
-	"sebi/pack:sebi:sebi__cross__border__transfer/mcp:request":                  true,
-	"sebi/pack:sebi:sebi__high__value__trade__oversight/decide":                 true,
-	"sebi/pack:sebi:sebi__high__value__trade__oversight/mcp:request":            true,
+	// #4706: the kr-ai-governance review holds. In production the pack is
+	// resolved per request for an organization and tenant its reviewed profile
+	// activates, on decide only; this census installs every pack, so it also
+	// names the mcp:request binding the restriction would admit.
+	"kr-ai-governance/pack:kr-ai-governance:kr__ai__applicability__review/decide":            true,
+	"kr-ai-governance/pack:kr-ai-governance:kr__ai__applicability__review/mcp:request":       true,
+	"kr-ai-governance/pack:kr-ai-governance:kr__ai__high__impact__human__review/decide":      true,
+	"kr-ai-governance/pack:kr-ai-governance:kr__ai__high__impact__human__review/mcp:request": true,
+	// #4708: the prepaid-payment-risk holds. As with kr-ai-governance, in
+	// production the pack is resolved per request for an organization and
+	// tenant its reviewed profile activates, on decide only; this census
+	// installs every pack, so it also names the mcp:request binding.
+	"prepaid-payment-risk/pack:prepaid-payment-risk:prepaid__risk__facts__review/decide":                  true,
+	"prepaid-payment-risk/pack:prepaid-payment-risk:prepaid__risk__facts__review/mcp:request":             true,
+	"prepaid-payment-risk/pack:prepaid-payment-risk:prepaid__risk__hold__for__review/decide":              true,
+	"prepaid-payment-risk/pack:prepaid-payment-risk:prepaid__risk__hold__for__review/mcp:request":         true,
+	"prepaid-payment-risk/pack:prepaid-payment-risk:prepaid__risk__recorded__overlap__review/decide":      true,
+	"prepaid-payment-risk/pack:prepaid-payment-risk:prepaid__risk__recorded__overlap__review/mcp:request": true,
+	// #4707: the voice-risk-signal holds. As with the two packs above, in
+	// production the pack is applied per request, on decide only, for the
+	// organizations, tenants and targets its reviewed profile gates; this
+	// census installs every pack, so it also names the mcp:request binding.
+	"voice-risk-signal/pack:voice-risk-signal:voice__risk__spoof__suspected__review/decide": true,
+	"voice-risk-signal/pack:voice-risk-signal:voice__risk__spoof__suspected__review/mcp:request": true,
+	"voice-risk-signal/pack:voice-risk-signal:voice__risk__untrusted__review/decide": true,
+	"voice-risk-signal/pack:voice-risk-signal:voice__risk__untrusted__review/mcp:request": true,
+	"voice-risk-signal/pack:voice-risk-signal:voice__risk__degraded__review/decide": true,
+	"voice-risk-signal/pack:voice-risk-signal:voice__risk__degraded__review/mcp:request": true,
+	"voice-risk-signal/pack:voice-risk-signal:voice__risk__profile__review/decide": true,
+	"voice-risk-signal/pack:voice-risk-signal:voice__risk__profile__review/mcp:request": true,
+	// The two per-tenant outcome-module packs (#4636). Red on main at
+	// 9fe7e4860 before #4706: the packs shipped without these rows.
+	"payment-exception/pack:payment-exception:payment__exception__retry__stepup/decide":      true,
+	"payment-exception/pack:payment-exception:payment__exception__retry__stepup/mcp:request": true,
+	"support-refund/pack:support-refund:support__refund__issue__stepup/decide":               true,
+	"support-refund/pack:support-refund:support__refund__issue__stepup/mcp:request":          true,
+	"mas-feat/pack:mas-feat:mas__feat__credit__scoring/decide":                               true,
+	"mas-feat/pack:mas-feat:mas__feat__credit__scoring/mcp:request":                          true,
+	"mas-feat/pack:mas-feat:mas__feat__insurance__underwriting/decide":                       true,
+	"mas-feat/pack:mas-feat:mas__feat__insurance__underwriting/mcp:request":                  true,
+	"mas-feat/pack:mas-feat:mas__feat__investment__advisory/decide":                          true,
+	"mas-feat/pack:mas-feat:mas__feat__investment__advisory/mcp:request":                     true,
+	"rbi/pack:rbi:rbi__board__reporting__trigger/decide":                                     true,
+	"rbi/pack:rbi:rbi__board__reporting__trigger/mcp:request":                                true,
+	"rbi/pack:rbi:rbi__high__risk__ai__oversight/decide":                                     true,
+	"rbi/pack:rbi:rbi__high__risk__ai__oversight/mcp:request":                                true,
+	"sebi/pack:sebi:sebi__cross__border__transfer/decide":                                    true,
+	"sebi/pack:sebi:sebi__cross__border__transfer/mcp:request":                               true,
+	"sebi/pack:sebi:sebi__high__value__trade__oversight/decide":                              true,
+	"sebi/pack:sebi:sebi__high__value__trade__oversight/mcp:request":                         true,
 }
 
 func TestEveryShippedPackStepUpBindsOnAPlaneThatHoldsNoApproval(t *testing.T) {

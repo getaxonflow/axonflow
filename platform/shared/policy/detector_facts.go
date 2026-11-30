@@ -64,6 +64,21 @@ type DetectorFact struct {
 	Matched bool
 }
 
+// MatchedDetectors are the policy ids of the detectors that fired, in load
+// order; nil for a nil observation.
+func (o *Observation) MatchedDetectors() []string {
+	if o == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range o.Rows {
+		if r.Matched {
+			out = append(out, r.PolicyID)
+		}
+	}
+	return out
+}
+
 // detectorTrace accumulates the facts while an evaluation runs.
 type detectorTrace struct {
 	// loaded is the phase-filtered set the loader returned.

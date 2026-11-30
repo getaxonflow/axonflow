@@ -6,6 +6,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -17,9 +18,9 @@ import (
 // TestInitRedis tests Redis initialization
 func TestInitRedis(t *testing.T) {
 	tests := []struct {
-		name      string
-		redisURL  string
-		wantErr   bool
+		name        string
+		redisURL    string
+		wantErr     bool
 		errContains string
 	}{
 		{
@@ -635,16 +636,16 @@ func TestCheckRateLimitRedis_SlidingWindow(t *testing.T) {
 	customerID := "test-customer-003"
 	limit := 3
 
-	// Make limit+1 requests (rate limit checks count > limit, where count is before adding)
-	// So with limit=3, requests 1-4 succeed (counts 0,1,2,3 before adding)
-	for i := 0; i < limit+1; i++ {
+	// Exactly limit requests a minute are admitted (counts 0,1,2 before adding),
+	// as the in-memory limiter does. Before #4879 this admitted limit+1.
+	for i := 0; i < limit; i++ {
 		err := checkRateLimitRedis(ctx, customerID, limit)
 		if err != nil {
 			t.Errorf("request %d failed: %v", i+1, err)
 		}
 	}
 
-	// Next request should fail (count=4 which is > 3)
+	// The next request is refused (count 3 before adding, at the limit)
 	err = checkRateLimitRedis(ctx, customerID, limit)
 	if err == nil {
 		t.Error("expected rate limit exceeded, got nil")
@@ -925,5 +926,53 @@ func TestRateLimitKeyIsolation(t *testing.T) {
 	err = checkRateLimitRedis(ctx, customer2, limit)
 	if err != nil {
 		t.Errorf("customer2 should not be rate limited, got: %v", err)
+	}
+}
+
+// The Redis limiter admits exactly limit requests a minute, as the in-memory
+// one does: before, it counted the window before adding the request and
+// refused only when the count exceeded the limit, so limit+1 were admitted
+// (master R3 on #4879: the connector's 10-a-minute pack cap admitted 11).
+// It runs on miniredis, and also on a real Redis when TEST_REDIS_URL is set.
+func TestCheckRateLimitRedisAdmitsExactlyTheLimit(t *testing.T) {
+	clients := map[string]*redis.Client{}
+	mr, err := miniredis.Run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mr.Close()
+	clients["miniredis"] = redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	if url := os.Getenv("TEST_REDIS_URL"); url != "" {
+		opt, err := redis.ParseURL(url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients["redis"] = redis.NewClient(opt)
+	}
+	old := redisClient
+	defer func() { redisClient = old }()
+	for name, c := range clients {
+		redisClient = c
+		key := fmt.Sprintf("limit-exact-%s-%d", name, time.Now().UnixNano())
+		for _, limit := range []int{1, 10} {
+			k := fmt.Sprintf("%s-%d", key, limit)
+			for i := 1; i <= limit; i++ {
+				if err := checkRateLimitRedis(context.Background(), k, limit); err != nil {
+					t.Fatalf("%s limit %d: request %d refused: %v", name, limit, i, err)
+				}
+			}
+			if err := checkRateLimitRedis(context.Background(), k, limit); err == nil {
+				t.Fatalf("%s limit %d: request %d admitted", name, limit, limit+1)
+			}
+		}
+		// Zero or less is "no limit" here, as in the in-memory limiter.
+		for _, limit := range []int{0, -1} {
+			for i := 0; i < 5; i++ {
+				if err := checkRateLimitRedis(context.Background(), fmt.Sprintf("%s-none%d", key, limit), limit); err != nil {
+					t.Fatalf("%s limit %d: request %d refused: %v", name, limit, i+1, err)
+				}
+			}
+		}
+		_ = c.Close()
 	}
 }

@@ -17,6 +17,7 @@ import (
 )
 
 func TestHostedEventFingerprintBindsIdempotencyKeyToRequest(t *testing.T) {
+	setHostedMeterKeyForTest(t)
 	first := httptest.NewRequest(http.MethodPost, "/api/request?mode=governed", strings.NewReader(`{"amount":1}`))
 	first.Header.Set("Content-Type", "application/json")
 	firstFingerprint, err := hostedRequestFingerprint(first, nil)
@@ -40,12 +41,13 @@ func TestHostedEventFingerprintBindsIdempotencyKeyToRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if firstFingerprint != retryFingerprint || firstFingerprint == changedFingerprint {
+	if firstFingerprint.current != retryFingerprint.current || firstFingerprint.current == changedFingerprint.current {
 		t.Fatalf("fingerprints do not bind retries to request content: first=%s retry=%s changed=%s", firstFingerprint, retryFingerprint, changedFingerprint)
 	}
 }
 
 func TestAPIRequestDecodePreservesBodyForHostedEventFingerprint(t *testing.T) {
+	setHostedMeterKeyForTest(t)
 	fingerprint := func(body string) string {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodPost, "/api/request", strings.NewReader(body))
@@ -65,7 +67,7 @@ func TestAPIRequestDecodePreservesBodyForHostedEventFingerprint(t *testing.T) {
 		if err != nil || string(restored) != body {
 			t.Fatalf("fingerprinted body = %q, want %q: %v", restored, body, err)
 		}
-		return got
+		return got.current
 	}
 	first := fingerprint(`{"query":"synthetic hosted request","skip_llm":true}`)
 	if first != fingerprint(`{"query":"synthetic hosted request","skip_llm":true}`) {
@@ -105,6 +107,7 @@ func TestOversizedAPIRequestDecodeKeepsNonHostedCompatibilityAndDeniesHostedFing
 func setHostedStarterTestConfig(t *testing.T) {
 	t.Helper()
 	t.Setenv(hostedSecurityAcceptanceEnv, "4488")
+	setHostedMeterKeyForTest(t)
 	t.Setenv(hostedOutcomeWorkflowAcceptanceEnv, "4486")
 	t.Setenv(hostedFinCrimeAcceptanceEnv, "4611")
 	t.Setenv(hostedModuleCapabilitiesEnv, "fincrime,payment_exception,support_refund")
@@ -140,6 +143,7 @@ func TestHostedPaidLaunchReadyRequiresBothAcceptedDependencies(t *testing.T) {
 	t.Setenv(hostedPublicBaseURLEnv, "https://try-staging.getaxonflow.com")
 	t.Setenv(hostedPortalPublicBaseURLEnv, "https://portal.try-staging.getaxonflow.com")
 	t.Setenv(hostedSecurityAcceptanceEnv, "4488")
+	setHostedMeterKeyForTest(t)
 	if hostedPaidLaunchReady() {
 		t.Fatal("security acceptance alone must not make the paid workflow launchable")
 	}
@@ -194,6 +198,7 @@ func TestHostedConfiguredModulesRejectsUnknownAndDoesNotAdvertiseMissingModules(
 
 func TestHostedModuleConfiguredIntentIsIndependentDefaultOffAndNotReadiness(t *testing.T) {
 	t.Setenv(hostedSecurityAcceptanceEnv, "4488")
+	setHostedMeterKeyForTest(t)
 	t.Setenv(hostedOutcomeWorkflowAcceptanceEnv, "4486")
 	if hostedModuleConfiguredIntent("payment_exception") {
 		t.Fatal("an absent server-side module must remain off")

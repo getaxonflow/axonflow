@@ -308,7 +308,6 @@ func rlsReadAllowlist() (allowFiles, allowFuncs map[string]string) {
 	allowFiles = map[string]string{}
 	allowFuncs = map[string]string{
 		"platform/agent/billing/webhook.go::*":                                     "admin-pool: Stripe webhook resolves signed events across tenants before tenant identity exists; run.go wires platform admin.",
-		"ee/platform/agent/billing/webhook.go::*":                                  "admin-pool: EE Stripe webhook mirror; signed pre-auth cross-tenant event processing.",
 		"platform/agent/plugin_license_metrics.go::*":                              "admin-pool: deployment-wide paid-license metrics poll; run.go wires platform admin.",
 		"platform/orchestrator/step_mode_first_step_backfill.go::sqlStepModePlans": "admin-pool: boot reconciliation lists in-flight step-mode plans across organizations; run.go passes the asserted rls3039 platform-admin pool.",
 		"platform/orchestrator/planning/repository.go::GetPlanUnscoped":            "admin-pool: explicitly named unified-execution reconciliation read; PostgresRepository refuses unless run.go wires rls3039AdminDB, and the HTTP layer post-authorizes the result.",
@@ -379,24 +378,29 @@ func rlsReadAllowlist() (allowFiles, allowFuncs map[string]string) {
 		// ── Admin-pool services by construction (same entries as the write
 		// audit's adminPoolAllowlist; the pools are wired via
 		// OpenPlatformAdminConnection / h.adminConn() / m.adminDB).
-		"ee/platform/customer-portal/api/hosted_signup.go::HandleConsume": "pre-auth active-session check by opaque session cookie; h.adminDB is wired to OpenPlatformAdminConnection in customer-portal/main.go, so the RLS-gated user_sessions read works before a tenant is known. Only a boolean is returned and an active session rejects the new link without consuming it.",
-		"platform/agent/marketplace/metering.go::*":                            "admin-pool: marketplace metering runs cross-org (meteringDB = OpenPlatformAdminConnection in run.go). Mirrors write allowlist.",
-		"ee/platform/agent/marketplace/metering.go::*":                         "admin-pool: EE mirror of marketplace metering.",
-		"platform/agent/node_enforcement/heartbeat.go::GetActiveNodeCount":     "admin-pool: cross-org node census consumed by NodeMonitor + metering, both on OpenPlatformAdminConnection pools (run.go).",
-		"platform/agent/node_enforcement/heartbeat.go::GetActiveNodesByOrg":    "admin-pool: reads through the NodeMonitor's platform-admin pool (run.go RequirePlatformAdminOrFatal(\"NodeMonitor\")).",
-		"ee/platform/agent/node_enforcement/heartbeat.go::GetActiveNodeCount":  "admin-pool: EE mirror.",
-		"ee/platform/agent/node_enforcement/heartbeat.go::GetActiveNodesByOrg": "admin-pool: EE mirror.",
-		"platform/agent/node_enforcement/monitor.go::*":                        "admin-pool: NodeMonitor runs on OpenPlatformAdminConnection (run.go RequirePlatformAdminOrFatal(\"NodeMonitor\")); cross-org enforcement sweep.",
-		"ee/platform/agent/node_enforcement/monitor.go::*":                     "admin-pool: EE mirror of NodeMonitor.",
-		"platform/agent/community_saas_recovery.go::*":                         "admin-pool: cross-org csaas recovery sweep (recoveryDB = OpenPlatformAdminConnection). Mirrors write allowlist.",
-		"platform/agent/tenant_delete.go::*":                                   "admin-pool (tracked #2397): GDPR delete surface. Mirrors write allowlist.",
-		"platform/orchestrator/audit_cleanup.go::*":                            "admin-pool: cross-org audit/execution retention sweep. Mirrors write allowlist.",
-		"platform/orchestrator/sebi/sebi_audit_export_service.go::*":           "admin-pool: SEBI regulatory cross-tenant audit export. Mirrors write allowlist.",
-		"ee/platform/customer-portal/api/admin.go::*":                          "admin-pool: h.adminConn() / rejectTierDowngrade receives the admin conn. Mirrors write allowlist.",
-		"ee/platform/customer-portal/api/organizations.go::*":                  "admin-pool: h.adminConn() routes to axonflow_platform_admin (falls back with a loud WARN). Mirrors write allowlist.",
-		"ee/platform/customer-portal/api/user_tokens.go::mint":                 "admin-pool: h.adminConn() — commented 'cross-org read → admin connection' at the call site (#2924).",
-		"ee/platform/customer-portal/api/sso.go::GetSession":                   "admin-pool: s.preAuthDB() — pre-auth lookup by session id alone (v9 Brief 11.5 R3-HIGH-1).",
-		"ee/platform/customer-portal/scim/middleware.go::orgForTenant":         "admin-pool: m.adminDB with a documented refuse-to-guess fallback — tenant→org resolution is PRE-ORG (mig 103 FORCE RLS).",
+		// #4766: the connector's OAuth authorization server is pre-auth, like
+		// signup; both reads run on h.adminDB (OpenPlatformAdminConnection in
+		// customer-portal/main.go), or on a transaction opened from it.
+		"ee/platform/customer-portal/api/hosted_oauth_authorize.go::hostedMemberships":       "pre-auth membership lookup for an email this pending authorization proved, on h.adminDB or a transaction from it (OpenPlatformAdminConnection); returns only that email's own active, verified memberships of live registrations.",
+		"ee/platform/customer-portal/api/hosted_oauth_authorize.go::portalSessionMembership": "pre-auth: resolves a Portal session cookie to its own active, verified membership on h.adminDB (OpenPlatformAdminConnection) before any tenant is known; a session row alone proves nothing (#4778 review).",
+		"ee/platform/customer-portal/api/hosted_signup.go::HandleConsume":                    "pre-auth active-session check by opaque session cookie; h.adminDB is wired to OpenPlatformAdminConnection in customer-portal/main.go, so the RLS-gated user_sessions read works before a tenant is known. Only a boolean is returned and an active session rejects the new link without consuming it.",
+		"platform/agent/marketplace/metering.go::*":                                          "admin-pool: marketplace metering runs cross-org (meteringDB = OpenPlatformAdminConnection in run.go). Mirrors write allowlist.",
+		"ee/platform/agent/marketplace/metering.go::*":                                       "admin-pool: EE mirror of marketplace metering.",
+		"platform/agent/node_enforcement/heartbeat.go::GetActiveNodeCount":                   "admin-pool: cross-org node census consumed by NodeMonitor + metering, both on OpenPlatformAdminConnection pools (run.go).",
+		"platform/agent/node_enforcement/heartbeat.go::GetActiveNodesByOrg":                  "admin-pool: reads through the NodeMonitor's platform-admin pool (run.go RequirePlatformAdminOrFatal(\"NodeMonitor\")).",
+		"ee/platform/agent/node_enforcement/heartbeat.go::GetActiveNodeCount":                "admin-pool: EE mirror.",
+		"ee/platform/agent/node_enforcement/heartbeat.go::GetActiveNodesByOrg":               "admin-pool: EE mirror.",
+		"platform/agent/node_enforcement/monitor.go::*":                                      "admin-pool: NodeMonitor runs on OpenPlatformAdminConnection (run.go RequirePlatformAdminOrFatal(\"NodeMonitor\")); cross-org enforcement sweep.",
+		"ee/platform/agent/node_enforcement/monitor.go::*":                                   "admin-pool: EE mirror of NodeMonitor.",
+		"platform/agent/community_saas_recovery.go::*":                                       "admin-pool: cross-org csaas recovery sweep (recoveryDB = OpenPlatformAdminConnection). Mirrors write allowlist.",
+		"platform/agent/tenant_delete.go::*":                                                 "admin-pool (tracked #2397): GDPR delete surface. Mirrors write allowlist.",
+		"platform/orchestrator/audit_cleanup.go::*":                                          "admin-pool: cross-org audit/execution retention sweep. Mirrors write allowlist.",
+		"platform/orchestrator/sebi/sebi_audit_export_service.go::*":                         "admin-pool: SEBI regulatory cross-tenant audit export. Mirrors write allowlist.",
+		"ee/platform/customer-portal/api/admin.go::*":                                        "admin-pool: h.adminConn() / rejectTierDowngrade receives the admin conn. Mirrors write allowlist.",
+		"ee/platform/customer-portal/api/organizations.go::*":                                "admin-pool: h.adminConn() routes to axonflow_platform_admin (falls back with a loud WARN). Mirrors write allowlist.",
+		"ee/platform/customer-portal/api/user_tokens.go::mint":                               "admin-pool: h.adminConn() — commented 'cross-org read → admin connection' at the call site (#2924).",
+		"ee/platform/customer-portal/api/sso.go::GetSession":                                 "admin-pool: s.preAuthDB() — pre-auth lookup by session id alone (v9 Brief 11.5 R3-HIGH-1).",
+		"ee/platform/customer-portal/scim/middleware.go::orgForTenant":                       "admin-pool: m.adminDB with a documented refuse-to-guess fallback — tenant→org resolution is PRE-ORG (mig 103 FORCE RLS).",
 
 		// ── SECURITY DEFINER helper + documented legacy fallback: the
 		// flagged read is the pre-migration fallback branch that only works

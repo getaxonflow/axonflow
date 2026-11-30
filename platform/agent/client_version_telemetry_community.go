@@ -11,8 +11,8 @@ package agent
 // directive: new platform features are Enterprise-gated). The Prometheus
 // counters are NOT registered on community builds, by design: an always-empty
 // axonflow_client_version_requests_total series on a self-hosted community
-// deployment would read as "no clients" rather than "not measured" (same
-// rationale as plugin_license_metrics_community.go). Community-SaaS
+// deployment would read as "no clients" rather than "not measured".
+// Community-SaaS
 // deployments already capture the full X-Axonflow-Client value through the
 // CSaaS SQS telemetry middleware (community_saas_telemetry.go).
 //

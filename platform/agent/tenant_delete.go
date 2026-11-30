@@ -89,11 +89,6 @@ const (
 	// delete-request and delete-confirm. Both bodies are tiny JSON.
 	tenantDeleteMaxRequestBodySize = 4 * 1024 // 4KB
 
-	// tenantDeleteRefundEligibilityDays — Stripe payment is refundable
-	// within this many days. Pro v1 charges $9.99/90d; if the license was
-	// issued <14 days ago, the refund window is still open and we mark
-	// refund_needed=TRUE in the deletion log so ops can follow up.
-	tenantDeleteRefundEligibilityDays = 14
 )
 
 // Tenant-deletion errors (typed for structured logging).
@@ -447,7 +442,7 @@ func handleTenantDeleteConfirm(db *sql.DB, stripe StripeCustomerArchiver) http.H
 
 		// 30-second timeout for the whole transaction. Cascade DELETEs across
 		// audit_logs (potentially thousands of rows for an active tenant) +
-		// indexed lookups across plugin_user_licenses + community_saas_daily_usage.
+		// indexed lookups across community_saas_daily_usage.
 		// 30s is generous; the actual happy-path cost is sub-second.
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
@@ -494,39 +489,18 @@ func handleTenantDeleteConfirm(db *sql.DB, stripe StripeCustomerArchiver) http.H
 			return
 		}
 
-		// Look up Stripe customer + active Pro license info for refund-needed flag.
-		// Done outside the tx to keep tx short. (Worst case we read stale data
-		// here — fine: the only consequence is the deletion log's refund_needed
-		// flag is wrong, which is a logged operator review item not a data bug.)
+		// The deletion receipt keeps its refund_needed / refund_note fields.
+		// They were set from an active Plugin Pro licence inside its refund
+		// window; Plugin Pro is retired with none sold (#4821), so they stay
+		// false and empty. A Hosted Starter refund is the operator's call in
+		// the Stripe dashboard and was never computed here.
 		var stripeCustID sql.NullString
-		var issuedAt sql.NullTime
 		var refundNeeded bool
 		var refundNote string
-		err = db.QueryRowContext(ctx,
-			`SELECT stripe_customer_id, issued_at
-			 FROM plugin_user_licenses
-			 WHERE tenant_id = $1
-			   AND tier = 'Pro'
-			   AND revoked_at IS NULL
-			 ORDER BY issued_at DESC
-			 LIMIT 1`, tenantID).Scan(&stripeCustID, &issuedAt)
-		if err != nil && err != sql.ErrNoRows {
-			// Non-fatal: log + proceed with no Stripe linkage.
-			log.Printf("[TENANT-DELETE-CONFIRM] License lookup failed (non-fatal): %v", err)
-		}
-		if issuedAt.Valid {
-			if time.Since(issuedAt.Time) <= time.Duration(tenantDeleteRefundEligibilityDays)*24*time.Hour {
-				refundNeeded = true
-				refundNote = fmt.Sprintf("Active Pro license issued at %s (within %d-day refund window). Manual Stripe refund required.",
-					issuedAt.Time.UTC().Format(time.RFC3339), tenantDeleteRefundEligibilityDays)
-				log.Printf("[TENANT-DELETE-CONFIRM] Refund-needed for tenant %s: %s",
-					logutil.Sanitize(tenantID), refundNote)
-			}
-		}
 
-		// Serialize with Hosted webhooks and legacy license issuance before
-		// reading customer references. Both writers take this same advisory
-		// lock, then lock the registration row. A customer created just before
+		// Serialize with the Hosted webhook before reading customer
+		// references. It takes this same advisory lock, then locks the
+		// registration row. A customer created just before
 		// deletion must appear in the durable receipt; one arriving later must
 		// see the missing registration and fail.
 		tx, err := db.BeginTx(ctx, nil)
@@ -550,9 +524,9 @@ func handleTenantDeleteConfirm(db *sql.DB, stripe StripeCustomerArchiver) http.H
 			writeJSONError(w, "Failed to complete deletion", http.StatusInternalServerError)
 			return
 		}
-		// Hosted subscriptions have their own Stripe customer reference. Keep
-		// every distinct reference, including expired or revoked legacy licenses:
-		// one tenant can have paid through more than one Stripe customer.
+		// The Hosted subscription carries the tenant's Stripe customer
+		// reference. (Retired Plugin Pro licence rows are deleted with the
+		// tenant below but are not read: none was sold, #4821.)
 		var hostedStripeCustID sql.NullString
 		err = tx.QueryRowContext(ctx,
 			`SELECT stripe_customer_id FROM hosted_subscriptions WHERE tenant_id = $1`,
@@ -670,30 +644,6 @@ func handleTenantDeleteConfirm(db *sql.DB, stripe StripeCustomerArchiver) http.H
 					checkoutbinding.Digest(tenantID, checkout.attemptID, checkout.sessionID))
 			}
 		}
-		legacyCustomers, err := tx.QueryContext(ctx,
-			`SELECT DISTINCT stripe_customer_id FROM plugin_user_licenses
-			 WHERE tenant_id = $1 AND stripe_customer_id IS NOT NULL
-			 ORDER BY stripe_customer_id`, tenantID)
-		if err != nil {
-			log.Printf("[TENANT-DELETE-CONFIRM] Legacy Stripe customer lookup failed: %v", err)
-			writeJSONError(w, "Failed to complete deletion", http.StatusInternalServerError)
-			return
-		}
-		for legacyCustomers.Next() {
-			var id string
-			if err := legacyCustomers.Scan(&id); err != nil {
-				_ = legacyCustomers.Close()
-				writeJSONError(w, "Failed to complete deletion", http.StatusInternalServerError)
-				return
-			}
-			addStripeCustomer(id)
-		}
-		if err := legacyCustomers.Err(); err != nil {
-			_ = legacyCustomers.Close()
-			writeJSONError(w, "Failed to complete deletion", http.StatusInternalServerError)
-			return
-		}
-		_ = legacyCustomers.Close()
 		if len(stripeCustomerIDs) > 0 {
 			stripeCustID = sql.NullString{String: stripeCustomerIDs[0], Valid: true}
 			if !stripeCustomerArchiverConfigured(stripe) {
@@ -880,15 +830,12 @@ func handleTenantDeleteConfirm(db *sql.DB, stripe StripeCustomerArchiver) http.H
 				archiveTx, archiveErr := db.BeginTx(archiveCtx, nil)
 				if archiveErr == nil {
 					_, archiveErr = archiveTx.ExecContext(archiveCtx,
-						`LOCK TABLE hosted_subscriptions, plugin_user_licenses IN SHARE MODE NOWAIT`)
+						`LOCK TABLE hosted_subscriptions IN SHARE MODE NOWAIT`)
 				}
 				var shared bool
 				if archiveErr == nil {
 					archiveErr = archiveTx.QueryRowContext(archiveCtx, `SELECT EXISTS (
 						SELECT 1 FROM hosted_subscriptions
-						 WHERE tenant_id <> $1 AND stripe_customer_id = $2
-						UNION ALL
-						SELECT 1 FROM plugin_user_licenses
 						 WHERE tenant_id <> $1 AND stripe_customer_id = $2
 					)`, tenantID, customerID).Scan(&shared)
 				}

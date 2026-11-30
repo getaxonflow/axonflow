@@ -45,6 +45,32 @@ suites:
   - platform/shared/pep/**
   - platform/shared/heartbeat/**
   - .github/workflows/agentgateway-pep-adapters-e2e.yml
+  approval-records-e2e.yml:
+  - runtime-e2e/4711_4730_approval_records/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/proxy_auth.sh
+  - runtime-e2e/lib/user_token.sh
+  - runtime-e2e/lib/detection_override.sh
+  - runtime-e2e/lib/typed_approval.sh
+  - runtime-e2e/lib/typed_approval_body.jq
+  - runtime-e2e/lib/typed_constraint.sh
+  - runtime-e2e/lib/typed_template_omissions.jq
+  - scripts/generate-jwt.sh
+  - platform/orchestrator/**
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/approval-records-e2e.yml
   approvals-decide-plane-e2e.yml:
   - runtime-e2e/3346_approvals_decide_plane/**
   - runtime-e2e/lib/**
@@ -276,6 +302,44 @@ suites:
   - platform/orchestrator/Dockerfile
   - runtime-e2e/lib/proxy_auth.sh
   - .github/workflows/computed-risk-score-e2e.yml
+  connector-oauth-e2e.yml:
+  - runtime-e2e/4766_connector_oauth/**
+  - runtime-e2e/2330_forgot_password_email/fake_resend.py
+  - ee/platform/customer-portal/api/hosted_oauth*.go
+  - ee/platform/customer-portal/api/hosted_signup.go
+  - ee/platform/customer-portal/api/hosted_auth.go
+  - ee/platform/customer-portal/api/hosted_acquisition_cleanup.go
+  - ee/platform/customer-portal/main.go
+  - ee/platform/customer-portal/middleware/ratelimit.go
+  - ee/platform/customer-portal-ui/app/oauth/**
+  - ee/platform/customer-portal-ui/app/.well-known/**
+  - ee/platform/customer-portal-ui/lib/proxy.ts
+  - migrations/community-saas/**
+  - platform/agent/hosted_rls_boot.go
+  - platform/agent/mcp_connector*.go
+  - platform/agent/mcp_server_handler.go
+  - platform/agent/auth.go
+  - scripts/operators/provision-app-role.sh
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - docker-compose.community-saas.yml
+  - .github/workflows/connector-oauth-e2e.yml
+  portal-shared-limits-e2e.yml:
+  - runtime-e2e/4820_portal_shared_rate_limits/**
+  - runtime-e2e/2330_forgot_password_email/fake_resend.py
+  - ee/platform/customer-portal/sharedlimit/**
+  - ee/platform/customer-portal/middleware/ratelimit.go
+  - ee/platform/customer-portal/api/hosted_oauth.go
+  - ee/platform/customer-portal/api/hosted_oauth_clients.go
+  - ee/platform/customer-portal/api/hosted_auth.go
+  - ee/platform/customer-portal/main.go
+  - ee/platform/customer-portal/Dockerfile
+  - ee/platform/customer-portal/go.mod
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - docker-compose.community-saas.yml
+  - scripts/operators/provision-app-role.sh
+  - .github/workflows/portal-shared-limits-e2e.yml
   fincrime-engine-b-e2e.yml:
   - runtime-e2e/3330_engine_b_risk_fact/**
   - runtime-e2e/lib/host-ports.tsv
@@ -731,6 +795,160 @@ suites:
   - platform/decision/**
   - migrations/core/**
   - .github/workflows/media-ocr-pii-e2e.yml
+  model-route-redaction-e2e.yml:
+  - runtime-e2e/4710_4718_model_route_redaction/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/user_token.sh
+  - runtime-e2e/lib/detection_override.sh
+  - scripts/generate-jwt.sh
+  - platform/orchestrator/**
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/**
+  - ee/policy-packs/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/model-route-redaction-e2e.yml
+  mcp-session-credential-e2e.yml:
+  - runtime-e2e/4770_mcp_session_credential/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - platform/orchestrator/**
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.community-saas.yml
+  - .github/workflows/mcp-session-credential-e2e.yml
+  hosted-event-replay-e2e.yml:
+  - runtime-e2e/4809_hosted_event_replay/**
+  - runtime-e2e/4710_4718_model_route_redaction/model_recorder.py
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/compose_project.sh
+  - platform/orchestrator/**
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - docker-compose.community-saas.yml
+  - .github/workflows/hosted-event-replay-e2e.yml
+  plugin-licence-retired-e2e.yml:
+  - runtime-e2e/4821_plugin_licence_retired/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/compose_project.sh
+  - platform/orchestrator/**
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/agent/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - docker-compose.community-saas.yml
+  - .github/workflows/plugin-licence-retired-e2e.yml
+  onboarding-defaults-e2e.yml:
+  - runtime-e2e/4716_4717_onboarding_defaults/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/user_token.sh
+  - runtime-e2e/lib/pep_handshake.sh
+  - scripts/generate-jwt.sh
+  - platform/orchestrator/**
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/**
+  - ee/policy-packs/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/onboarding-defaults-e2e.yml
+  prepaid-payment-risk-e2e.yml:
+  - runtime-e2e/4708_prepaid_payment_risk/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/**
+  - ee/policy-packs/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/prepaid-payment-risk-e2e.yml
+  voice-risk-signal-e2e.yml:
+  - runtime-e2e/4707_voice_risk_signal/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/cmd/voice-risk-reference/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/**
+  - ee/policy-packs/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/voice-risk-signal-e2e.yml
+  step-gate-reviewer-e2e.yml:
+  - runtime-e2e/4724_step_gate_reviewer/**
+  - runtime-e2e/lib/typed_approval.sh
+  - runtime-e2e/lib/wait_for_stack.sh
+  - platform/orchestrator/**
+  - platform/agent/hitl/queue/**
+  - platform/agent/proxy.go
+  - platform/shared/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/customer-portal/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/step-gate-reviewer-e2e.yml
   ojk-pii-export-e2e.yml:
   - platform/orchestrator/ojk/**
   - platform/orchestrator/run.go

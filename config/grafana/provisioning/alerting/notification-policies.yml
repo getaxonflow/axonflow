@@ -1,12 +1,12 @@
-# Grafana notification-policy provisioning for V1 SaaS Plugin Pro alerts.
+# Grafana notification-policy provisioning for AxonFlow ops alerts.
 # https://grafana.com/docs/grafana/latest/alerting/set-up/provision-alerting-resources/file-provisioning/
 #
 # Routing logic:
 #   - Default route → axonflow-ops-email (everything goes to dev@getaxonflow.com)
 #   - Repeat interval 4h — long enough to avoid spam, short enough that
 #     operator notices a sustained issue overnight
-#   - Group by alertname so multi-firing alerts (e.g. multiple Premium v2
-#     expiration cohorts) collapse into one notification per alert type
+#   - Group by alertname so multi-firing alerts collapse into one
+#     notification per alert type
 #
 # Future: when the team grows, severity=critical can route to a paging
 # service (PagerDuty / Opsgenie). Severity=info already routes to email

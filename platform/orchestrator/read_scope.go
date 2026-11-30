@@ -351,16 +351,23 @@ func resolveCallerReadScope(r *http.Request) callerReadScope {
 				//
 				// Gated on the VALIDATED proxy token rather than granted in
 				// rule 1 next to Community, because the two modes have
-				// different tenant-boundary substrates. audit_logs is NOT
-				// RLS-enabled (migration 018's table list covers
-				// agent_audit_logs / orchestrator_audit_logs, not audit_logs),
-				// so cross-tenant isolation on these reads rests entirely on
-				// the handlers' `tenant_id = $N` predicate, sourced from
-				// X-Tenant-ID. That header is trustworthy only when the agent
-				// set it from the authenticated cs_ credential
-				// (proxy.go proxyAuthMiddleware Set()s it over any client
-				// value); a caller reaching the orchestrator directly asserts
-				// it freely. Community mode ships as a single-tenant local
+				// different tenant-boundary substrates. Outside the Hosted
+				// migration chain audit_logs has no RLS (migration 018's table
+				// list covers agent_audit_logs / orchestrator_audit_logs, not
+				// audit_logs). On Hosted, community-saas/192 (#4492) forces RLS
+				// on it with a permissive org policy and a restrictive org
+				// guard on app.current_org_id. That GUC is bound from
+				// X-Org-ID, falling back to X-Tenant-ID (audit_read_handlers.go
+				// rls.WithOrgScope), which are the same headers the
+				// `tenant_id = $N` predicate reads. So RLS backstops a handler
+				// that loses its predicate, but agrees with a forged header,
+				// and cross-tenant isolation still rests on X-Tenant-ID and
+				// X-Org-ID being agent-stamped (runtime-e2e/3060 asserts the
+				// policies, FORCE, and that they bind). Those headers are
+				// trustworthy only when the agent set them from the
+				// authenticated cs_ credential (proxy.go proxyAuthMiddleware
+				// Set()s them over any client value); a caller reaching the
+				// orchestrator directly asserts them freely. Community mode ships as a single-tenant local
 				// stack where that distinction is moot; csaas is a shared
 				// multi-tenant deployment where it is the whole ballgame — so
 				// tenant-wide is granted only over the channel that makes the

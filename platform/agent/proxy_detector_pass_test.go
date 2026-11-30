@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	sharedpolicy "axonflow/platform/shared/policy"
 )
 
 // TestTurningGatewayDetectionOffFailsClosedOnTheOnePass: no deployment reaches
@@ -24,7 +26,7 @@ func TestTurningGatewayDetectionOffFailsClosedOnTheOnePass(t *testing.T) {
 	user := &User{ID: 1, OrgID: enfOrgPublished, TenantID: enfOrgPublished, Role: "admin"}
 	const query = "SELECT id FROM products"
 
-	if ev := proxyDetectorPass(context.Background(), query, user); ev == nil {
+	if ev := proxyDetectorPassFor(context.Background(), query, user); ev == nil {
 		t.Fatal("CONTROL: with gateway detection on the pass returned no evaluation, so the refusal below would prove nothing")
 	}
 	if r := enfProxy(t, enfOrgPublished, "", query); r.code != http.StatusOK || r.blocked(t) {
@@ -42,7 +44,7 @@ func TestTurningGatewayDetectionOffFailsClosedOnTheOnePass(t *testing.T) {
 		detectionConfigMu.Unlock()
 	})
 
-	if ev := proxyDetectorPass(context.Background(), query, user); ev != nil {
+	if ev := proxyDetectorPassFor(context.Background(), query, user); ev != nil {
 		t.Fatalf("gateway detection is off and the pass still evaluated: %+v", ev)
 	}
 	r := enfProxy(t, enfOrgPublished, "", query)
@@ -51,4 +53,11 @@ func TestTurningGatewayDetectionOffFailsClosedOnTheOnePass(t *testing.T) {
 		t.Fatalf("with gateway detection off the one pass answered HTTP %d blocked=%v engine=%q block_reason=%q; want 403, blocked, engine=anchored and unknown_constraint: it must fail closed. body=%s",
 			r.code, r.blocked(t), r.str(t, "engine"), r.str(t, "block_reason"), r.raw)
 	}
+}
+
+// proxyDetectorPassFor runs the detector pass under the options the route
+// resolves for user.
+func proxyDetectorPassFor(ctx context.Context, query string, user *User) *sharedpolicy.RequestResult {
+	opts, detects := proxyDetectorOptions(ctx, user)
+	return proxyDetectorPass(ctx, query, opts, detects)
 }

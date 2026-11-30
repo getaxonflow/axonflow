@@ -265,6 +265,11 @@ type approvalHoldResult struct {
 	// final allow consumed the same queue row without reimplementing the hold's
 	// canonicalization.
 	bindingDigest string
+	// chainedHold is set when the hold already wrote this call's signed chain
+	// record (a newly queued approval, chainHeldCall), so the route's own
+	// verdict record is not written a second time (#4714). Only the Enterprise
+	// hold writes a chain record, so only the Enterprise build sets or reads it.
+	chainedHold bool //nolint:unused // set and read only by enterprise-tagged files (approval_hold_enterprise.go, approval_chain_enterprise.go)
 }
 
 type approvalIDHeaderKey struct{}

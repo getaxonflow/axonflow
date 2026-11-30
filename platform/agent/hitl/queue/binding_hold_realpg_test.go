@@ -436,3 +436,101 @@ func TestALapsedPendingCallHoldIsExpiredAndTheCallHeldAgain(t *testing.T) {
 		t.Fatal("the lapsed hold's expiry has no history row")
 	}
 }
+
+// SpendableGrant (#4796) is true only for an approval a retry could spend now,
+// and spends nothing.
+func TestSpendableGrantIsTrueOnlyForAnApprovalARetryCouldSpend(t *testing.T) {
+	db := setup(t)
+	e := newEnq(db, 0)
+	ctx := context.Background()
+	held := func() (uuid.UUID, string) {
+		d := newDigest()
+		r, _ := enqueueCall(t, e, testOrg, d)
+		return r.RequestID, d
+	}
+	pending, _ := held()
+	rejected, _ := held()
+	review(t, db, testOrg, rejected, "rejected", "ops@corp.example", "ops@corp.example", "user")
+	expired, _ := held()
+	decide(t, db, expired, "expired")
+	service, _ := held()
+	review(t, db, testOrg, service, "approved", "healthcare-portal", "org-1@axonflow.local", "service")
+	approved, d := held()
+	review(t, db, testOrg, approved, "approved", "ops@corp.example", "ops@corp.example", "user")
+	// SEPARATION OF DUTIES (master R3 round 3 on #4796): the requester who
+	// approved their own call, by principal or by its subject, and the
+	// caller's verified email, as the spend excludes them.
+	selfPrincipal, dPrincipal := held()
+	review(t, db, testOrg, selfPrincipal, "approved", callRequester, "", "user")
+	selfSubject, _ := held()
+	review(t, db, testOrg, selfSubject, "approved", PrincipalSubject(callRequester), "", "user")
+	selfEmail, dEmail := held()
+	review(t, db, testOrg, selfEmail, "approved", "someone@corp.example", callEmail, "user")
+	byClient, _ := held()
+	review(t, db, testOrg, byClient, "approved", callClient, "", "user")
+	// Identifiers are compared trimmed and case-folded, as the spend does.
+	caller := []string{" " + callClient + " ", strings.ToUpper(callEmail)}
+	for name, c := range map[string]struct {
+		org  string
+		id   uuid.UUID
+		want bool
+	}{
+		"self-approved by the requester's principal":   {testOrg, selfPrincipal, false},
+		"self-approved by the requester's subject":     {testOrg, selfSubject, false},
+		"self-approved by the caller's verified email": {testOrg, selfEmail, false},
+		"approved by the caller's own client":          {testOrg, byClient, false},
+		"pending":                                      {testOrg, pending, false},
+		"rejected":                                     {testOrg, rejected, false},
+		"expired":                                      {testOrg, expired, false},
+		"approved by a service":                        {testOrg, service, false},
+		"approved by a person":                         {testOrg, approved, true},
+		"another organization's":                       {"org-other", approved, false},
+		"an id no approval carries":                    {testOrg, uuid.New(), false},
+	} {
+		got, err := SpendableGrant(ctx, db, c.org, c.id, caller)
+		if err != nil || got != c.want {
+			t.Fatalf("%s: %v %v; want %v", name, got, err, c.want)
+		}
+	}
+	// It spent nothing: the approval is still spendable, then spent once.
+	if got := spend(t, db, testOrg, approved, d); got != GrantSpent {
+		t.Fatalf("the approval read as spendable could not be spent: %s", got)
+	}
+	// Every self-approval is one the spend itself refuses.
+	for id, digest := range map[uuid.UUID]string{selfPrincipal: dPrincipal, selfEmail: dEmail} {
+		if got := spend(t, db, testOrg, id, digest); got != GrantReviewerExcluded {
+			t.Fatalf("the spend of self-approval %s: %s; want reviewer_excluded", id, got)
+		}
+	}
+	if got, err := SpendableGrant(ctx, db, testOrg, approved, caller); err != nil || got {
+		t.Fatalf("a spent approval reads spendable: %v %v", got, err)
+	}
+}
+
+// ReviewedByAny (#4813) reads who gave an approval, compared trimmed and
+// case-folded as the spend compares them.
+func TestReviewedByAnyNamesWhoGaveTheApproval(t *testing.T) {
+	db := setup(t)
+	e := newEnq(db, 0)
+	ctx := context.Background()
+	r, _ := enqueueCall(t, e, testOrg, newDigest())
+	review(t, db, testOrg, r.RequestID, "approved", "Ops@Corp.Example", "ops.person@corp.example", "user")
+	for name, c := range map[string]struct {
+		org  string
+		id   uuid.UUID
+		ids  []string
+		want bool
+	}{
+		"the reviewer's id, padded and in another case": {testOrg, r.RequestID, []string{"  ops@corp.example "}, true},
+		"the reviewer's email":                          {testOrg, r.RequestID, []string{"OPS.PERSON@corp.example"}, true},
+		"someone else":                                  {testOrg, r.RequestID, []string{callRequester, callEmail}, false},
+		"nobody":                                        {testOrg, r.RequestID, nil, false},
+		"another organization's":                        {"org-other", r.RequestID, []string{"ops@corp.example"}, false},
+		"an id no approval carries":                     {testOrg, uuid.New(), []string{"ops@corp.example"}, false},
+	} {
+		got, err := ReviewedByAny(ctx, db, c.org, c.id, c.ids)
+		if err != nil || got != c.want {
+			t.Fatalf("%s: %v %v; want %v", name, got, err, c.want)
+		}
+	}
+}

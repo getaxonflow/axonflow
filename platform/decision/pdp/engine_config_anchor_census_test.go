@@ -64,6 +64,10 @@ const engineConfigTypeName = "EngineConfig"
 // "ignore the ones that look unrelated" rule.
 var otherEngineConfigTypes = map[string]string{
 	"platform/shared/policy/types.go": "sharedpolicy.EngineConfig, the unified policy engine's configuration; a different type with no authority root",
+	// #4784: a test in package sharedpolicy (#4753) that builds the unified
+	// policy engine's own EngineConfig with a bare identifier; it is not
+	// pdp.EngineConfig and has no system corpus to anchor.
+	"platform/shared/policy/record_decided_4726_test.go": "sharedpolicy.EngineConfig in a package-sharedpolicy test (the record-mask fixture engine); a different type with no authority root",
 }
 
 func TestEveryEngineConfigDeclaresASystemCorpusAnchor(t *testing.T) {

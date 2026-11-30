@@ -256,6 +256,10 @@ type Params struct {
 	Status              string
 	ExpiresAt           time.Time
 	NotifyURL           string
+	// recorded says the free-text columns are already what the row stores
+	// (RecordedParams, #4730). Only this package can set it, so no writer can
+	// claim a text is masked without the transform having run.
+	recorded bool
 }
 
 // Args renders p as the ordered bind list for InsertSQL / InsertIdempotentSQL.
@@ -265,9 +269,16 @@ type Params struct {
 // request_context JSONB and readers unmarshal it without a NULL check.
 func Args(p Params) ([]interface{}, error) {
 	contextJSON := []byte("{}")
-	if p.RequestContext != nil {
+	requestContext := p.RequestContext
+	if p.recorded {
+		// #4730: a row written through the transform says so, with a key
+		// only this package writes (ContextRecordForm), so a reader need not
+		// run the detectors over a row that is already in stored form.
+		requestContext = stampedContext(requestContext, p.RequestID.String())
+	}
+	if requestContext != nil {
 		var err error
-		contextJSON, err = json.Marshal(p.RequestContext)
+		contextJSON, err = json.Marshal(requestContext)
 		if err != nil {
 			return nil, fmt.Errorf("marshal request context: %w", err)
 		}
@@ -338,6 +349,10 @@ type Row struct {
 // insertIdempotent runs InsertIdempotentSQL inside an already-open, already
 // org-scoped transaction.
 func insertIdempotent(ctx context.Context, tx *sql.Tx, p Params) (*Row, error) {
+	// #4730: the row stores its free text masked for the record. Enqueue has
+	// already done it, before its transaction opened; this is the guarantee
+	// that no path to this INSERT skips it.
+	p = RecordedParams(ctx, p, false)
 	args, err := Args(p)
 	if err != nil {
 		return nil, err
@@ -391,6 +406,12 @@ func Insert(ctx context.Context, db *sql.DB, p Params) (id int64, createdAt, upd
 	if p.OrgID == "" {
 		return 0, time.Time{}, time.Time{}, fmt.Errorf("Insert: OrgID must be non-empty (RLS on hitl_approval_queue)")
 	}
+	// #4730: the row stores its free text masked for the record, and - unless
+	// its type is one of the two the platform reserves for its own rows, whose
+	// context is the platform's - its context too (record_text.go). A no-op
+	// when the caller already asked for the stored form (RecordedParams) to
+	// answer with it.
+	p = RecordedParams(ctx, p, CallerAuthoredRequestType(p.RequestType))
 	args, argErr := Args(p)
 	if argErr != nil {
 		return 0, time.Time{}, time.Time{}, argErr

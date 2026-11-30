@@ -36,18 +36,3 @@ func TestRegisterBillingWebhook_CommunityIsNoop(t *testing.T) {
 	// behavior under the community build tag.
 	_ = r
 }
-
-func TestStartPluginLicenseMetricsPoller_CommunityReturnsCancellableNoop(t *testing.T) {
-	// Shim contract: returns a non-nil cancel function that is safe
-	// to call (twice). Even though the poller doesn't start anything
-	// in community builds, the caller invariant (always cancel on
-	// shutdown) MUST be preserved so a future flip to a non-shim
-	// implementation doesn't break the lifecycle.
-	cancel := startPluginLicenseMetricsPoller(nil)
-	if cancel == nil {
-		t.Fatal("startPluginLicenseMetricsPoller returned nil cancel func — caller invariant violated")
-	}
-	// Double-call must be safe.
-	cancel()
-	cancel()
-}

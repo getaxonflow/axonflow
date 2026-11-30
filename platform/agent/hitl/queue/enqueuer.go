@@ -327,6 +327,12 @@ func (e *Enqueuer) Enqueue(ctx context.Context, in Input) (row *Row, outcome Out
 	if params.RequestID == uuid.Nil {
 		params.RequestID = uuid.New()
 	}
+	// #4730: mask the record's free text before the transaction opens (the
+	// mask reads the organization's detectors on its own connection). The
+	// context is the platform's own (the hold's binding and terms, the step
+	// gate's ids) and is stored as built; the binding digest in it is never
+	// read or rewritten here.
+	params = RecordedParams(ctx, params, false)
 
 	var capErr *CapError
 	var result *Row

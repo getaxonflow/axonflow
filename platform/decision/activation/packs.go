@@ -69,6 +69,14 @@ type InstalledPack struct {
 	// Digest is the instantiated document's digest, the one the wire and the
 	// audit row name the pack by.
 	Digest string
+	// HostedModuleApproval marks a Hosted outcome-module pack resolved for one
+	// organization and tenant from its SIGNED module grant (#4742). On a plane
+	// whose build edition is Community, the activation then discharges
+	// approval_challenge@1 for exactly the policies this pack composes, and for
+	// nothing else (hostedModuleApprovalProfile). Only the agent's module
+	// resolvers set it, and only on DEPLOYMENT_MODE=community-saas; a
+	// deployment-wide pack never carries it.
+	HostedModuleApproval bool
 }
 
 // Ref is the pack as the wire and the audit row name it: <id>@<digest>.

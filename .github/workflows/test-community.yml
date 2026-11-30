@@ -282,7 +282,7 @@ jobs:
             platform/orchestrator/coverage.html
             platform/agent/coverage.html
             platform/connectors/coverage.html
-          retention-days: 30
+          retention-days: 7
 
   race-detector:
     name: Race Condition Detection

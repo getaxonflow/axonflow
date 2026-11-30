@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/lib/pq"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"axonflow/platform/shared/execution"
 )
@@ -121,31 +123,36 @@ func (s *AuditCleanupService) StartCleanupWorker(ctx context.Context, interval t
 // applicable retention period. Returns the total number of deleted rows
 // across all tenant buckets.
 //
-// Per ADR-049 §3 + ADR-050 §9 the retention is per-tenant for SaaS
-// Plugin tenants — Free=3d, Pro=30d, Premium=90d (locked numbers per
-// PRD_TENANT_DURABILITY_AND_CLAIM). Tenants without an active
-// `plugin_user_licenses` row (self-hosted, or SaaS Free without an
-// explicit row) fall back to the deployment-wide retention from
-// `licenseChecker.AuditRetentionDays()`.
+// HOSTED STARTER RETENTION (#4832). A tenant with a PAID Hosted Starter
+// subscription (hosted_subscriptions: status active, paid_until in the
+// future, the agent's hasHostedPaidEntitlement rule) keeps its audit rows for
+// the plan's retention, AXONFLOW_HOSTED_RETENTION_DAYS: the number the agent
+// advertises as retention_days in GET /api/v1/billing/status, which the
+// Hosted terms name the source of truth for the account's limits. Every other
+// tenant (and every row of a deployment with no hosted subscriptions) uses
+// the deployment-wide retention from licenseChecker.AuditRetentionDays(). The
+// retired Plugin Pro licence rows are never read (#4821).
+//
+// WHEN THE PLAN'S DAYS CANNOT BE APPLIED on a Community SaaS deployment, a
+// paid tenant's rows are never deleted earlier than the plan promises, and
+// never kept beyond the published ceiling (hostedRetentionCeilingDays):
+//   - AXONFLOW_HOSTED_RETENTION_DAYS missing or invalid: paid tenants are kept
+//     for the ceiling;
+//   - the paid tenants cannot be read (no platform-admin pool, or the read
+//     failed): the default delete removes only rows older than the longer of
+//     the deployment retention and the ceiling.
+//
+// Each is logged and counted on axonflow_audit_cleanup_hosted_retention_unapplied_total.
 //
 // Implementation: bucket tenants by retention value, run one DELETE per
-// bucket. Bounded to a small number of DELETEs (one per distinct
-// retention value) regardless of tenant count. The fallback bucket
-// uses `NOT (tenant_id = ANY(...))` so it cleans every audit row that
-// doesn't have an explicit per-tenant policy.
+// bucket. The fallback bucket uses `NOT (tenant_id = ANY(...))` so it cleans
+// every audit row that doesn't have an explicit per-tenant policy.
 func (s *AuditCleanupService) CleanupExpiredAuditLogs(ctx context.Context) (int64, error) {
 	if s.db == nil {
 		return 0, nil
 	}
 
-	// Per-tenant retention from active plugin_user_licenses rows. Returns
-	// an empty map + nil error when the table doesn't exist (self-hosted
-	// builds without the SaaS schema), which lets the fallback path
-	// handle every row uniformly.
-	perTenantBuckets, err := s.loadPerTenantRetentionBuckets(ctx)
-	if err != nil {
-		return 0, fmt.Errorf("load per-tenant retention buckets: %w", err)
-	}
+	perTenantBuckets, paidKnown := s.hostedRetentionBuckets(ctx)
 
 	now := time.Now().UTC()
 	var totalDeleted int64
@@ -173,6 +180,12 @@ func (s *AuditCleanupService) CleanupExpiredAuditLogs(ctx context.Context) (int6
 	retentionDays := s.licenseChecker.AuditRetentionDays()
 	if retentionDays <= 0 {
 		return totalDeleted, nil
+	}
+	if !paidKnown && retentionDays < hostedRetentionCeilingDays {
+		// The paid tenants are not known, so none is excluded: the default
+		// delete waits for the ceiling, never deleting a paid tenant's row
+		// earlier than the plan promises.
+		retentionDays = hostedRetentionCeilingDays
 	}
 	cutoff := now.AddDate(0, 0, -retentionDays)
 
@@ -202,91 +215,169 @@ func (s *AuditCleanupService) CleanupExpiredAuditLogs(ctx context.Context) (int6
 	return totalDeleted, nil
 }
 
-// loadPerTenantRetentionBuckets queries the `plugin_user_licenses` table
-// for active (non-revoked) rows and groups the resulting tenants by
-// retention bucket (in days). Returns an empty map + nil error when the
-// table doesn't exist (self-hosted deployments without the SaaS schema)
-// — that's an expected state, not a fault condition.
-func (s *AuditCleanupService) loadPerTenantRetentionBuckets(ctx context.Context) (map[int][]string, error) {
+// hostedRetentionCeilingDays is the published Hosted Starter audit retention:
+// "30-day primary case and audit retention" (getaxonflow.com terms of service
+// and privacy policy, Hosted Starter; the community-saas template pins
+// HostedRetentionDays to it). A paid tenant's rows are kept for it when the
+// configured plan retention cannot be applied, and never longer.
+const hostedRetentionCeilingDays = 30
+
+// hostedRetentionDaysEnv is the plan retention the agent advertises as
+// retention_days (hostedStarterPlanLimits).
+const hostedRetentionDaysEnv = "AXONFLOW_HOSTED_RETENTION_DAYS"
+
+var hostedRetentionUnapplied = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "axonflow_audit_cleanup_hosted_retention_unapplied_total",
+	Help: "Audit cleanup runs that could not apply the Hosted Starter plan retention as configured, by reason (retention_days_unset|paid_tenants_unreadable); paid tenants were kept for the published ceiling instead",
+}, []string{"reason"})
+
+func init() { _ = prometheus.Register(hostedRetentionUnapplied) }
+
+// hostedRetentionDays is the configured plan retention, or ok false when it is
+// missing or not a positive integer. It is CLAMPED to the published ceiling:
+// whatever the deployment sets, a paid tenant's rows are never kept longer
+// than the published Hosted Starter retention.
+func hostedRetentionDays() (int, bool) {
+	v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(hostedRetentionDaysEnv)))
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	if v > hostedRetentionCeilingDays {
+		v = hostedRetentionCeilingDays
+	}
+	return v, true
+}
+
+// hostedRetentionGraceDays is how long after its paid period ends a tenant
+// keeps the plan retention (#4840 R3 ruling): a lapse, or a payment Stripe is
+// still retrying, never deletes a paying customer's records at once.
+const hostedRetentionGraceDays = 30
+
+// The paid set is the agent's paid rule (hasHostedPaidEntitlement: an
+// active Hosted Starter subscription, paid up), widened by the grace window:
+// a subscription whose paid period ended less than hostedRetentionGraceDays
+// ago keeps the plan retention whatever its status, so a payment Stripe is
+// still retrying (past_due), a cancellation or a lapse deletes nothing at
+// once. The retired Plugin Pro licence (plugin_user_licenses) earns nothing
+// here or in the agent (#4821).
+const paidHostedSubscriptionsSQL = `
+		SELECT tenant_id FROM hosted_subscriptions
+		 WHERE paid_until > NOW() - make_interval(days => $1)`
+
+// hostedRetentionBuckets is the per-tenant retention of paid Hosted Starter
+// tenants, and whether the paid tenants are known. A deployment that is not
+// Community SaaS has no hosted subscriptions: no buckets, known.
+func (s *AuditCleanupService) hostedRetentionBuckets(ctx context.Context) (map[int][]string, bool) {
 	buckets := map[int][]string{}
-
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT tenant_id, tier
-		  FROM plugin_user_licenses
-		 WHERE revoked_at IS NULL`)
+	if !isCommunitySaasMode() {
+		return buckets, true
+	}
+	paid, err := s.paidHostedTenants(ctx)
 	if err != nil {
-		// If the table doesn't exist (self-hosted without SaaS schema),
-		// treat it as "no per-tenant retention" rather than a hard
-		// error — the fallback bucket will handle every row.
-		if isUndefinedTableError(err) {
-			return buckets, nil
-		}
-		return nil, err
+		hostedRetentionUnapplied.WithLabelValues("paid_tenants_unreadable").Inc()
+		log.Printf("[AuditCleanup] WARNING: the paid Hosted Starter tenants could not be read (%v); no paid tenant's rows are deleted before the published %d-day ceiling", err, hostedRetentionCeilingDays)
+		return buckets, false
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var tenantID, tierName string
-		if scanErr := rows.Scan(&tenantID, &tierName); scanErr != nil {
-			return nil, fmt.Errorf("scan plugin_user_licenses row: %w", scanErr)
-		}
-		retentionDays := retentionForSaasPluginTier(tierName)
-		if retentionDays <= 0 {
-			continue
-		}
-		buckets[retentionDays] = append(buckets[retentionDays], tenantID)
+	if len(paid) == 0 {
+		return buckets, true
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
+	days, ok := hostedRetentionDays()
+	if !ok {
+		hostedRetentionUnapplied.WithLabelValues("retention_days_unset").Inc()
+		log.Printf("[AuditCleanup] WARNING: %s is missing or invalid; %d paid Hosted Starter tenant(s) are kept for the published %d-day ceiling", hostedRetentionDaysEnv, len(paid), hostedRetentionCeilingDays)
+		days = hostedRetentionCeilingDays
 	}
-	return buckets, nil
+	buckets[days] = paid
+	return buckets, true
 }
 
-// retentionForSaasPluginTier maps a `plugin_user_licenses.tier` value to
-// the retention period (in days) the cleanup loop should use for tenants
-// holding that tier. Unknown tier values yield 0 (skipped — falls through
-// to the default bucket).
-//
-// The numbers are duplicated here from `license.{Free,Pro,Premium}Limits`
-// (defined under `//go:build enterprise` in tier_support.go) because
-// audit_cleanup.go is loaded in BOTH community and enterprise builds.
-// Single source of truth: PRD_TENANT_DURABILITY_AND_CLAIM "Free vs Paid
-// Boundary" — Free=3d, Pro=30d, Premium=90d. If those numbers change,
-// update both here and in tier_support.go in the same PR.
-func retentionForSaasPluginTier(tierName string) int {
-	switch tierName {
-	case "Free":
-		return 3
-	case "Pro":
-		return 30
-	case "Premium":
-		return 90
-	default:
-		return 0
+// paidHostedTenants lists the tenants with a paid Hosted Starter subscription,
+// through the platform-admin pool: hosted_subscriptions is FORCE RLS per
+// tenant, so the app-role pool reads none of another tenant's rows. A
+// database without the table (no Community SaaS schema) has none.
+func (s *AuditCleanupService) paidHostedTenants(ctx context.Context) ([]string, error) {
+	if s.retentionAdminDB == nil {
+		return nil, fmt.Errorf("no platform-admin pool is wired to read hosted_subscriptions across tenants")
 	}
+	seen := map[string]bool{}
+	var out []string
+	for _, q := range []string{paidHostedSubscriptionsSQL} {
+		rows, err := s.retentionAdminDB.QueryContext(ctx, q, hostedRetentionGraceDays)
+		if err != nil {
+			if isRelationDoesNotExist(err) {
+				continue
+			}
+			return nil, err
+		}
+		for rows.Next() {
+			var tenantID string
+			if err := rows.Scan(&tenantID); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan a paid tenant: %w", err)
+			}
+			if !seen[tenantID] {
+				seen[tenantID] = true
+				out = append(out, tenantID)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }
 
-// isUndefinedTableError reports whether err is the postgres
-// "relation does not exist" error code 42P01. We fall back gracefully
-// when the SaaS schema isn't present (self-hosted deployments).
-func isUndefinedTableError(err error) bool {
-	if err == nil {
-		return false
+// retentionDaysFor is the retention a tenant's audit rows are kept for, by the
+// rule CleanupExpiredAuditLogs deletes them by: a paid Hosted Starter tenant's
+// plan retention (or the ceiling when it is unset), every other tenant's the
+// deployment retention, and the longer of the deployment's and the ceiling
+// when whether the tenant is paid cannot be read. A tenant reads what it keeps
+// (#4840 R3).
+func (s *AuditCleanupService) retentionDaysFor(ctx context.Context, tenantID string) int {
+	deployment := s.licenseChecker.AuditRetentionDays()
+	if !isCommunitySaasMode() || deployment <= 0 {
+		return deployment
 	}
-	// We don't import pq's error codes directly to keep the dependency
-	// surface narrow. The error text is stable across recent PG versions.
-	return strings.Contains(err.Error(), "does not exist") &&
-		strings.Contains(err.Error(), "plugin_user_licenses")
+	paid, err := s.paidHostedTenants(ctx)
+	if err != nil {
+		if deployment < hostedRetentionCeilingDays {
+			return hostedRetentionCeilingDays
+		}
+		return deployment
+	}
+	for _, p := range paid {
+		if p == tenantID {
+			if days, ok := hostedRetentionDays(); ok {
+				return days
+			}
+			return hostedRetentionCeilingDays
+		}
+	}
+	return deployment
 }
 
-// RetentionCutoff returns the earliest timestamp that should be visible
-// based on the current tier's retention policy.
-func (s *AuditCleanupService) RetentionCutoff() time.Time {
-	retentionDays := s.licenseChecker.AuditRetentionDays()
-	if retentionDays <= 0 {
-		return time.Time{} // no cutoff
+// RetentionCutoffFor is the earliest timestamp tenantID's audit reads reach:
+// the same per-tenant retention the cleanup applies (retentionDaysFor).
+func (s *AuditCleanupService) RetentionCutoffFor(ctx context.Context, tenantID string) time.Time {
+	days := s.retentionDaysFor(ctx, tenantID)
+	if days <= 0 {
+		return time.Time{}
 	}
-	return time.Now().UTC().AddDate(0, 0, -retentionDays)
+	return time.Now().UTC().AddDate(0, 0, -days)
+}
+
+// WarnIfHostedRetentionUnset is the boot warning: a Community SaaS
+// orchestrator without the plan retention keeps paid tenants' audit rows for
+// the published ceiling rather than the configured plan.
+func WarnIfHostedRetentionUnset() {
+	if !isCommunitySaasMode() {
+		return
+	}
+	if _, ok := hostedRetentionDays(); !ok {
+		log.Printf("⚠️  [AuditCleanup] %s is missing or invalid on this Community SaaS orchestrator: paid Hosted Starter tenants' audit rows are kept for the published %d-day ceiling, not the configured plan (#4832)", hostedRetentionDaysEnv, hostedRetentionCeilingDays)
+	}
 }
 
 // PurgeExcessExecutionHistory removes execution history records that exceed
@@ -719,8 +810,7 @@ func (s *AuditCleanupService) logRetentionResults(results []RetentionPruneResult
 }
 
 // isRelationDoesNotExist reports whether err is the postgres "relation does not
-// exist" error (SQLSTATE 42P01) for ANY table. Mirrors isUndefinedTableError but
-// is not pinned to a specific relation name — used by the retention executor so
+// exist" error (SQLSTATE 42P01) for ANY table — used by the retention executor so
 // a self-hosted build missing migration 026 degrades to defaults instead of
 // erroring.
 func isRelationDoesNotExist(err error) bool {

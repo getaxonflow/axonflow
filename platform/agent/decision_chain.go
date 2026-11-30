@@ -213,6 +213,9 @@ type DecisionChainTracker struct {
 	decisionsRecorded uint64
 	chainsCreated     uint64
 	recordErrors      uint64
+	// queueFullSyncWrites counts RecordDecision calls that found the async
+	// queue full or closed and wrote synchronously under queueFullSyncTimeout.
+	queueFullSyncWrites uint64
 
 	// Async processing
 	asyncQueue chan DecisionEntry
@@ -371,35 +374,10 @@ func NewDecisionChainTracker(config DecisionChainTrackerConfig) (*DecisionChainT
 // channel. Otherwise an empty-OrgID entry would silently accumulate and only
 // surface as a recordErrors increment when the worker tried to commit it.
 func (t *DecisionChainTracker) RecordDecision(ctx context.Context, entry DecisionEntry) error {
-	if entry.OrgID == "" {
-		atomic.AddUint64(&t.recordErrors, 1)
-		return fmt.Errorf("RecordDecision: DecisionEntry.OrgID must be set (decision_chain is FORCE ROW LEVEL SECURITY per migration 100)")
+	entry, err := t.prepareEntry(entry)
+	if err != nil {
+		return err
 	}
-	if entry.ID == "" {
-		entry.ID = uuid.New().String()
-	}
-	if entry.CreatedAt.IsZero() {
-		entry.CreatedAt = time.Now().UTC()
-	}
-	// Truncate to microseconds: Postgres TIMESTAMPTZ has microsecond
-	// resolution, so a nanosecond-precision Go timestamp would not survive a
-	// write/read round-trip. Because created_at is part of the signed record
-	// digest, the value we sign MUST equal the value we later read back during
-	// verification. Normalize to UTC microseconds here, once, for both the
-	// memory and DB paths. (computeRecordDigest folds created_at in as Unix
-	// microseconds, so this also keeps the digest timezone-independent.)
-	entry.CreatedAt = entry.CreatedAt.UTC().Truncate(time.Microsecond)
-	if entry.SystemID == "" {
-		entry.SystemID = t.systemID
-	}
-	if entry.RiskLevel == "" {
-		entry.RiskLevel = RiskLevelLimited
-	}
-	if entry.AuditHash == "" {
-		entry.AuditHash = t.computeAuditHash(entry)
-	}
-
-	atomic.AddUint64(&t.decisionsRecorded, 1)
 
 	// Memory mode
 	if t.useMemory {
@@ -428,15 +406,90 @@ func (t *DecisionChainTracker) RecordDecision(ctx context.Context, entry Decisio
 			return nil
 		}
 		if full {
-			// Queue full, fall through to sync
-			log.Println("[DecisionChain] Async queue full, writing synchronously")
+			log.Println("[DecisionChain] Async queue full, writing synchronously (bounded)")
 		}
-		// If closed (neither queued nor full), the tracker is shutting down;
-		// fall through to a synchronous write so the record is not lost.
+		// Queue full, or closed because the tracker is shutting down: write
+		// synchronously so the record is not lost, but BOUNDED. This path runs
+		// on the caller's request (every /mcp/tools/execute allow reaches
+		// RecordDecision), and a backed-up queue means the store is slow, so
+		// an unbounded write would hand the store's latency to every request.
+		// A write that does not finish inside the bound fails, is counted in
+		// recordErrors and queueFullSyncWrites, and the caller proceeds: the
+		// chain's failure direction (R3 m3).
+		atomic.AddUint64(&t.queueFullSyncWrites, 1)
+		bounded, cancel := context.WithTimeout(ctx, queueFullSyncTimeout)
+		defer cancel()
+		return t.recordToDB(bounded, entry)
 	}
 
 	// Sync mode
 	return t.recordToDB(ctx, entry)
+}
+
+// queueFullSyncTimeout bounds RecordDecision's synchronous write when the
+// async queue is full or closed. A variable so a test can shorten it.
+var queueFullSyncTimeout = 500 * time.Millisecond
+
+// RecordDecisionSync records entry and returns only once it is sealed and
+// written (or has failed), bypassing the async queue.
+//
+// It exists for the records whose ORDER inside a chain is part of what they
+// prove (#4714): an approval's human-review events. Two records enqueued a
+// moment apart can be written by different async workers in either order, and
+// the per-chain advisory lock serialises them without ordering them, so an
+// approval "consumed" record could be chained AFTER the execution it admitted.
+// Writing it synchronously before the caller proceeds puts each such record in
+// the chain before anything that caller does next. That is all it orders: it
+// does NOT make chain order the causal order across callers. A review's record
+// is written after its status update commits, outside that transaction, so a
+// retry polling at that moment can spend the approval and chain "consumed"
+// before the reviewer's "approved" record lands (R3 m2). Each record names its
+// event and carries its own created_at; read the sequence by event, not only
+// by chain_seq. These events are human-paced (an approval, a rejection, one
+// spend per approval), so the one synchronous write is never on a hot path.
+func (t *DecisionChainTracker) RecordDecisionSync(ctx context.Context, entry DecisionEntry) error {
+	entry, err := t.prepareEntry(entry)
+	if err != nil {
+		return err
+	}
+	if t.useMemory {
+		return t.recordToMemory(entry)
+	}
+	return t.recordToDB(ctx, entry)
+}
+
+// prepareEntry validates and normalises an entry for either record path.
+func (t *DecisionChainTracker) prepareEntry(entry DecisionEntry) (DecisionEntry, error) {
+	if entry.OrgID == "" {
+		atomic.AddUint64(&t.recordErrors, 1)
+		return entry, fmt.Errorf("RecordDecision: DecisionEntry.OrgID must be set (decision_chain is FORCE ROW LEVEL SECURITY per migration 100)")
+	}
+	if entry.ID == "" {
+		entry.ID = uuid.New().String()
+	}
+	if entry.CreatedAt.IsZero() {
+		entry.CreatedAt = time.Now().UTC()
+	}
+	// Truncate to microseconds: Postgres TIMESTAMPTZ has microsecond
+	// resolution, so a nanosecond-precision Go timestamp would not survive a
+	// write/read round-trip. Because created_at is part of the signed record
+	// digest, the value we sign MUST equal the value we later read back during
+	// verification. Normalize to UTC microseconds here, once, for both the
+	// memory and DB paths. (computeRecordDigest folds created_at in as Unix
+	// microseconds, so this also keeps the digest timezone-independent.)
+	entry.CreatedAt = entry.CreatedAt.UTC().Truncate(time.Microsecond)
+	if entry.SystemID == "" {
+		entry.SystemID = t.systemID
+	}
+	if entry.RiskLevel == "" {
+		entry.RiskLevel = RiskLevelLimited
+	}
+	if entry.AuditHash == "" {
+		entry.AuditHash = t.computeAuditHash(entry)
+	}
+
+	atomic.AddUint64(&t.decisionsRecorded, 1)
+	return entry, nil
 }
 
 // TransparencyInfo holds transparency data for creating decision entries.
@@ -962,12 +1015,13 @@ func (t *DecisionChainTracker) GetStats() map[string]interface{} {
 	t.mu.RUnlock()
 
 	return map[string]interface{}{
-		"decisions_recorded": atomic.LoadUint64(&t.decisionsRecorded),
-		"chains_created":     atomic.LoadUint64(&t.chainsCreated),
-		"record_errors":      atomic.LoadUint64(&t.recordErrors),
-		"async_pending":      pending,
-		"memory_mode":        t.useMemory,
-		"memory_chains":      memoryChains,
+		"decisions_recorded":     atomic.LoadUint64(&t.decisionsRecorded),
+		"chains_created":         atomic.LoadUint64(&t.chainsCreated),
+		"record_errors":          atomic.LoadUint64(&t.recordErrors),
+		"queue_full_sync_writes": atomic.LoadUint64(&t.queueFullSyncWrites),
+		"async_pending":          pending,
+		"memory_mode":            t.useMemory,
+		"memory_chains":          memoryChains,
 	}
 }
 

@@ -119,10 +119,27 @@ set -euo pipefail
 #     scripts/e2e/fixtures/ as a directory: a directory exclusion is a hole a
 #     real writer can be parked in, and this guard's own header condemns
 #     exactly that shape.
+#   platform/agent/hitl/queue/record_text.go (#4730) - the ONE statement of the
+#     stored-row command (`agent mask-audit-prompts`): an UPDATE of the three
+#     record-text columns (original_query, trigger_reason, request_context) of
+#     rows an earlier build wrote raw. It is in the queue package, as every
+#     writer must be; it creates no row and transitions none (status, reviewer
+#     and consumed_at are not in its SET list), so it bypasses no gate.
+#   platform/agent/hitl/queue/step_hold_grant.go (#4779, added by #4887) - the
+#     ONE statement of a plan step's requirement-hold spend
+#     (ConsumeStepHoldGrantSQL): the single-use `consumed_at` stamp on the
+#     step's own approved, unexpired, unconsumed hold, under every clause of
+#     ConsumeBindingGrantSQL (transitions.go) with the step hold's derived id in
+#     place of the call binding's. It is in the queue package, creates no row,
+#     changes no status or reviewer, and is the step-gate twin of a transition
+#     this list already admits. #4816 added it without this row, which left
+#     the guard red on main until #4887.
 #
 ALLOW_LIST=$(cat <<'EOF'
 2 platform/agent/hitl/queue/writer.go
 4 platform/agent/hitl/queue/transitions.go
+1 platform/agent/hitl/queue/record_text.go
+1 platform/agent/hitl/queue/step_hold_grant.go
 1 migrations/core/025_hitl_oversight_queue.sql
 1 scripts/e2e/fixtures/readiness-gate-shape/decoy/05-curl-fail-flag.sh
 EOF
@@ -493,6 +510,11 @@ const upd = \`UPDATE hitl_approval_queue SET status = \$1 WHERE request_id = \$2
 const b = \`UPDATE hitl_approval_queue SET status = 'expired' WHERE id = ANY(\$1)\`
 const c = \`UPDATE hitl_approval_queue SET status = 'expired' WHERE request_id IN (SELECT request_id FROM hitl_approval_queue)\`
 const d = \`UPDATE hitl_approval_queue SET consumed_at = CURRENT_TIMESTAMP WHERE id = (SELECT id FROM hitl_approval_queue FOR UPDATE SKIP LOCKED)\`"
+    # record_text.go (#4730) and step_hold_grant.go (#4779) joined the
+    # allow-list without joining this fixture, so every leg built on it was
+    # red from #4761 on (#4887). They are here now, one statement each.
+    mk "$1/platform/agent/hitl/queue/record_text.go" "const s = \`UPDATE hitl_approval_queue SET original_query = \$2 WHERE id = \$1\`"
+    mk "$1/platform/agent/hitl/queue/step_hold_grant.go" "const s = \`UPDATE hitl_approval_queue SET consumed_at = CURRENT_TIMESTAMP WHERE id = \$1\`"
     mk "$1/migrations/core/025_hitl_oversight_queue.sql" "WITH expired AS (
         UPDATE hitl_approval_queue SET status = 'expired' RETURNING request_id
     ) SELECT 1;"

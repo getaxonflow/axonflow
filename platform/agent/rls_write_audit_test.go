@@ -810,7 +810,6 @@ func adminPoolAllowlist() (allowFiles, allowFuncs map[string]string) {
 	allowFiles = map[string]string{}
 	allowFuncs = map[string]string{
 		"platform/agent/billing/webhook.go::*":                              "admin-pool: Stripe webhook must resolve signed events across tenants before tenant identity exists; run.go wires the asserted platform-admin pool.",
-		"ee/platform/agent/billing/webhook.go::*":                           "admin-pool: EE Stripe webhook mirror; signed pre-auth cross-tenant event processing.",
 		"platform/agent/plugin_license_metrics.go::*":                       "admin-pool: deployment-wide paid-license metrics poll; run.go wires the asserted platform-admin pool.",
 		"platform/orchestrator/planning/repository.go::CleanupExpiredPlans": "admin-pool: cross-organization expired-plan retention sweep; run.go injects the asserted rls3039 platform-admin pool with SetAdminDB.",
 		// platform/agent/run.go::main wires up meteringDB, sweepDB,
