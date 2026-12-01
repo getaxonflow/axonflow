@@ -117,9 +117,9 @@ func executeRealPlanBinding(t *testing.T, planID, mode string, wrap func(*workfl
 	var res *MAPWCPExecutionResult
 	var err error
 	if mode == "confirm" {
-		res, err = mapWCPExecutor.ExecuteWithConfirm(context.Background(), plan, &wf, "tenant_1", "org_1", "u", "c")
+		res, err = mapWCPExecutor.ExecuteWithConfirm(mapSubjectContext(), plan, &wf, "tenant_1", "org_1", "u", "c")
 	} else {
-		res, err = mapWCPExecutor.ExecuteWithStep(context.Background(), plan, &wf, "tenant_1", "org_1", "u", "c")
+		res, err = mapWCPExecutor.ExecuteWithStep(mapSubjectContext(), plan, &wf, "tenant_1", "org_1", "u", "c")
 	}
 	if err != nil {
 		t.Fatalf("execute %s: %v", mode, err)
@@ -719,6 +719,8 @@ func TestPlanExecuteInConfirmModeBindsTheExecutorsWorkflow(t *testing.T) {
 	workflowEngine = NewWorkflowEngine()
 	auditLogger = NewAuditLogger("")
 	withRouteRequestEngine(t, allowedStepVerdict())
+	// #4779: confirm mode decides its first step at the gate, on the map plane.
+	withMAPEngine(t, allowedStepVerdict())
 
 	body, _ := json.Marshal(PlanRequest{
 		Query:   "run it",
@@ -911,7 +913,7 @@ func TestABoundPlanIsAuthorizedByItsBoundWorkflowsTenant(t *testing.T) {
 	workflowEngine = engine
 	var wf Workflow
 	_ = json.Unmarshal([]byte(resumeHoldPlanDef), &wf)
-	res, err := mapWCPExecutor.ExecuteWithConfirm(ctx, plan, &wf, "tenant_2", "org_1", "u", "c")
+	res, err := mapWCPExecutor.ExecuteWithConfirm(mapSubjectContext(), plan, &wf, "tenant_2", "org_1", "u", "c")
 	if err != nil {
 		t.Fatalf("execute as tenant_2: %v", err)
 	}
@@ -1034,6 +1036,7 @@ func TestTheBindingIsNotProjectedAsAnExecutionResult(t *testing.T) {
 // The name fallback selects a plan's workflow by planWorkflowName, so each
 // executor must name the workflow it creates by exactly those bytes.
 func TestTheExecutorsNameTheirWorkflowByPlanWorkflowName(t *testing.T) {
+	withMAPEngine(t, allowedStepVerdict()) // #4779: confirm mode decides its first step at the gate
 	workflow := &Workflow{Spec: WorkflowSpec{Steps: []WorkflowStep{
 		{Name: "fetch", Type: "connector-call"},
 		{Name: "analyze", Type: "llm-call"},
@@ -1047,7 +1050,7 @@ func TestTheExecutorsNameTheirWorkflowByPlanWorkflowName(t *testing.T) {
 			if mode == "step" {
 				execute = executor.ExecuteWithStep
 			}
-			result, err := execute(context.Background(), plan, workflow, "tenant-1", "org-1", "user-1", "client-1")
+			result, err := execute(mapSubjectContext(), plan, workflow, "tenant-1", "org-1", "user-1", "client-1")
 			if err != nil {
 				t.Fatalf("execute: %v", err)
 			}

@@ -782,6 +782,20 @@ func handlePolicyPreCheck(w http.ResponseWriter, r *http.Request) {
 	// preCheckEvaluation is the shared engine's evaluation, whose row facts are
 	// the anchored engine's detector inputs below; nil when nothing evaluated.
 	var preCheckEvaluation *sharedpolicy.RequestResult
+	// preCheckOpts are the detector pass's options, and so the options the
+	// prompt is masked for the record under (#4710).
+	preCheckOpts := sharedpolicy.EvalOptions{
+		TenantID: user.TenantID,
+		OrgID:    user.OrgID,
+		// #3048 R3 HIGH-3: scope the loader's tenant pass by the
+		// validated caller org (org_id may differ from tenant_id).
+		OrgScope:        sharedpolicy.OrgScopePtr(user.OrgID),
+		ConnectorName:   "gateway",
+		UserID:          fmt.Sprintf("%d", user.ID),
+		Categories:      gatewayPreCheckPolicyCategories,
+		SkipCategories:  gwDetectionCfg.SkipCategories,
+		ActionOverrides: gwDetectionCfg.BuildActionOverrides(),
+	}
 
 	// Try shared policy engine first for comprehensive PII/SQLi detection
 	sharedEngine := sharedpolicy.GetGlobalEngine()
@@ -793,19 +807,10 @@ func handlePolicyPreCheck(w http.ResponseWriter, r *http.Request) {
 			ChecksPerformed:   []string{"gateway_static_policies_disabled"},
 		}
 	} else if sharedEngine != nil {
-		requestResult := sharedEngine.EvaluateRequest(ctx, req.Query, sharedpolicy.EvalOptions{
-			TenantID: user.TenantID,
-			OrgID:    user.OrgID,
-			// #3048 R3 HIGH-3: scope the loader's tenant pass by the
-			// validated caller org (org_id may differ from tenant_id).
-			OrgScope:        sharedpolicy.OrgScopePtr(user.OrgID),
-			ConnectorName:   "gateway",
-			UserID:          fmt.Sprintf("%d", user.ID),
-			Categories:      gatewayPreCheckPolicyCategories,
-			SkipCategories:  gwDetectionCfg.SkipCategories,
-			ActionOverrides: gwDetectionCfg.BuildActionOverrides(),
-		})
+		requestResult := sharedEngine.EvaluateRequest(ctx, req.Query, preCheckOpts)
 		preCheckEvaluation = requestResult
+		// Every row written from here must mask what these detectors matched (#4710 M1).
+		preCheckAudit.recordMustMask = promptMatchedDetectors(requestResult)
 		// Convert to StaticPolicyResult for backward compatibility
 		policyResult = convertSharedResultToStatic(requestResult)
 		// #3365: thread the evaluation-time display names onto the audit input
@@ -1041,9 +1046,19 @@ func handlePolicyPreCheck(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// The prompt as every record of this pre-check stores it (#4710): masked as
+	// check-input hands it back when a redaction is required, masked for the
+	// record when the pre-check refused it, as sent otherwise. The satellite's
+	// query_hash is the hash of THAT text, never of the raw prompt, whose hash
+	// is reversible by enumerating a low-entropy identifier.
+	preCheckAudit.query = promptForDecisionRecord(ctx, req.Query, enforced, isBlocked, preCheckOpts, observationOf(preCheckEvaluation), preCheckAudit.recordMustMask)
+	preCheckAudit.promptRecorded = true
+	recordedReq := req
+	recordedReq.Query = preCheckAudit.query
+
 	// Store context via AuditQueue for reliable persistence
 	// Uses retry with exponential backoff and fallback file if DB fails
-	if err := queueGatewayContext(contextID, client.ID, client.OrgID, req, policyResult, expiresAt); err != nil {
+	if err := queueGatewayContext(contextID, client.ID, client.OrgID, recordedReq, policyResult, expiresAt); err != nil {
 		log.Printf("⚠️ [Pre-check] Failed to queue context: %v (continuing)", err)
 		gatewayAuditQueuedTotal.WithLabelValues("gateway_context", "error").Inc()
 	} else {

@@ -920,7 +920,7 @@ func TestEditionLabelIsClosed(t *testing.T) {
 		declared[e] = true
 	}
 	for _, tier := range []license.Tier{license.TierCommunity, license.TierEvaluation, license.TierProfessional,
-		license.TierEnterprise, license.TierEnterprisePlus, license.TierFree, license.TierPro, license.TierPremium, "Platinum", ""} {
+		license.TierEnterprise, license.TierEnterprisePlus, license.TierFree, license.TierHostedStarter, "Platinum", ""} {
 		if !declared[editionLabel(tier)] {
 			t.Errorf("tier %q folds to %q, outside Editions()", tier, editionLabel(tier))
 		}

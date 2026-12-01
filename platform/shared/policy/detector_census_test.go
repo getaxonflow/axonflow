@@ -222,15 +222,16 @@ func loadDetectorCensus(t *testing.T) []detectorCensusRow {
 	return out
 }
 
-// censusResolveValidator reproduces PolicyLoader.getValidatorForPolicy exactly:
-// policy-id token first, category default second. It is the ONE definition of
-// "is this row algorithmic", and it is the loader's own, not a copy of the
-// rules.
-func censusResolveValidator(policyID, category string) ValidatorFunc {
-	if v := ValidatorForPolicyID(policyID); v != nil {
-		return v
-	}
-	return GetValidatorForCategory(PolicyCategory(category))
+// censusResolveValidator is the loader's own resolution of a census row
+// (PolicyLoader.getValidatorForRow): every census row is SHIPPED, so tenant
+// 'global', with its recorded tier, which reads 'tenant' for the rows
+// migrations inserted before core/030 added the column (#4775). It is the ONE
+// definition of "is this row algorithmic", and it is the loader's own, not a
+// copy of the rules, so a rule that dropped a shipped row's validator shows
+// here.
+func censusResolveValidator(policyID, category, tier string) ValidatorFunc {
+	var l PolicyLoader
+	return l.getValidatorForRow(policyID, PolicyCategory(category), tier, globalTenantSentinel)
 }
 
 // censusNoPostureLever is the only value the posture_lever column may hold.
@@ -499,7 +500,7 @@ func TestDetectorCensusClassIsTheCodeThatRuns(t *testing.T) {
 		}
 		counts[r.Class]++
 
-		v := censusResolveValidator(r.PolicyID, r.Category)
+		v := censusResolveValidator(r.PolicyID, r.Category, r.Tier)
 		switch r.Class {
 		case classAlgorithmic:
 			if v == nil {
@@ -1133,7 +1134,7 @@ func derivedCensusRow(raw legacycompile.RawRow, rec legacycompile.Record, seeded
 		class = classNotADetector
 		implSite = "-"
 	}
-	if v := censusResolveValidator(policyID, category); v != nil && pattern != "" {
+	if v := censusResolveValidator(policyID, category, captureColumn(raw, "tier")); v != nil && pattern != "" {
 		class = classAlgorithmic
 		if site, err := censusValidatorSite(v); err == nil {
 			implSite = site

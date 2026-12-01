@@ -94,6 +94,63 @@ const HeaderIdentitySource = "X-Axonflow-Identity-Source"
 // platform-owned context key.
 const HeaderDisableLLMFailover = "X-Axonflow-Disable-LLM-Failover"
 
+// HeaderRecordPrompt carries, on the Agent's authenticated forward to the
+// Orchestrator, the prompt as a RECORD of the request must store it (#4726):
+// masked by the Agent's detectors, which include the installed policy packs'
+// (an Orchestrator image carries none). The Orchestrator stores it when it
+// refuses or fails the forwarded request itself, instead of masking with its
+// own, narrower detector set. Its value is one of:
+//
+//   - base64url (no padding) of the UTF-8 record text;
+//   - RecordPromptWithheld: the Agent could not mask the prompt, and the
+//     Orchestrator stores the withheld text;
+//   - RecordPromptOmittedForSize: the record text exceeds
+//     MaxRecordPromptHeaderBytes, and the Orchestrator masks the query with its
+//     own detectors and marks the row.
+//
+// Anything else (a value that does not decode, bytes that are not UTF-8) is
+// stored as the withheld text.
+//
+// Never client-assertable (NeverClientAssertableHeaders): a client's "already
+// masked" text must never be stored. Read only after proxy auth validated, and
+// never sent to a model provider (the provider clients build their own
+// requests).
+const HeaderRecordPrompt = "X-Axonflow-Record-Prompt"
+
+// RecordPromptWithheld is HeaderRecordPrompt's value when the Agent could not
+// mask the prompt for the record (a value whose extent it cannot state, no
+// engine, policies unreadable), or masked it into a text too long for the
+// header while one of its pack detectors finds a value in the prompt: the
+// Orchestrator stores the withheld text.
+// Before round 2 of #4753 it also stood for a text too long for the header,
+// so an Orchestrator still stores the withheld text for an older Agent's
+// oversized prompt.
+const RecordPromptWithheld = "withheld"
+
+// RecordPromptOmittedForSize is HeaderRecordPrompt's value when the Agent
+// masked the prompt, the result is too long for the header
+// (MaxRecordPromptHeaderBytes) AND no detector the Orchestrator lacks (an
+// installed policy pack's) finds a value in the prompt. Nothing was wrong with
+// the mask; it could not be carried, and the Orchestrator's own mask loses
+// nothing by it. Where a pack detector does find a value, the Agent sends
+// RecordPromptWithheld instead, so the Orchestrator never stores its own,
+// weaker mask of such a prompt. The Orchestrator then masks the query with its OWN detectors, as
+// it did before #4726, and marks the row (policy_details.record_mask) so a
+// reader knows the installed packs' detectors did not mask it. The colon is
+// outside the base64url alphabet, so the marker can never be an encoded text.
+// An Orchestrator older than this marker fails to decode it and stores the
+// withheld text.
+const RecordPromptOmittedForSize = "omitted:size"
+
+// MaxRecordPromptHeaderBytes bounds HeaderRecordPrompt's encoded value. The
+// shipped templates reach the Orchestrator directly (Cloud Map), but a
+// deployment may put a proxy on the hop, and an oversized header there fails
+// the REQUEST (nginx's default 8 KiB header buffer answers 400; an ALB refuses a
+// header over 16 KiB). A record is not worth a failed request, so the bound sits
+// well under both, and a longer record text is not carried
+// (RecordPromptOmittedForSize).
+const MaxRecordPromptHeaderBytes = 4 << 10
+
 // DisableLLMFailoverAsserted is deliberately an exact value. Any other value
 // degrades to normal router behavior rather than widening caller control.
 const DisableLLMFailoverAsserted = "1"
@@ -113,6 +170,25 @@ const IdentitySourceValidatedToken = "validated_token"
 // segment's restrictions.
 func IdentityIsEstablished(headerValue string) bool {
 	return headerValue == IdentitySourceValidatedToken
+}
+
+// IdentitySourcePortalSession is the HeaderIdentitySource value the customer
+// portal stamps on its own hop to the orchestrator: the X-User-Email beside it
+// is the email of the portal session that made the request (#4724). It
+// establishes NO segment membership (IdentityIsEstablished stays the one rule
+// for that); it only lets a step-gate approval check a reviewer clause.
+//
+// The trust is the internal service secret's: any holder of it can assert this
+// value, exactly as any holder can reach the agent queue's portal hop. The agent
+// strips a client-sent HeaderIdentitySource on entry and never sets this value.
+const IdentitySourcePortalSession = "portal_session"
+
+// ReviewerIdentityIsVerified reports whether a HeaderIdentitySource value names
+// a reviewer identity a step-gate approval may check a reviewer clause against
+// (#4724): the agent's validated user token or the portal's session. Exact
+// match; anything else, absent included, is not verified.
+func ReviewerIdentityIsVerified(headerValue string) bool {
+	return headerValue == IdentitySourceValidatedToken || headerValue == IdentitySourcePortalSession
 }
 
 // IdentityWasGated reports whether the agent stamped HeaderIdentityGated on

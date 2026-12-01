@@ -325,11 +325,15 @@ func ValidatePAN(match string, context string) (bool, float64) {
 	return true, confidence
 }
 
+// emailFormatRe is ValidateEmail's format check, compiled once: the validator
+// runs on every occurrence a detector's pattern finds, on the decision and on
+// the record pass (#4726).
+var emailFormatRe = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
+
 // ValidateEmail validates email addresses.
 func ValidateEmail(match string, context string) (bool, float64) {
 	// Basic format validation
-	emailRegex := regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}$`)
-	if !emailRegex.MatchString(match) {
+	if !emailFormatRe.MatchString(match) {
 		return false, 0
 	}
 
@@ -892,6 +896,35 @@ var validatorTokenMappings = []struct{ token, regKey string }{
 // use the real function rather than copy it. There was no real function to use;
 // there were three copies and no original. This is the original.
 func ValidatorFor(policyID string, category PolicyCategory) ValidatorFunc {
+	return ValidatorForRow(policyID, category, "", "")
+}
+
+// ValidatorForRow is ValidatorFor for a loaded row, given its tier and tenant.
+//
+// A VALIDATOR IS INFERRED ONLY FOR A SHIPPED ROW (#4764). The inference reads a
+// PII-type token in the policy id and, failing that, the category's default:
+// it exists for the shipped corpus, whose ids and patterns were written for
+// it. A tenant or an organization that authors a detector chose its pattern
+// and nothing else; the inference gated it by a validator for a value it does
+// not match. A pii-global row was gated by the card validator (Luhn), pii-us
+// by SSN, pii-india by Aadhaar, pii-eu by IBAN, and any row whose id holds a
+// token (`tenant_bank_ref`) by that token's validator, so every occurrence was
+// refused: the decision never matched the row and the record mask, which
+// locates values with the same scan, stored them raw.
+//
+// AUTHORSHIP IS tenant_id, NOT THE tier COLUMN (#4775 review). Migration
+// core/030 added `tier DEFAULT 'tenant'`, so the rows core 010, 014, 059, 060
+// and 064 insert without a tier are SHIPPED rows (tenant_id 'global') whose
+// tier reads 'tenant': pii_ssn_detection, eu_gdpr_credit_card_detection and
+// eu_gdpr_passport_detection among them, each gated by a validator it needs.
+// So a row is authored, and gated by its pattern alone, only when it is
+// organization- or tenant-tier AND not 'global' (the loader's floor reads the
+// same sentinel, loader.go). Every 'global' row, and a row built in memory with
+// no tier, keeps the inference.
+func ValidatorForRow(policyID string, category PolicyCategory, tier, tenantID string) ValidatorFunc {
+	if (tier == "organization" || tier == "tenant") && tenantID != globalTenantSentinel {
+		return nil
+	}
 	if validator := ValidatorForPolicyID(policyID); validator != nil {
 		return validator
 	}

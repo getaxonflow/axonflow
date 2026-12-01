@@ -59,18 +59,6 @@ var SaaSPluginPathAcceptList = []string{
 	AudLegacyPluginClaim, // backward compat for W4 scaffolding tokens
 }
 
-// IsSaaSPluginPathAud reports whether the aud is in the SaaS Plugin path
-// accept list. Unknown / unset aud is rejected (caller must surface a 401
-// with explicit reason).
-func IsSaaSPluginPathAud(aud string) bool {
-	for _, accepted := range SaaSPluginPathAcceptList {
-		if aud == accepted {
-			return true
-		}
-	}
-	return false
-}
-
 // HostingMode returns the hosting-mode segment of the token's aud claim:
 // "saas" or "self_hosted". Returns "" when the aud is unknown or unset.
 //

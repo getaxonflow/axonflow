@@ -19,14 +19,21 @@ func TestMinuteLimitForTier_Free(t *testing.T) {
 }
 
 func TestMinuteLimitForTier_Pro(t *testing.T) {
-	if got := minuteLimitForTier("Pro"); got != 200 {
+	if got := minuteLimitForTier("HostedStarter"); got != 200 {
 		t.Errorf("minuteLimitForTier(Pro) = %d, want 200", got)
 	}
 }
 
-func TestMinuteLimitForTier_Premium(t *testing.T) {
-	if got := minuteLimitForTier("Premium"); got != 200 {
-		t.Errorf("minuteLimitForTier(Premium) = %d, want 200", got)
+// TestMinuteLimitForTier_RetiredNamesAreFree: "Pro" and "Premium" are no
+// longer tiers inside the agent (#4821 PR-2: the paid rung is
+// "HostedStarter", Premium is deleted). A stray value of either is an unknown
+// tier and gets the Free limit, never the paid one.
+func TestMinuteLimitForTier_RetiredNamesAreFree(t *testing.T) {
+	free := minuteLimitForTier("Free")
+	for _, retired := range []string{"Pro", "Premium"} {
+		if got := minuteLimitForTier(retired); got != free {
+			t.Errorf("minuteLimitForTier(%q) = %d, want the Free limit %d", retired, got, free)
+		}
 	}
 }
 
@@ -56,7 +63,7 @@ func TestMinuteLimitForTenant_EmptyTier(t *testing.T) {
 }
 
 func TestMinuteLimitForTenant_ProTier(t *testing.T) {
-	c := &Client{EffectiveTier: "Pro"}
+	c := &Client{EffectiveTier: "HostedStarter"}
 	if got := minuteLimitForTenant(c); got != 200 {
 		t.Errorf("minuteLimitForTenant(Pro) = %d, want 200", got)
 	}
@@ -139,7 +146,7 @@ func TestEnforceCommunitySaasDailyCap_PerMinutePass_Pro(t *testing.T) {
 	auth := &AuthResult{
 		Kind:     AuthKindCommunitySaaS,
 		TenantID: key,
-		Client:   &Client{EffectiveTier: "Pro"},
+		Client:   &Client{EffectiveTier: "HostedStarter"},
 	}
 	if enforceCommunitySaasDailyCap(rr, auth) {
 		t.Fatal("Pro user at count=50 should pass per-minute (limit=200)")

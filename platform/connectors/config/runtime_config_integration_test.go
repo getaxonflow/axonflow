@@ -41,19 +41,16 @@ func getTestDB(t *testing.T) *sql.DB {
 }
 
 // runtimeConfigTestSchema returns the schema needed for runtime config tests.
+//
+// The three configuration tables carry no foreign key to `customers`:
+// migration core/197 dropped it (#4717), because nothing in the product
+// creates a `customers` row and the constraint made configuration impossible
+// for every organization onboarded through the product.
 func runtimeConfigTestSchema() string {
 	return `
-		CREATE TABLE IF NOT EXISTS customers (
-			organization_id VARCHAR(255) PRIMARY KEY,
-			tenant_id VARCHAR(255) NOT NULL UNIQUE,
-			name VARCHAR(255) NOT NULL,
-			status VARCHAR(20) DEFAULT 'active',
-			created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
-		);
-
 		CREATE TABLE IF NOT EXISTS connector_configs (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-			tenant_id VARCHAR(100) NOT NULL REFERENCES customers(tenant_id) ON DELETE CASCADE,
+			tenant_id VARCHAR(100) NOT NULL,
 			connector_name VARCHAR(100) NOT NULL,
 			connector_type VARCHAR(50) NOT NULL,
 			display_name VARCHAR(255),
@@ -77,7 +74,7 @@ func runtimeConfigTestSchema() string {
 
 		CREATE TABLE IF NOT EXISTS llm_provider_configs (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-			tenant_id VARCHAR(100) NOT NULL REFERENCES customers(tenant_id) ON DELETE CASCADE,
+			tenant_id VARCHAR(100) NOT NULL,
 			provider_name VARCHAR(50) NOT NULL,
 			display_name VARCHAR(255),
 			config JSONB NOT NULL DEFAULT '{}',
@@ -99,7 +96,7 @@ func runtimeConfigTestSchema() string {
 
 		CREATE TABLE IF NOT EXISTS connector_dangerous_operations (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-			tenant_id VARCHAR(100) REFERENCES customers(tenant_id) ON DELETE CASCADE,
+			tenant_id VARCHAR(100),
 			connector_type VARCHAR(50) NOT NULL,
 			blocked_operations TEXT[] NOT NULL,
 			allow_override BOOLEAN DEFAULT false,
@@ -124,25 +121,16 @@ func runtimeConfigTestSchema() string {
 	` + testutil.RuntimeConfigSchema()
 }
 
+// setupTestTenant returns the cleanup for tenantID's rows. A tenant needs no
+// row of its own before it can be configured (#4717, migration core/197).
 func setupTestTenant(t *testing.T, db *sql.DB, tenantID string) func() {
-	// Ensure test tenant exists
-	_, err := db.Exec(`
-		INSERT INTO customers (organization_id, tenant_id, name, status)
-		VALUES ($1, $2, $3, 'active')
-		ON CONFLICT (organization_id) DO UPDATE SET tenant_id = $2, status = 'active'
-	`, tenantID, tenantID, "Test Tenant "+tenantID)
-	if err != nil {
-		t.Fatalf("Failed to create test tenant: %v", err)
-	}
-
-	// Return cleanup function
+	t.Helper()
 	return func() {
 		// Clean up test data in order (respecting foreign keys)
 		_, _ = db.Exec("DELETE FROM config_audit_log WHERE tenant_id = $1", tenantID)
 		_, _ = db.Exec("DELETE FROM connector_configs WHERE tenant_id = $1", tenantID)
 		_, _ = db.Exec("DELETE FROM llm_provider_configs WHERE tenant_id = $1", tenantID)
 		_, _ = db.Exec("DELETE FROM connector_dangerous_operations WHERE tenant_id = $1", tenantID)
-		_, _ = db.Exec("DELETE FROM customers WHERE tenant_id = $1", tenantID)
 	}
 }
 

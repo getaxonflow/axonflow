@@ -150,6 +150,12 @@ func mutants() []mutant {
 			new: "",
 		},
 		{
+			code: "OBLIGATION_SOURCE_NOT_ITS_POLICY", file: "pdp/policy.go",
+			why: "lets a policy attach an obligation that names another policy as its source, which the trace, the audit row and the Hosted module approval scope would then attribute to that policy",
+			old: "\t\t\tif o.SourcePolicy != p.ID {",
+			new: "\t\t\tif false && o.SourcePolicy != p.ID {",
+		},
+		{
 			code: "ROOT_MISMATCH", file: "pdp/policy.go",
 			why: "lets a policy declare an authority root other than the document that carries it",
 			old: "\t\tif p.Root != d.Root {",

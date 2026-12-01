@@ -754,7 +754,9 @@ func validateCommunityRegistration(ctx context.Context, db *sql.DB, tenantID, se
 	// Legacy registration credentials remain valid after a new device links.
 	// A device has a separate owner-revocable hash; pairing another client does
 	// not rotate the registration secret or disconnect earlier devices.
-	if bcrypt.CompareHashAndPassword([]byte(secretHash), []byte(secret)) == nil {
+	// #4770: the comparison is remembered (community_saas_secret_match_cache.go);
+	// every check above runs on every request.
+	if communitySecretMatches.secretMatchesHash(tenantID, secretHash, secret) {
 		return nil
 	}
 	if len(secret) != 64 {
@@ -773,7 +775,7 @@ func validateCommunityRegistration(ctx context.Context, db *sql.DB, tenantID, se
 		}
 		return fmt.Errorf("device credential lookup failed: %w", err)
 	}
-	if bcrypt.CompareHashAndPassword([]byte(deviceHash), []byte(secret)) != nil {
+	if !communitySecretMatches.secretMatchesHash(tenantID, deviceHash, secret) {
 		return ErrInvalidSecret
 	}
 	return nil

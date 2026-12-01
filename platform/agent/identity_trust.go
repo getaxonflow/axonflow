@@ -175,15 +175,16 @@ func isClientSharedPseudoIdentity(email string) bool {
 // what the caller presented, and what this agent's trust gate was, at the
 // moment an attributed identity was derived from them (#3077).
 //
-// It exists because the MCP-server plane's refusal is raised on a LATER request
-// than the one that decided the identity. An MCP-protocol session resolves its
-// identity once, at session create, and userEmail is immutable afterwards
-// (resolveMCPSession's cache-hit branch deliberately mutates nothing but
-// lastUsed). Reading X-User-Email off the tools/call that trips the refusal
-// would therefore report header state from a request that had no bearing on the
-// attributed identity — a fresh instance of the confidently-wrong diagnosis
-// #3062/#3069 removed, dressed as a fix for it. Record the inputs, not an
-// answer recomputed later from the wrong ones.
+// It exists so a refusal names the inputs of the request that DECIDED the
+// identity, never header state recomputed from another one (the
+// confidently-wrong diagnosis #3062/#3069 removed). Since #4770 every request on
+// an MCP-protocol session re-authenticates, and the identity it resolves must be
+// the session's (or the request is refused 401, "credential does not match this
+// session"); the per-request view of the session carries the inputs captured
+// by THIS request's own resolution, so a refusal raised on it describes the
+// request that resolved the identity it acts as. The cached session itself is
+// never mutated but for lastUsed. Record the inputs, not an answer recomputed
+// later from the wrong ones.
 //
 // Diagnostic ONLY. Nothing here may influence a verdict, an authz decision,
 // attribution, or tenant/org resolution; the sole permitted effect is which

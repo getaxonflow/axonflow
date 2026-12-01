@@ -48,7 +48,7 @@ info:
   # 1.1.0 through 139 commits between them. Kept true by
   # tests/regression-test-required/api_spec_coverage_test.sh, and WRITTEN by
   # scripts/docs/stamp-docs-versions.py.
-  version: 11.5.1
+  version: 11.6.0
   contact:
     name: AxonFlow Support
     url: https://getaxonflow.com/support
@@ -163,7 +163,7 @@ tags:
     description: |
       Streamable-HTTP MCP server (spec 2025-06-18) exposing AxonFlow
       governance as MCP tools (check_policy, check_output, audit_tool_call,
-      list_policies, get_policy_stats, explain_decision + Pro tools).
+      list_policies, get_policy_stats, explain_decision + the Hosted Starter tools).
       Consumed by the Claude Code / Cursor / Codex plugins and any MCP
       client. Authentication is HTTP Basic (org:license-key) — NOT OAuth;
       the `/.well-known/oauth-*` discovery paths deliberately return an
@@ -804,6 +804,43 @@ paths:
         (`subject_type`) and the digest of the policy bundle
         (`policy_bundle`).
 
+        **A required redaction is applied in line (#4718).** When the decision
+        requires redacting the request - for example under an organization's
+        `pii=redact` detection posture - and `request_type` is a prompt sent
+        to a model (`chat`, `llm_chat`, `completion`, `multi-agent-plan`,
+        `generate-plan`), the Agent masks the detected values in `query` and in
+        every context member forwarded to the model as text
+        (`context.system_prompt`), forwards the MASKED text, and answers
+        `redacted: true` with `redacted_fields` naming what was masked. Any
+        other `request_type` (for example `sql` or `mcp-query`, whose text is
+        run as a statement) and a redaction that cannot be applied are refused
+        403 with `block_reason` starting `unsupported_obligation:` and saying,
+        in words, that a redaction was required and that
+        `POST /api/v1/mcp/check-input` performs it.
+
+        `context.system_prompt` is read only by the PII detectors of a
+        posture the organization has recorded. With no PII posture recorded
+        it is forwarded as sent and decides nothing, as before; under one an
+        identifier in it is handled as the same identifier in `query`
+        (redact masks it, block refuses, warn and log forward). No other
+        detector reads it, so an instruction that names an injection is
+        never refused on its account.
+
+        The audit record of a redacted or refused request stores the prompt
+        with every value a detector finds masked. An assigned secret
+        (`api_key=...`, `password="..."`, a JSON `credentials` object) is
+        masked from its label through its value and the rest of that line.
+        Where the value is seen to run onto later lines (a YAML block
+        scalar, a line ending in a backslash, a PEM block, a comment with
+        the value below) or its extent cannot be determined on its own line
+        (an unterminated quote, a bracket that does not close), the record
+        stores a fixed withheld text instead. **Limit:** other multi-line
+        forms are not recognised, and only their first line is masked: a
+        triple-quoted string, wrapped base64 with no PEM header, a plain
+        multi-line YAML scalar, `=( ... )`, a multi-line backtick string
+        and a heredoc (#4732). A value no detector finds is stored as sent
+        (#4710, #4732).
+
         **The LLM response is decided too.** A forwarded request's response
         is decided by the orchestrator response plane, on the anchored
         engine, and `response_plane` names that decision. A response it
@@ -939,6 +976,76 @@ paths:
                 engine: "anchored"
                 subject_type: "Client"
                 policy_bundle: "sha256:<the digest of the bundle that decided the request>"
+        '409':
+          description: |
+            Hosted (Community SaaS with the paid gate) only: the event ID was
+            refused before the request was decided or forwarded (#4809). A
+            metered request names its event with `X-Axonflow-Event-ID` (else
+            `X-Request-ID`; else the Agent mints one). `error` is one of:
+
+            - `hosted_event_already_processed`: this event ID was already
+              processed. This route runs a model call, and AxonFlow stores no
+              responses (no record holds raw model output, and a streamed
+              answer cannot be replayed), so a processed event is neither run
+              nor answered again. Send a new event ID to make a new request; it
+              is metered as a new event. Before #4809 such a replay was run
+              again and not metered.
+            - `hosted_event_id_conflict`: the event ID was already used for a
+              different request.
+            - `hosted_event_id_unverifiable`: the event ID was recorded under a
+              meter key that is no longer configured (or before the keyed
+              fingerprint), so it cannot be checked as a retry. Send a new
+              event ID.
+
+            The policy-evaluation routes (`/api/policy/pre-check`,
+            `/api/v1/decide`, `/api/v1/mcp/check-input`,
+            `/api/v1/mcp/check-output`, and since #4835 `POST
+            /api/policies/test`, `POST /api/v1/static-policies/test`, `POST
+            /api/v1/system-policies/test`, the orchestrator's `POST
+            /api/v1/policies/simulate`, `/impact-report` and `/conflicts`,
+            its policy tests `POST /api/v1/policies/test`,
+            `/api/v1/policies/{id}/test`, `/api/v1/dynamic-policies/{id}/test`
+            and `/api/v1/tenant-policies/{id}/test`,
+            the WCP step gate `POST /api/v1/workflows/{id}/steps/{step}/gate`
+            and the WCP checkpoint resumes `POST
+            /api/v1/workflows/{id}/checkpoints/resume` and
+            `/checkpoints/{checkpoint}/resume`; `POST
+            /api/v1/access/evaluation` meters one event per entry) answer a
+            replay of the same request again instead, as an idempotent retry that adds no usage. It is
+            refused while the minute's window of new events is full (429
+            `hosted_per_minute_limit_reached`) and once the month's allowance
+            is used up (429 `hosted_monthly_limit_reached`); a replay is not
+            itself counted in that window and is bounded by the
+            per-credential request limit every call passes. A replay of an
+            earlier month's event counts as a new event of this month. Every
+            other route that performs governed work refuses a replay as this
+            route does (#4835): the legacy `/mcp/resources/query` and
+            `/mcp/tools/execute` (a connector action), `POST /v1/chat/completions`
+            (a model call), and the routes the Agent forwards to the
+            orchestrator that run the tenant's request, plan or workflow:
+            `POST /api/v1/process`, `POST /api/v1/plan` (generate),
+            `POST /api/v1/plan/execute`, `POST /api/v1/plan/{id}/resume`,
+            `POST /api/v1/workflows/execute` and
+            `POST /api/v1/llm-providers/{name}/test`. Probes, listings, health
+            checks and integration setup are not metered. A request that never
+            reached its upstream (a connection that was never established) is
+            not counted, and its retry under the same event ID is a new
+            request. Event IDs longer than 255 bytes are stored as a keyed hash
+            of the whole ID.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, message]
+                properties:
+                  error:
+                    type: string
+                    enum: [hosted_event_already_processed, hosted_event_id_conflict, hosted_event_id_unverifiable]
+                  message:
+                    type: string
+              example:
+                error: hosted_event_already_processed
+                message: "This event ID was already processed; send a new event ID to make a new request. AxonFlow does not store responses, so a processed event is not run or answered again."
         '500':
           $ref: '#/components/responses/InternalError'
         '503':
@@ -1425,6 +1532,250 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /api/v1/policy-packs/approval-pools:
+    get:
+      tags:
+        - HITL
+      summary: Each installed policy pack's approver pool and its binding in the organization (Enterprise)
+      description: |
+        #4722. A pack names its approver pool by a local group name
+        (`pack.json` `approval_pool.group`). An organization binds that pool
+        to one of its directory (SCIM) groups. Until it does, no reviewer can
+        approve a hold the pack raises. Each pool's `status` is one of:
+
+        - `bound`;
+        - `unbound`: no binding, so nobody can approve;
+        - `group_missing`: the bound group was deleted or is not this
+          organization's, so nobody can approve;
+        - `unknown`: the binding could not be read, so nobody can approve.
+
+        The customer portal serves this as `GET /api/v1/policy-packs` to an
+        owner (`sso:configure`).
+      operationId: listPolicyPackApprovalPools
+      responses:
+        '200':
+          description: The organization's pack pools
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  organization_id:
+                    type: string
+                  directory_read_by:
+                    type: string
+                    description: The key the reviewer gate reads the directory by, the organization id.
+                  directory_tenants:
+                    type: array
+                    items:
+                      type: string
+                    description: |
+                      This organization's tenants that hold any directory group (#4733).
+                      Only groups under `directory_read_by` are seen by the gate. A group
+                      under another tenant was provisioned with a SCIM token minted in a
+                      session of that tenant.
+                  approval_pools:
+                    type: array
+                    items:
+                      type: object
+                      required: [pack_id, pool_group, status]
+                      properties:
+                        pack_id:
+                          type: string
+                        pack_version:
+                          type: integer
+                        pool_group:
+                          type: string
+                        status:
+                          type: string
+                          enum: [bound, unbound, group_missing, unknown]
+                        scim_group_id:
+                          type: string
+                        bound_by:
+                          type: string
+                        bound_at:
+                          type: string
+                          format: date-time
+        '401':
+          description: The request names no organization
+  /api/v1/policy-packs/{pack}/approval-pool:
+    put:
+      tags:
+        - HITL
+      summary: Bind or rebind a policy pack's approver pool to a directory group (Enterprise, portal only)
+      description: |
+        #4722. The call binds the pack's pool to `scim_group_id`, a SCIM group
+        of the caller's organization. A member of that group may then approve,
+        reject or override the pack's holds. A rebind replaces the group.
+
+        Each bind and rebind writes:
+        - an `admin_audit_log` row (`policy_pack.approval_pool.bind`), in the
+          same transaction as the binding;
+        - a signed decision-chain record (`event:approver_pool_bound`), one
+          chain per (organization, pack, pool). The response names that chain.
+
+        PORTAL ONLY. The route is answered only over the customer portal's
+        verified internal-service hop. The portal gates it on
+        `sso:configure`. A credential or a trusted-header caller is refused
+        403 `portal_hop_required`.
+
+        A group of another organization is indistinguishable from none, and
+        is refused 422 `group_not_in_organization`.
+
+        The customer portal serves this as
+        `PUT /api/v1/policy-packs/{pack}/approval-pool`.
+      operationId: bindPolicyPackApprovalPool
+      parameters:
+        - name: pack
+          in: path
+          required: true
+          schema:
+            type: string
+            pattern: '^[a-z0-9][a-z0-9-]{0,63}$'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [scim_group_id]
+              additionalProperties: false
+              properties:
+                scim_group_id:
+                  type: string
+      responses:
+        '200':
+          description: Bound
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  pack_id:
+                    type: string
+                  pool_group:
+                    type: string
+                  scim_group_id:
+                    type: string
+                  previous_scim_group_id:
+                    type: string
+                  status:
+                    type: string
+                    enum: [bound]
+                  chain_id:
+                    type: string
+                    format: uuid
+                  chain_recorded:
+                    type: boolean
+        '400':
+          description: 'The body is not `{"scim_group_id": "<id>"}`'
+        '403':
+          description: Not the portal's verified hop (`portal_hop_required`), or no person named (`no_actor`)
+        '404':
+          description: No installed pack has this id (`pack_not_installed`)
+        '409':
+          description: The pack declares no approver pool (`pack_has_no_approval_pool`)
+        '422':
+          description: |
+            The group is not a directory group of this organization (`group_not_in_organization`).
+            When the group exists under one of this organization's other tenants, the body names
+            it in `found_under_tenant` (#4733).
+        '503':
+          description: The binding could not be stored (`bind_failed`, `no_database`)
+  /api/v1/policy-packs/{pack}/approvers:
+    get:
+      tags:
+        - HITL
+      summary: The pack pool's portal-managed approvers (Hosted)
+      description: |
+        #4728. On Hosted (Community SaaS), where SCIM provisioning is not
+        offered, an organization owner manages the people who may approve a
+        policy pack's holds. Over the portal's verified hop, the response lists
+        the approvers' emails and the pool's state. Any other organization
+        credential gets the pool's state only. Answers 404
+        `approvers_not_managed_here` on a deployment that provisions approvers
+        over SCIM.
+      operationId: listPolicyPackApprovers
+      parameters:
+        - name: pack
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: The pool's state, and over the portal hop its approvers
+        '404':
+          description: Not Hosted (`approvers_not_managed_here`), or no such pack (`pack_not_installed`)
+        '409':
+          description: The pool is bound to a group an identity provider manages (`pool_bound_to_directory_group`)
+  /api/v1/policy-packs/{pack}/approvers/{email}:
+    put:
+      tags:
+        - HITL
+      summary: Add an approver to the pack pool's portal-managed group (Hosted, portal only)
+      description: |
+        #4728. The call adds the person to the organization's portal-managed
+        group for the pack (directory rows with `source = manual`). The first
+        add creates that group and binds the pool to it.
+        - Idempotent.
+        - The owner is an approver only if they add themselves.
+        - Each change writes an `admin_audit_log` row and a signed chain
+          record on the pool's chain.
+        - A shared credential identity is refused as the adder (403
+          `actor_is_a_credential`) and as the approver (400
+          `approver_is_a_credential`).
+      operationId: addPolicyPackApprover
+      parameters:
+        - name: pack
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: email
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Added (or already an approver)
+        '403':
+          description: Not the portal's verified hop, or a shared credential identity
+        '404':
+          description: Not Hosted, or no such pack
+        '409':
+          description: The pool is bound to a group an identity provider manages
+    delete:
+      tags:
+        - HITL
+      summary: Remove an approver from the pack pool's portal-managed group (Hosted, portal only)
+      description: |
+        #4728. The call removes the person's membership. Their directory row is
+        kept. Audited and chained like an add. Idempotent.
+      operationId: removePolicyPackApprover
+      parameters:
+        - name: pack
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: email
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Removed (or was not an approver)
+        '403':
+          description: Not the portal's verified hop, or a shared credential identity
+        '404':
+          description: Not Hosted, or no such pack
   /api/v1/policy-packs/summary:
     get:
       tags:
@@ -1514,6 +1865,128 @@ paths:
           description: Not the internal-service credential
         '503':
           description: What this agent enforces could not be counted; `reason` names the cause (`decision_enforcement_unavailable`, `active_document_unreadable`, `detection_overrides_unreadable`, `summary_unavailable`, or the activation's cause)
+
+  /api/v1/internal/decision-chain/step-gate-events:
+    post:
+      tags:
+        - Decision Mode
+      summary: Record an orchestrator step-gate event on the signed decision chain (internal service, Enterprise)
+      description: |
+        The orchestrator decides workflow (WCP) and multi-agent (MAP) step
+        reviews, but only the agent holds the audit signing key. The
+        orchestrator forwards each step-gate event here, and the agent writes
+        it as a signed `human_review` record on the approval's chain (#4771),
+        with the tags the agent's own approval queue writes: `event:<kind>`,
+        `refusal:<reason>`, `attempted:<action>`, `requester:<...>` and
+        `plane:<plane>`. `GET /api/v1/audit/chains/{approval_id}/verify`
+        verifies the result.
+
+        THE RECORD IS WHAT THE ROW PROVES. The approval row is read under
+        `X-Org-ID` and must be `X-Tenant-ID`'s, of type `wcp_step_gate`, in
+        the state the event records (a refusal leaves it pending; approved
+        and rejected are its status; consumed is approved and consumed).
+        Otherwise the answer is 409 and nothing is written. The reviewer of an
+        approve, reject or spend, the policy, the requester and the binding
+        digest (signed as `input_hash`) are read from the row. Only a refusal,
+        which changes no row, names its reviewer, reason and attempted action:
+        a refusal is recorded on the orchestrator's word, which only the
+        internal-service caller can send. Every review record is signed with
+        `reviewer_verified:true|false`: whether its reviewer was a verified
+        identity (the agent's validated token or the portal's session). A
+        step with no reviewer clause can be approved by a header-asserted
+        identity; that approval is recorded, labelled `reviewer_verified:false`.
+
+        IDEMPOTENT. A repeated event for the same approval and kind (and, for
+        a refusal, the same reviewer, attempted action and reason) writes no
+        second record and answers `written: false, duplicate: true`.
+
+        INTERNAL BY ITS CREDENTIAL. Only the fleet internal-service credential
+        (`X-Internal-Service-ID` + `X-Internal-Service-Token`, validated
+        against a configured secret, with no delegation subject) is answered;
+        any other caller gets 401. Registered on the Enterprise build only.
+      operationId: recordStepGateChainEvent
+      security:
+        - InternalServiceID: []
+          InternalServiceToken: []
+      parameters:
+        - name: X-Org-ID
+          in: header
+          required: true
+          description: The organization the approval belongs to.
+          schema:
+            type: string
+        - name: X-Tenant-ID
+          in: header
+          required: true
+          description: The tenant the approval belongs to.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kind, request_id]
+              properties:
+                kind:
+                  type: string
+                  enum: [held, refused, approved, rejected, consumed]
+                request_id:
+                  type: string
+                  format: uuid
+                  description: The approval (queue row) id, which is the chain id.
+                reason:
+                  type: string
+                  description: A refusal's reason code (required for `refused`).
+                attempted:
+                  type: string
+                  enum: [approved, rejected]
+                  description: What a refused review tried to do (required for `refused`).
+                reviewer_id:
+                  type: string
+                reviewer_email:
+                  type: string
+                reviewer_role:
+                  type: string
+                spend_decision_id:
+                  type: string
+                  description: The step run that spent the approval (`consumed`).
+      responses:
+        '200':
+          description: Written, or already written (a duplicate)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, written, duplicate]
+                properties:
+                  success:
+                    type: boolean
+                  written:
+                    type: boolean
+                  duplicate:
+                    type: boolean
+        '400':
+          description: The event is malformed, or the hop names no organization or tenant
+        '401':
+          description: Not the internal-service credential
+        '409':
+          description: The row does not prove the event (approval_not_found, not_a_step_hold, state_mismatch)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success:
+                    type: boolean
+                  reason:
+                    type: string
+                    enum: [approval_not_found, not_a_step_hold, state_mismatch]
+                  error:
+                    type: string
+        '503':
+          description: The record could not be written just now
 
   /api/v1/decide:
     post:
@@ -1938,6 +2411,13 @@ paths:
         response gains `engine`, `subject_type` and `policy_bundle`. Where the
         anchored engine cannot decide, the preview answers 503, as the route
         does.
+
+        **Hosted metering (#4835).** On Hosted (Community SaaS with the paid
+        gate) this route is a metered policy evaluation: one governed event
+        per request, named by `X-Axonflow-Event-ID` (else `X-Request-ID`).
+        An exact replay is answered again with no new usage; the same event
+        ID with a different body is refused 409 `hosted_event_id_conflict`;
+        past the minute's window or the month's allowance it is refused 429.
       operationId: testPolicies
       requestBody:
         required: true
@@ -2420,6 +2900,29 @@ paths:
 
         **Available at all tiers** -- the evaluation behind it is the same one
         Decision Mode uses.
+
+        **Hosted metering (#4835).** On Hosted (Community SaaS with the paid
+        gate) each evaluation is one governed event: a singular envelope is
+        one event, and a plural envelope of N entries is **N events**,
+        reserved in one transaction, **all or none**, after the envelope is
+        validated and before any entry is evaluated. The request's event ID
+        (`X-Axonflow-Event-ID`, else `X-Request-ID`, else one the Agent
+        mints) names a singular evaluation; entry `i` (0-based) of a plural
+        envelope is stored under that ID with the suffix `#<i>`
+        (`op-7#0`, `op-7#1`, ...). The suffix is appended to the stored
+        form of the ID: an ID longer than 255 bytes is stored as a keyed
+        hash, and the suffix follows the hash; where the suffix would take
+        an ID past 255 bytes, the suffixed ID is itself stored as a keyed
+        hash. Each entry's fingerprint covers that entry as it is evaluated
+        (with the shared base merged in), so an exact replay of a batch is
+        answered again entry by entry with no new usage, a replay that adds
+        entries is charged for the new entries only, and a replay that
+        changes any entry is refused whole with 409
+        `hosted_event_id_conflict`. A batch whose new entries would pass the
+        minute's window or the month's allowance is refused whole with 429
+        and no usage: no entry is evaluated, so no decision is recorded. A
+        batch of replays alone is refused like a single replay: while the
+        minute's window is full and once the month's allowance is used up.
       operationId: authzenEvaluation
       parameters:
         - $ref: '#/components/parameters/AxonflowClient'
@@ -2548,6 +3051,61 @@ paths:
                   not emit.
                 supported:
                   - axonflow-authzen-profile-2026-08-29
+        '409':
+          description: |
+            Hosted only: the event ID of the evaluation, or of one entry of a
+            plural envelope, was already used for a different evaluation
+            (`hosted_event_id_conflict`), or was recorded under a meter key
+            that is no longer configured (`hosted_event_id_unverifiable`). The
+            whole request is refused before any entry is evaluated, and no
+            usage is added. Send a new event ID. Like the 401, this refusal is
+            the platform's metering envelope, not an `AuthZENError`.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, message]
+                properties:
+                  error:
+                    type: string
+                    enum: [hosted_event_id_conflict, hosted_event_id_unverifiable]
+                  message:
+                    type: string
+              example:
+                error: hosted_event_id_conflict
+                message: "This hosted event ID was already used for a different governance request."
+        '429':
+          description: |
+            Hosted only: the new events of the request do not fit, so the
+            whole request is refused before any entry is evaluated and no
+            usage is added (all or none). Past the month's allowance the body
+            is `hosted_monthly_limit_reached` with the
+            `X-Axonflow-Tier-Limit: monthly_governed_events` header; past the
+            minute's window of new events the body is the platform error
+            envelope with `Retry-After: 60`. A smaller request that fits is
+            admitted. Self-hosted and Community SaaS tenants past their
+            request caps receive the shared rate-limit envelope, written by
+            the auth middleware.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, message]
+                properties:
+                  error:
+                    type: string
+                    enum: [hosted_monthly_limit_reached]
+                  message:
+                    type: string
+                  limit_type:
+                    type: string
+                  higher_usage_path:
+                    type: string
+              example:
+                error: hosted_monthly_limit_reached
+                message: "Monthly hosted governance allowance reached."
+                limit_type: monthly_governed_events
+                higher_usage_path: paid_enterprise_poc
         '413':
           description: |
             The request is too large on either of two axes, each refused with a
@@ -3023,7 +3581,7 @@ paths:
                 type: object
                 required: [status, price_usd_monthly, plan, billing_portal_available, launch_accepted, usage]
                 properties:
-                  status: {type: string, enum: [payment_required, pending, active, prepaid_active, past_due, canceled]}
+                  status: {type: string, enum: [payment_required, pending, active, past_due, canceled]}
                   paid_until: {type: string, format: date-time, nullable: true}
                   price_usd_monthly: {type: string, example: '9.99'}
                   plan: {type: object, additionalProperties: true}
@@ -3057,6 +3615,59 @@ paths:
         '401': {description: Missing or invalid tenant credentials}
         '404': {description: The tenant has no Stripe billing account}
         '503': {description: Billing portal configuration is unavailable}
+
+  /api/v1/billing/connector-packs:
+    post:
+      tags: [Community SaaS]
+      summary: List the connector rule-set add-ons for a tenant (Portal service hop only)
+      description: |
+        Requires the Portal's signed service token on behalf of a verified
+        owner session; a linked client's Basic credential is refused. Returns
+        each declared rule set with its loaded version and digest, price as
+        data, the tenant's add-on and consent, and the monthly checks left.
+      operationId: listHostedConnectorPacksInternal
+      responses:
+        '200': {description: Rule sets with the tenant's add-on and consent state}
+        '403': {description: Verified Portal session required}
+        '503': {description: Entitlement or pack state unavailable}
+
+  /api/v1/billing/connector-packs/{pack}/add:
+    post:
+      tags: [Community SaaS]
+      summary: Add a connector rule set to the tenant's Hosted Starter subscription (Portal service hop only)
+      description: |
+        Adds the rule set's Stripe price as a subscription item with
+        proration_behavior=always_invoice and payment_behavior=pending_if_incomplete,
+        under an idempotency key over tenant, rule set and the
+        X-Axonflow-Request-Id header. Writes no add-on row; the subscription
+        webhook does once Stripe holds the item.
+      operationId: addHostedConnectorPackInternal
+      parameters:
+        - {name: pack, in: path, required: true, schema: {type: string, enum: [mas-feat, rbi, sebi]}}
+        - {name: X-Axonflow-Request-Id, in: header, required: true, schema: {type: string, pattern: '^[A-Za-z0-9_-]{16,64}$'}}
+      responses:
+        '202': {description: Stripe accepted the subscription item}
+        '400': {description: The request id is missing or malformed}
+        '402': {description: An active Hosted Starter subscription is required}
+        '403': {description: Verified Portal session required}
+        '404': {description: The rule set is not offered on this deployment}
+        '409': {description: The tenant already has this add-on}
+        '502': {description: Stripe refused or failed}
+        '503': {description: Billing is not configured for this rule set}
+
+  /api/v1/billing/connector-packs/{pack}/cancel:
+    post:
+      tags: [Community SaaS]
+      summary: Cancel a connector rule-set add-on at its paid-through time (Portal service hop only)
+      description: Deletes the Stripe subscription item with proration_behavior=none. The add-on row keeps its paid_through.
+      operationId: cancelHostedConnectorPackInternal
+      parameters:
+        - {name: pack, in: path, required: true, schema: {type: string, enum: [mas-feat, rbi, sebi]}}
+      responses:
+        '200': {description: The add-on ends at its paid-through time}
+        '403': {description: Verified Portal session required}
+        '404': {description: The tenant has no active add-on for this rule set}
+        '502': {description: Stripe refused or failed}
 
   /api/v1/register:
     post:
@@ -3183,12 +3794,19 @@ paths:
         MCP JSON-RPC 2.0 messages (`initialize`, `tools/list`, `tools/call`,
         …) and returns JSON-RPC responses. Governance tools exposed:
         `check_policy`, `check_output`, `audit_tool_call`, `list_policies`,
-        `get_policy_stats`, `explain_decision`, plus Pro-tier tools.
+        `get_policy_stats`, `explain_decision`, plus the Hosted Starter tools.
 
         Authentication: HTTP Basic `org:license-key` on every request. An
         Enterprise deployment MAY additionally send a per-user token in
         `X-User-Token` (ADR-043/044). It is optional unless the organization's
         `require_user_token` posture demands one (see `BasicAuth`).
+
+        The `Mcp-Session-Id` that `initialize` returns is not a credential
+        (#4770): every request on the session carries the credential that
+        opened it, and that credential is re-validated. A request with only
+        the session id, or with another credential, is refused `401`, and a
+        revoked credential or an ended entitlement ends the session at the
+        next request.
 
         **A call held for approval (#4370, Enterprise).** When the
         organization's active document requires a person's approval for a
@@ -3382,6 +4000,107 @@ paths:
             The pre-credential per-minute limit (#4261), or a tier admission
             refusal while the admission ledger cannot be reached (#4249 row
             5682255301, with `X-Axonflow-Tier-Limit`). No body; `Retry-After`.
+
+  /mcp:
+    post:
+      tags:
+        - MCP Server
+      summary: Public MCP connector endpoint (Hosted only)
+      description: |
+        The public MCP connector route (#4778, #4781). It is the same MCP
+        JSON-RPC handler as `POST /api/v1/mcp-server`, with two differences:
+
+        - **Authentication is a connector access token only.** It takes an
+          OAuth 2.1 bearer token issued by the portal's authorization server
+          (`Authorization: Bearer <token>`). Basic credentials and the
+          per-user token are not accepted here.
+        - **The catalog lists the connector tools only.**
+
+        Registered only on a Community SaaS (Hosted) deployment with the
+        connector configured: `AXONFLOW_CONNECTOR_RESOURCE_URL` an https URL
+        whose path is `/mcp`, and `AXONFLOW_CONNECTOR_AUTHORIZATION_SERVER` an
+        https issuer with no path.
+        Otherwise the route does not exist and answers 404.
+        It answers only on the host of `AXONFLOW_CONNECTOR_RESOURCE_URL` (case
+        and the default port ignored); on any other host `/mcp` is the same
+        JSON 404 as an unknown route.
+
+        Every 401 carries the RFC 9728 challenge
+        `WWW-Authenticate: Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource/mcp", scope="..."`,
+        with `error="invalid_token"` when a token was presented. That is how
+        an MCP client discovers the authorization server.
+      operationId: mcpConnectorJSONRPC
+      security:
+        - ConnectorBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: MCP JSON-RPC 2.0 message
+              properties:
+                jsonrpc:
+                  type: string
+                  enum: ["2.0"]
+                id:
+                  description: Request ID (absent for notifications)
+                method:
+                  type: string
+                  example: "tools/list"
+                params:
+                  type: object
+                  additionalProperties: true
+      responses:
+        '200':
+          description: JSON-RPC response (errors are carried in the JSON-RPC error member)
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          description: |
+            No connector access token, or one that does not verify. Sent with
+            the RFC 9728 `WWW-Authenticate: Bearer resource_metadata=...`
+            challenge described above.
+        '404':
+          description: The connector is not configured on this deployment.
+    get:
+      tags:
+        - MCP Server
+      summary: Not supported (405)
+      description: |
+        As on `/api/v1/mcp-server`, there is no server-initiated SSE stream:
+        GET answers 405 Method Not Allowed, or 404 where the connector is not
+        configured.
+      operationId: mcpConnectorGet
+      responses:
+        '405':
+          description: Method not allowed
+        '404':
+          description: The connector is not configured on this deployment.
+    delete:
+      tags:
+        - MCP Server
+      summary: Terminate a connector MCP session
+      description: Terminates the connector session identified by the `Mcp-Session-Id` header.
+      operationId: mcpConnectorDelete
+      security:
+        - ConnectorBearer: []
+      parameters:
+        - name: Mcp-Session-Id
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Session terminated
+        '401':
+          description: No connector access token, or one that does not verify (RFC 9728 challenge as above).
+        '404':
+          description: The connector is not configured on this deployment.
 
   # ==========================================================================
   # OTLP Ingest (Enterprise; community returns 501)
@@ -3955,10 +4674,10 @@ paths:
           description: |
             HITL approvals are disabled for the deployment's license tier.
             Entitled tiers are `Professional`, `Enterprise` and
-            `Enterprise Plus`; `Community`, `Free`, `Pro`, `Premium` and
+            `Enterprise Plus`; `Community`, `Free`, `HostedStarter` and
             `Evaluation` are refused (HITL became Enterprise-only on
             2026-08-26; Evaluation was entitled until then). The refusal names
-            no tier, because it is raised for five of them.
+            no tier, because it is raised for four of them.
           content:
             application/json:
               schema:
@@ -5324,6 +6043,13 @@ paths:
         pattern in the SQL-injection and destructive-command categories
         case-insensitively, so for those categories prefix `(?i)` to test
         what the engine matches.
+
+        **Hosted metering (#4835).** On Hosted (Community SaaS with the paid
+        gate) this route is a metered policy evaluation: one governed event
+        per request, named by `X-Axonflow-Event-ID` (else `X-Request-ID`).
+        An exact replay is answered again with no new usage; the same event
+        ID with a different body is refused 409 `hosted_event_id_conflict`;
+        past the minute's window or the month's allowance it is refused 429.
       operationId: testStaticPolicyPattern
       requestBody:
         required: true
@@ -6032,6 +6758,13 @@ paths:
 
         Useful for validating patterns before creating policies.
         Has a 5-second timeout to prevent ReDoS attacks.
+
+        **Hosted metering (#4835).** On Hosted (Community SaaS with the paid
+        gate) this route is a metered policy evaluation: one governed event
+        per request, named by `X-Axonflow-Event-ID` (else `X-Request-ID`).
+        An exact replay is answered again with no new usage; the same event
+        ID with a different body is refused 409 `hosted_event_id_conflict`;
+        past the minute's window or the month's allowance it is refused 429.
       operationId: testSystemPolicyPattern
       requestBody:
         required: true
@@ -6725,6 +7458,13 @@ paths:
 
 components:
   securitySchemes:
+    ConnectorBearer:
+      type: http
+      scheme: bearer
+      description: |
+        An OAuth 2.1 access token the portal's authorization server issues to
+        a public MCP connector client (#4778). Accepted only on `/mcp`, which
+        accepts nothing else.
     BasicAuth:
       type: http
       scheme: basic
@@ -7323,10 +8063,10 @@ components:
             type: string
           description: Per-plugin version this platform was tested against.
           example:
-            openclaw: "2.10.4"
-            claude-code: "1.14.0"
-            cursor: "1.10.0"
-            codex: "1.10.0"
+            openclaw: "2.11.0"
+            claude-code: "1.15.0"
+            cursor: "1.11.0"
+            codex: "1.11.0"
             claude-desktop: "0.4.1"
             n8n: "1.2.1"
             google-adk: "1.4.0"
@@ -7884,6 +8624,14 @@ components:
           type: string
         policy_bundle:
           type: string
+        requires_redaction:
+          type: boolean
+          description: |
+            True when `/api/request` would mask the prompt in line and forward
+            the masked text (#4718). The preview does not run the masking
+            itself, so a redaction the route cannot apply (it masks nothing, or
+            the request type is not a prompt) previews as
+            `requires_redaction: true` where the route answers 403.
 
     ClientResponse:
       type: object
@@ -7923,6 +8671,19 @@ components:
         block_reason:
           type: string
           description: Reason for blocking
+        redacted:
+          type: boolean
+          description: |
+            `/api/request` only (#4718): true when the Agent masked the prompt
+            in line before forwarding it. Omitted when nothing was altered.
+        redacted_fields:
+          type: array
+          items:
+            type: string
+          description: |
+            `/api/request` only (#4718): what the in-line redaction masked -
+            `query` and/or `context.<member>` (for example
+            `context.system_prompt`). Omitted when nothing was altered.
         policy_info:
           $ref: '#/components/schemas/PolicyEvaluationInfo'
         budget_info:
@@ -8428,6 +9189,30 @@ components:
               type: string
               enum: [approval_id]
               description: The decide request field that carries the id.
+        approver_pools:
+          type: array
+          description: |
+            Each policy-pack approver pool on this hold that admits no
+            reviewer yet (#4722), reported at hold time. Omitted when every
+            pool is bound or the hold names no pack. An organization owner
+            binds a pool to a directory group with
+            `PUT /api/v1/policy-packs/{pack}/approval-pool`.
+          items:
+            type: object
+            required: [pack_id, pool_group, status, reason]
+            properties:
+              pack_id:
+                type: string
+              pool_group:
+                type: string
+                description: The pack's local pool name (pack.json approval_pool.group).
+              status:
+                type: string
+                enum: [unbound, group_missing, unknown]
+              reason:
+                type: string
+                enum: [approver_pool_unbound, approver_pool_group_missing, eligibility_unknown]
+                description: The refusal a review of this hold would get.
 
     ApprovalHoldReason:
       type: string
@@ -10648,7 +11433,9 @@ components:
       description: |
         Shared tier rate-limit envelope written by the Community SaaS
         limiter for daily-quota 429s (the same shape is used with 403 for
-        Pro-only feature limits). On the REST routes, per-minute 429s use
+        the Hosted Starter feature gate, `limit_type: feature_pro_only`; the
+        limit type keeps the name of the retired Pro tier until a later
+        minor, and `upgrade.tier` is `HostedStarter` since #4821). On the REST routes, per-minute 429s use
         a plain `{"error": "..."}` body with only a Retry-After header —
         not this envelope. On `/api/v1/mcp-server` both limits use it
         (`per_minute` and `daily_quota`, 429, #4261), and so do the
@@ -10694,8 +11481,9 @@ components:
             buy_url:
               type: string
               description: |
-                Empty on a tier admission refusal: the V1 buy link is
-                Plugin Pro's, which lifts no edition ceiling.
+                Empty on a tier admission refusal: an edition ceiling is
+                lifted by an Enterprise licence, not by a purchase, so the
+                refusal links only the pricing page (`compare_url`).
         code:
           type: string
           description: |
@@ -10900,7 +11688,26 @@ components:
           type: string
         original_query:
           type: string
-          description: The query/action awaiting human review
+          description: |
+            The query/action awaiting human review. It is stored, answered,
+            listed, notified and exported MASKED for the record: every value a
+            detector of the organization matches is masked, and a text whose
+            values cannot be masked is replaced by a fixed withheld marker. A
+            text no detector matches is stored as sent. The same applies to
+            `trigger_reason`, to `triggered_policy_name`, `request_type`,
+            `compliance_framework`, `risk_classification` and
+            `eu_ai_act_article` (a masked value too long for its column is
+            stored as `(withheld)`), and to every value of `request_context`.
+            The reviewer terms in `request_context` (`approval_clauses`,
+            `requester`, `requirements`) are stored as sent while they have
+            the shape the reviewer gate reads (a list of clause objects, one
+            identifier, a list of policy ids); any other shape under those
+            names is masked like any value. A value that cannot be masked is
+            withheld under its own key. `client_id`, `user_id` and
+            `triggered_policy_id` are the caller's own identity fields and are
+            stored as sent. `request_context` never carries the reserved key
+            `axonflow_record_form`: it is dropped from a request and not
+            returned.
         request_type:
           type: string
           description: Request classification (e.g. `mcp_query`, `llm_chat`)
@@ -10966,6 +11773,7 @@ components:
           format: date-time
         original_query:
           type: string
+          description: The stored text, masked for the record (see HITLCreateRequest.original_query); never the text as it was sent.
         request_type:
           type: string
         severity:
@@ -11013,6 +11821,11 @@ components:
           type: string
         original_query:
           type: string
+          description: |
+            The request's text as the row stores it, masked for the record
+            (see HITLCreateRequest.original_query). A call held by a policy
+            (request_type `policy_step_up`) stores a descriptor of the call,
+            never its statement. No route returns the text unmasked.
         request_type:
           type: string
         request_context:

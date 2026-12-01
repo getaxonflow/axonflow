@@ -275,4 +275,4 @@ jobs:
             docs/api/agent-api.html
             docs/api/orchestrator-api.html
             docs/api/masfeat-api.html
-          retention-days: 30
+          retention-days: 7

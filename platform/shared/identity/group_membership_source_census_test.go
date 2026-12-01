@@ -53,7 +53,18 @@ var membershipSourceSites = map[string]string{
 	// group a subject's closure holds is rendered under the directory's own
 	// qualifier, whichever realm admitted the subject; the test below pins
 	// that qualifier is not the OIDC realm.
-	"shared/identity/directory_scim_projection.go|ResolveClosure|SCIMDirectoryGroupRealm": "the SCIM closure projection: SCIMDirectoryGroupRealm, pinned != BuiltinRealmOIDC",
+	"shared/identity/directory_scim_projection.go|ReadDirectoryGroups|SCIMDirectoryGroupRealm": "the one SCIM directory-group read behind the closure projection and the HITL reviewer gate (#4712): SCIMDirectoryGroupRealm, pinned != BuiltinRealmOIDC",
+
+	// The pack pool binding (#4734) names the directory group an organization
+	// bound to a pack's approver pool, for the reviewer gate to compare with a
+	// reviewer's closure. Its realm argument is the SCIMDirectoryGroupRealm
+	// constant spelled at the call: poolOf takes no realm parameter, and its
+	// two callers (resolvePackPool, the approver-pool list route) pass a
+	// binding row, whose only identity field is the bound scim_groups id, the
+	// NAME half. A name cannot move the realm: NewPrincipalID refuses a realm
+	// holding the separator, so the first one in the rendered id ends the
+	// realm. The file builds for the enterprise edition only.
+	"agent/pack_pool_binding_enterprise.go|poolOf|sharedidentity.SCIMDirectoryGroupRealm": "the pack pool binding's bound directory group: the SCIMDirectoryGroupRealm constant at the call, pinned != BuiltinRealmOIDC; no caller, request field, stored value or configuration supplies the realm (the binding row supplies the group id only)",
 }
 
 // TestNoMembershipSourceRendersAnOIDCQualifiedGroup walks every non-test Go

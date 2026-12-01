@@ -3,7 +3,11 @@
 
 package agent
 
-import "axonflow/platform/agent/license"
+import (
+	"log"
+
+	"axonflow/platform/agent/license"
+)
 
 // dailyLimitForTenant resolves the per-tenant daily write-quota for the
 // community-saas daily-cap check. The flow:
@@ -62,9 +66,20 @@ func minuteLimitForTenant(client *Client) int {
 
 func minuteLimitForTier(tier string) int {
 	switch license.Tier(tier) {
-	case license.TierPro, license.TierPremium:
-		return getEnvInt("COMMUNITY_SAAS_MINUTE_LIMIT_PRO", 200)
+	case license.TierHostedStarter:
+		return positiveMinuteLimit("COMMUNITY_SAAS_MINUTE_LIMIT_PRO", 200)
 	default:
-		return getEnvInt("COMMUNITY_SAAS_MINUTE_LIMIT_FREE", 25)
+		return positiveMinuteLimit("COMMUNITY_SAAS_MINUTE_LIMIT_FREE", 25)
 	}
+}
+
+// positiveMinuteLimit reads a per-minute limit. A configured value of zero or
+// less is a misconfiguration, never "unlimited" or "refuse everything": it is
+// logged and the default applies (master R3 round 2 on #4879).
+func positiveMinuteLimit(name string, def int) int {
+	if v := getEnvInt(name, def); v > 0 {
+		return v
+	}
+	log.Printf("[CSAAS-RL] %s is not a positive number; using the default %d/min", name, def)
+	return def
 }

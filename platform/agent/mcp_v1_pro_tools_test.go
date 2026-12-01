@@ -30,8 +30,8 @@ func TestV1ProMCPTools_AllFiveListed(t *testing.T) {
 		mcpToolNameGetTenantID:        {"", false, ""},
 		mcpToolNameRequestApproval:    {"", true, LimitTypeHITLApprovalsWindow},
 		mcpToolNameCreateTenantPolicy: {"", false, ""}, // retired in v11 (#4249 row 5667510887): nothing to cap
-		mcpToolNameGetCostEstimate:    {"Pro", false, ""},
-		mcpToolNameListProFeatures:    {"", false, ""},
+		mcpToolNameGetCostEstimate:    {"HostedStarter", false, ""},
+		mcpToolNameListHostedStarterFeatures: {"", false, ""},
 	}
 
 	got := make(map[string]bool)
@@ -87,28 +87,21 @@ func TestFilterMCPToolsByTier(t *testing.T) {
 			tier:      "",
 			wantCount: totalCount,
 			mustHide:  []string{},
-			mustShow:  []string{mcpToolNameGetTenantID, mcpToolNameGetCostEstimate, mcpToolNameListProFeatures},
+			mustShow:  []string{mcpToolNameGetTenantID, mcpToolNameGetCostEstimate, mcpToolNameListHostedStarterFeatures},
 		},
 		{
 			name:      "free_hides_cost_estimate",
 			tier:      "Free",
 			wantCount: totalCount - 1, // axonflow_get_cost_estimate (Pro-only) hidden
 			mustHide:  []string{mcpToolNameGetCostEstimate},
-			mustShow:  []string{mcpToolNameGetTenantID, mcpToolNameRequestApproval, mcpToolNameCreateTenantPolicy, mcpToolNameListProFeatures},
+			mustShow:  []string{mcpToolNameGetTenantID, mcpToolNameRequestApproval, mcpToolNameCreateTenantPolicy, mcpToolNameListHostedStarterFeatures},
 		},
 		{
 			name:      "pro_sees_all",
-			tier:      "Pro",
+			tier:      "HostedStarter",
 			wantCount: totalCount,
 			mustHide:  []string{},
-			mustShow:  []string{mcpToolNameGetTenantID, mcpToolNameGetCostEstimate, mcpToolNameListProFeatures},
-		},
-		{
-			name:      "premium_sees_all",
-			tier:      "Premium",
-			wantCount: totalCount,
-			mustHide:  []string{},
-			mustShow:  []string{mcpToolNameGetCostEstimate},
+			mustShow:  []string{mcpToolNameGetTenantID, mcpToolNameGetCostEstimate, mcpToolNameListHostedStarterFeatures},
 		},
 	}
 
@@ -145,8 +138,9 @@ func TestSaasPluginTierRank(t *testing.T) {
 		want int
 	}{
 		{"Free", 0},
-		{"Pro", 1},
-		{"Premium", 2},
+		{"HostedStarter", 1},
+		{"Premium", 0}, // deleted in #4821 PR-2: unknown, so most-restrictive
+		{"Pro", 0},     // renamed to HostedStarter in #4821 PR-2: unknown here
 		{"", 0},
 		{"unknown_tier", 0},
 		{"free", 0}, // case-sensitive — lowercase doesn't match TierFree
@@ -170,7 +164,7 @@ func TestEnforceMCPToolGate_EmptyTierBypass(t *testing.T) {
 	session := &mcpSession{tier: ""} // self-hosted
 	tool := mcpTool{
 		Name:         mcpToolNameGetCostEstimate,
-		RequiredTier: "Pro", // would normally block Free
+		RequiredTier: "HostedStarter", // would normally block Free
 	}
 
 	if blocked := enforceMCPToolGate(context.Background(), rr, req, session, tool, nil); blocked {
@@ -186,7 +180,7 @@ func TestEnforceMCPToolGate_RequiredTierBlock(t *testing.T) {
 	session := &mcpSession{tier: "Free", tenantID: "cs_test"}
 	tool := mcpTool{
 		Name:         mcpToolNameGetCostEstimate,
-		RequiredTier: "Pro",
+		RequiredTier: "HostedStarter",
 	}
 
 	if blocked := enforceMCPToolGate(context.Background(), rr, req, session, tool, nil); !blocked {
@@ -198,11 +192,14 @@ func TestEnforceMCPToolGate_RequiredTierBlock(t *testing.T) {
 	if err := extractEnvelopeFromMCPResult(rr.Body.Bytes(), &envelope); err != nil {
 		t.Fatalf("could not extract envelope: %v\nbody: %s", err, rr.Body.String())
 	}
-	if envelope.LimitType != LimitTypeFeatureProOnly {
-		t.Errorf("envelope.limit_type = %q, want %q", envelope.LimitType, LimitTypeFeatureProOnly)
+	if envelope.LimitType != LimitTypeFeatureHostedStarterOnly {
+		t.Errorf("envelope.limit_type = %q, want %q", envelope.LimitType, LimitTypeFeatureHostedStarterOnly)
 	}
 	if envelope.Tier != "Free" {
 		t.Errorf("envelope.tier = %q, want Free", envelope.Tier)
+	}
+	if envelope.Upgrade.Tier != "HostedStarter" {
+		t.Errorf("envelope.upgrade.tier = %q, want HostedStarter (the paid rung, renamed from Pro in #4821)", envelope.Upgrade.Tier)
 	}
 	if envelope.Upgrade.CompareURL != v1ProUpgradeCompareURL {
 		t.Errorf("envelope.upgrade.compare_url = %q, want %q", envelope.Upgrade.CompareURL, v1ProUpgradeCompareURL)
@@ -210,7 +207,7 @@ func TestEnforceMCPToolGate_RequiredTierBlock(t *testing.T) {
 	if envelope.Upgrade.BuyURL != v1ProUpgradeBuyURL {
 		t.Errorf("envelope.upgrade.buy_url = %q, want %q", envelope.Upgrade.BuyURL, v1ProUpgradeBuyURL)
 	}
-	if !strings.Contains(envelope.Upgrade.Wording, "Pro feature") {
+	if !strings.Contains(envelope.Upgrade.Wording, "Hosted Starter feature") {
 		t.Errorf("wording missing locked phrase: %q", envelope.Upgrade.Wording)
 	}
 }
@@ -220,10 +217,10 @@ func TestEnforceMCPToolGate_RequiredTierBlock(t *testing.T) {
 func TestEnforceMCPToolGate_ProTierPasses(t *testing.T) {
 	rr := httptest.NewRecorder()
 	req := &jsonRPCRequest{ID: 1}
-	session := &mcpSession{tier: "Pro", tenantID: "cs_test"}
+	session := &mcpSession{tier: "HostedStarter", tenantID: "cs_test"}
 	tool := mcpTool{
 		Name:         mcpToolNameGetCostEstimate,
-		RequiredTier: "Pro",
+		RequiredTier: "HostedStarter",
 	}
 	if blocked := enforceMCPToolGate(context.Background(), rr, req, session, tool, nil); blocked {
 		t.Error("Pro caller was gate-blocked on Pro-only tool — should pass")
@@ -235,7 +232,7 @@ func TestEnforceMCPToolGate_ProTierPasses(t *testing.T) {
 // refused with that limit type, never called ungated.
 func TestEnforceMCPToolGate_UnrecognisedLimitTypeRefuses(t *testing.T) {
 	const madeUp = "made_up_limit"
-	for _, tier := range []string{"Free", "Pro"} {
+	for _, tier := range []string{"Free", "HostedStarter"} {
 		t.Run(tier, func(t *testing.T) {
 			rr := httptest.NewRecorder()
 			req := &jsonRPCRequest{ID: 1}
@@ -296,8 +293,7 @@ func TestMCPToolGetTenantID(t *testing.T) {
 		wantTier    string
 	}{
 		{"free", "Free", "Free"},
-		{"pro", "Pro", "Pro"},
-		{"premium", "Premium", "Premium"},
+		{"pro", "HostedStarter", "HostedStarter"},
 		{"self_hosted", "", "self-hosted"},
 	}
 	for _, tc := range cases {
@@ -331,73 +327,90 @@ func TestMCPToolGetTenantID(t *testing.T) {
 	}
 }
 
-// TestMCPToolListProFeatures asserts the data-only Pro feature list
-// returns the locked 4-differentiator shape with verbatim values from
-// PRD_TENANT_DURABILITY_AND_CLAIM §"Customer-facing copy".
-func TestMCPToolListProFeatures(t *testing.T) {
-	session := &mcpSession{tenantID: "cs_test", tier: "Free"}
-	result, err := mcpToolListProFeatures(session)
-	if err != nil {
-		t.Fatalf("error: %v", err)
-	}
-	m, ok := result.(map[string]interface{})
-	if !ok {
-		t.Fatalf("result not map: %T", result)
-	}
-
-	// Explicit success flag for LLM consumers (#1986)
-	if m["success"] != true {
-		t.Errorf("success = %v, want true", m["success"])
-	}
-
-	// Locked pricing
-	pricing, _ := m["pricing"].(map[string]interface{})
-	if pricing["price_usd"] != 9.99 {
-		t.Errorf("pricing.price_usd = %v, want 9.99", pricing["price_usd"])
-	}
-	if pricing["duration_days"] != 90 {
-		t.Errorf("pricing.duration_days = %v, want 90", pricing["duration_days"])
-	}
-
-	// 4 differentiators present. active_policies is gone (#4249 row
-	// 5667510887): custom tenant policies are not a capability in v11, and the
-	// tool that created them is retired, so no tier caps them.
-	diffs, _ := m["differentiators"].([]map[string]interface{})
-	if len(diffs) != 4 {
-		t.Errorf("differentiators count = %d, want 4", len(diffs))
-	}
-	expectedIDs := map[string]bool{
-		"daily_quota": false, "audit_retention": false,
-		"hitl_approvals": false, "cost_preflight": false,
-	}
-	for _, d := range diffs {
-		id, _ := d["id"].(string)
-		if id == "active_policies" {
-			t.Errorf("list_pro_features still promises the retired active_policies quota: %v", d)
+// TestMCPToolListHostedStarterFeatures: the data tool describes Hosted
+// Starter (#4821 PR-2), not Plugin Pro's retired $9.99 / 90-day offer. Its
+// numbers are the deployment's Hosted Starter configuration, the source the
+// checkout and billing status read; where none is configured (self-hosted)
+// it names no numbers at all.
+func TestMCPToolListHostedStarterFeatures(t *testing.T) {
+	call := func(t *testing.T) map[string]interface{} {
+		t.Helper()
+		result, err := mcpToolListHostedStarterFeatures(&mcpSession{tenantID: "cs_test", tier: "Free"})
+		if err != nil {
+			t.Fatalf("error: %v", err)
 		}
-		if _, ok := expectedIDs[id]; ok {
-			expectedIDs[id] = true
+		m, ok := result.(map[string]interface{})
+		if !ok {
+			t.Fatalf("result not map: %T", result)
 		}
-	}
-	for id, found := range expectedIDs {
-		if !found {
-			t.Errorf("missing differentiator: %s", id)
+		if m["success"] != true || m["tier"] != "HostedStarter" || m["plan"] != "Hosted Starter" {
+			t.Fatalf("success/tier/plan = %v/%v/%v", m["success"], m["tier"], m["plan"])
 		}
+		pricing, _ := m["pricing"].(map[string]interface{})
+		if pricing["price_usd_monthly"] != hostedStarterPriceUSDMonthly || pricing["duration_days"] != nil || pricing["price_usd"] != nil {
+			t.Fatalf("pricing = %v, want the Hosted Starter monthly price and no Plugin Pro fields", pricing)
+		}
+		if m["upgrade_url"] != v1ProUpgradeCompareURL || m["buy_url"] != v1ProUpgradeBuyURL {
+			t.Fatalf("urls = %v / %v", m["upgrade_url"], m["buy_url"])
+		}
+		if tone, _ := m["tone"].(string); !strings.Contains(tone, "Hosted Starter raises the limits") || strings.Contains(tone, "Pro") {
+			t.Fatalf("tone = %q", tone)
+		}
+		return m
 	}
 
-	// Locked URLs
-	if m["upgrade_url"] != v1ProUpgradeCompareURL {
-		t.Errorf("upgrade_url = %v, want %s", m["upgrade_url"], v1ProUpgradeCompareURL)
-	}
-	if m["buy_url"] != v1ProUpgradeBuyURL {
-		t.Errorf("buy_url = %v, want %s", m["buy_url"], v1ProUpgradeBuyURL)
-	}
+	t.Run("no plan configured names no numbers", func(t *testing.T) {
+		for _, k := range []string{"AXONFLOW_HOSTED_INCLUDED_EVENTS", "AXONFLOW_HOSTED_INCLUDED_CASES", "AXONFLOW_HOSTED_INCLUDED_SEATS",
+			"AXONFLOW_HOSTED_INCLUDED_INTEGRATIONS", "AXONFLOW_HOSTED_RETENTION_DAYS", "COMMUNITY_SAAS_MINUTE_LIMIT_PRO"} {
+			t.Setenv(k, "")
+		}
+		m := call(t)
+		if m["plan_configured"] != false || m["included"] != nil || m["differentiators"] != nil {
+			t.Fatalf("an unconfigured deployment answered numbers: %v", m)
+		}
+	})
 
-	// Tone direction quote present (locked verbatim per umbrella #1958)
-	tone, _ := m["tone"].(string)
-	if !strings.Contains(tone, "Pro raises the caps") {
-		t.Errorf("tone missing locked phrase 'Pro raises the caps': %q", tone)
-	}
+	t.Run("a configured plan answers its own numbers", func(t *testing.T) {
+		t.Setenv("AXONFLOW_HOSTED_INCLUDED_EVENTS", "5000")
+		t.Setenv("AXONFLOW_HOSTED_INCLUDED_CASES", "100")
+		t.Setenv("AXONFLOW_HOSTED_INCLUDED_SEATS", "3")
+		t.Setenv("AXONFLOW_HOSTED_INCLUDED_INTEGRATIONS", "2")
+		t.Setenv("AXONFLOW_HOSTED_RETENTION_DAYS", "45")
+		t.Setenv("COMMUNITY_SAAS_MINUTE_LIMIT_PRO", "120")
+		m := call(t)
+		if m["plan_configured"] != true {
+			t.Fatalf("plan_configured = %v", m["plan_configured"])
+		}
+		inc, _ := m["included"].(map[string]interface{})
+		if inc["governed_events_per_month"] != int64(5000) || inc["audit_retention_days"] != int64(45) || inc["burst_per_minute"] != int64(120) || inc["seats"] != int64(3) {
+			t.Fatalf("included = %v, want the configured plan", inc)
+		}
+		diffs, _ := m["differentiators"].([]map[string]interface{})
+		want := map[string]bool{"governed_events": false, "audit_retention": false, "hitl_approvals": false, "cost_preflight": false}
+		for _, d := range diffs {
+			id, _ := d["id"].(string)
+			if _, ok := want[id]; !ok {
+				t.Errorf("unexpected differentiator %v (daily_quota and active_policies are Plugin Pro's and gone)", d)
+			}
+			want[id] = true
+			if _, ok := d["pro"]; ok {
+				t.Errorf("differentiator %s still has a 'pro' column: %v", id, d)
+			}
+			if _, ok := d["free"]; ok {
+				t.Errorf("differentiator %s carries a hand-typed 'free' column (an unsubscribed Hosted tenant is refused 402; #4870): %v", id, d)
+			}
+		}
+		for id, found := range want {
+			if !found {
+				t.Errorf("missing differentiator: %s", id)
+			}
+		}
+		for _, d := range diffs {
+			if d["id"] == "governed_events" && d["hosted_starter"] != "5000 per month" {
+				t.Errorf("governed_events = %v, want the configured 5000 per month", d["hosted_starter"])
+			}
+		}
+	})
 }
 
 // TestMCPToolGetCostEstimate_HappyPath stands up an httptest server in
@@ -436,7 +449,7 @@ func TestMCPToolGetCostEstimate_HappyPath(t *testing.T) {
 	orchestratorURL = srv.URL
 	defer func() { orchestratorURL = originalURL }()
 
-	session := &mcpSession{tenantID: "cs_pro_tenant", tier: "Pro", clientID: "client-x"}
+	session := &mcpSession{tenantID: "cs_pro_tenant", tier: "HostedStarter", clientID: "client-x"}
 	result, err := mcpToolGetCostEstimate(session, map[string]interface{}{
 		"plan":  "Refactor 10 files in this repo to use the new logger.",
 		"model": "claude-opus-4-7",
@@ -509,7 +522,7 @@ func TestMCPToolGetCostEstimate_OrchestratorError(t *testing.T) {
 	orchestratorURL = srv.URL
 	defer func() { orchestratorURL = originalURL }()
 
-	session := &mcpSession{tenantID: "cs_t", tier: "Pro"}
+	session := &mcpSession{tenantID: "cs_t", tier: "HostedStarter"}
 	_, err := mcpToolGetCostEstimate(session, map[string]interface{}{"plan": "test plan"})
 	if err == nil {
 		t.Fatal("expected error from 500 orchestrator response, got none")
@@ -533,7 +546,7 @@ func TestMCPToolGetCostEstimate_NonObjectResponse(t *testing.T) {
 	orchestratorURL = srv.URL
 	defer func() { orchestratorURL = originalURL }()
 
-	session := &mcpSession{tenantID: "cs_t", tier: "Pro"}
+	session := &mcpSession{tenantID: "cs_t", tier: "HostedStarter"}
 	_, err := mcpToolGetCostEstimate(session, map[string]interface{}{"plan": "test plan"})
 	if err == nil {
 		t.Fatal("expected error from non-object response, got none")
@@ -551,7 +564,7 @@ func TestMCPToolGetCostEstimate_RequiredArgs(t *testing.T) {
 	orchestratorURL = "http://127.0.0.1:1" // would fail if dialed
 	defer func() { orchestratorURL = originalURL }()
 
-	session := &mcpSession{tier: "Pro"}
+	session := &mcpSession{tier: "HostedStarter"}
 	for _, args := range []map[string]interface{}{
 		{},
 		{"plan": ""},
@@ -603,7 +616,7 @@ func TestDeriveProviderFromModel(t *testing.T) {
 // TestMCPToolRequestApproval_RequiredArgs asserts the tool rejects
 // missing/empty required input.
 func TestMCPToolRequestApproval_RequiredArgs(t *testing.T) {
-	session := &mcpSession{tenantID: "cs_test", tier: "Pro"}
+	session := &mcpSession{tenantID: "cs_test", tier: "HostedStarter"}
 	cases := []map[string]interface{}{
 		{},
 		{"original_query": "rm -rf"},      // missing request_type
@@ -631,7 +644,7 @@ func TestWriteMCPGateError_AllLimitTypes(t *testing.T) {
 		{"daily_quota", LimitTypeDailyQuota},
 		{"active_policies", LimitTypeActivePolicies},
 		{"hitl_approvals_window", LimitTypeHITLApprovalsWindow},
-		{"feature_pro_only", LimitTypeFeatureProOnly},
+		{"feature_pro_only", LimitTypeFeatureHostedStarterOnly},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

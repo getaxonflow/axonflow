@@ -41,11 +41,28 @@ func MetaIndex(docs ...*Document) (map[string]PolicyMeta, error) {
 			if prev, dup := out[p.ID]; dup {
 				return nil, fmt.Errorf("pdp: policy id %q is declared under root %q and root %q", p.ID, prev.Root, p.Root)
 			}
+			// AN OBLIGATION'S SOURCE IS THE POLICY THAT ATTACHES IT (#4742 R3
+			// M1). The document's own source_policy is a claim the engine does
+			// not take. Authoring refuses a mismatch
+			// (RuleObligationSourceNotItsPolicy), and a document stored before
+			// that rule is refused at activation, because every organization
+			// root is composed with the baseline pack and the composition
+			// re-validates. This stamp is the backstop for a document that
+			// reaches an engine by any other path.
+			// The decision trace, the audit row and the Hosted module approval
+			// scope (contract.PEPProfile.Supports) all read SourcePolicy as the
+			// attaching policy, so no policy can name another to be treated as
+			// it.
+			obligations := make([]contract.Obligation, len(p.Obligations))
+			for i, o := range p.Obligations {
+				o.SourcePolicy = p.ID
+				obligations[i] = o
+			}
 			out[p.ID] = PolicyMeta{
 				ID:           p.ID,
 				Authority:    p.Authority,
 				Root:         p.Root,
-				Obligations:  p.Obligations,
+				Obligations:  obligations,
 				Mandatory:    p.Mandatory,
 				PierceableBy: p.PierceableBy,
 				Description:  p.Description,

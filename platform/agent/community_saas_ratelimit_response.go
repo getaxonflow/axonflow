@@ -8,13 +8,14 @@
 // across all rejection paths and surface a consistent upgrade UX.
 //
 // Locked per umbrella getaxonflow/axonflow-enterprise#1958 + PRD_TENANT_DURABILITY_AND_CLAIM
-// §"Customer-facing copy — locked wording (V1)". Tone: Pro removes the caps
+// §"Customer-facing copy — locked wording (V1)". Tone: Hosted Starter removes the caps
 // when AxonFlow becomes part of the user's real workflow. Never coercive,
 // never "denied" / "forbidden" / "unauthorized".
 
 package agent
 
 import (
+	"axonflow/platform/agent/license"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -22,7 +23,7 @@ import (
 	"time"
 )
 
-// Legacy Plugin Pro upgrade-prompt URLs. Direct payment links are retired;
+// Upgrade-prompt URLs (named for Plugin Pro, retired in #4821). Direct payment links are retired;
 // both fields route to pricing while gated hosted tenants receive the
 // authenticated POST checkout action in the 402 response.
 // verbatim in:
@@ -39,7 +40,12 @@ const (
 	LimitTypeDailyQuota          = "daily_quota"
 	LimitTypeActivePolicies      = "active_policies"
 	LimitTypeHITLApprovalsWindow = "hitl_approvals_window"
-	LimitTypeFeatureProOnly      = "feature_pro_only"
+	// LimitTypeFeatureHostedStarterOnly is the binary feature gate. Its WIRE
+	// value keeps the retired tier's name, feature_pro_only, because the
+	// OpenClaw plugin's upgrade prompt allow-lists it (master's ruling B on
+	// #4821): the value changes a minor after an OpenClaw release accepts
+	// both. TestFeatureGateLimitTypeWireValueIsUnchanged pins it.
+	LimitTypeFeatureHostedStarterOnly = "feature_pro_only"
 
 	// LimitTypePerMinute is the per-minute burst limit on the MCP server path
 	// (#4261). The REST per-minute 429 keeps its plain {"error": ...} body.
@@ -53,17 +59,17 @@ const (
 // hitl_approvals_window has a single %s placeholder filled at render time
 // with a humanized "in X days" relative-time string derived from resets_at.
 const (
-	wordingDailyQuota          = "Daily limit reached on Free tier (200 events). Pro raises this to 2,000/day. Resets at midnight UTC."
-	wordingActivePolicies      = "Free tier supports 4 active custom policies. Delete one to make room, or upgrade to Pro for up to 50."
-	wordingHITLApprovalsWindow = "HITL approval limit reached for the last 7 days. Next available %s. Pro raises this to 20/week."
-	wordingFeatureProOnly      = "LLM cost pre-flight is a Pro feature — see what a multi-step plan will cost before it runs."
+	wordingDailyQuota               = "Daily limit reached on Free tier (200 events). Hosted Starter replaces the daily limit with a monthly allowance. Resets at midnight UTC."
+	wordingActivePolicies           = "Free tier supports 4 active custom policies. Delete one to make room, or upgrade to Hosted Starter for up to 50."
+	wordingHITLApprovalsWindow      = "HITL approval limit reached for the last 7 days. Next available %s. Hosted Starter raises this to 20/week."
+	wordingFeatureHostedStarterOnly = "LLM cost pre-flight is a Hosted Starter feature — see what a multi-step plan will cost before it runs."
 
 	// The per-minute wordings are new copy (#4261), not part of the V1 set
-	// locked by #1958. The Free one fills in the Free and Pro limits; the
+	// locked by #1958. The Free one fills in the Free and Hosted Starter limits; the
 	// other one fills in the limit that was reached, and serves every tier
 	// that has no higher tier to offer, and the pre-credential limiter, which
 	// runs before the tier is known.
-	wordingPerMinuteFree = "Per-minute limit reached on Free tier (%d requests). Pro raises this to %d/min. Try again in a minute."
+	wordingPerMinuteFree = "Per-minute limit reached on Free tier (%d requests). Hosted Starter raises this to %d/min. Try again in a minute."
 	wordingPerMinute     = "Per-minute limit reached (%d requests). Try again in a minute."
 )
 
@@ -81,7 +87,7 @@ const (
 //   - tier: caller's effective tier ("Free" expected; carried so future
 //     metrics / analytics can join on tier without a separate lookup)
 //   - limit: the cap value (200 for daily_quota Free, 4 for active_policies,
-//     2 for hitl_approvals_window on Free / 20 on Pro, rolling 7 days)
+//     2 for hitl_approvals_window on Free / 20 on Hosted Starter, rolling 7 days)
 //   - remaining: typically 0 at the wall; surfaced so plugins can render
 //     "X of Y used" indicators continuously, not just on the wall
 //   - window: "daily_utc" for daily_quota, "rolling_7d" for hitl_approvals_window,
@@ -119,12 +125,12 @@ type upgradeBlock struct {
 // sets the locked headers (X-Axonflow-Tier-Limit, X-Axonflow-Upgrade-URL,
 // Retry-After).
 //
-// tier — caller's effective tier label ("Free" / "Pro" / "Premium" /
-// "Enterprise"). For over-quota cases this is overwhelmingly "Free" since
-// Pro raises the daily quota 10x and Premium 25x.
+// tier — caller's effective tier label ("Free" / "HostedStarter" /
+// "Enterprise"). For over-quota cases this is "Free": a Hosted Starter tenant
+// skips the daily quota and is metered against its monthly allowance.
 //
-// limit — the daily quota that was breached (200 for Free, 2,000 for Pro,
-// 5,000 for Premium per the locked tier table).
+// limit — the daily quota that was breached (200 for Free per the locked
+// tier table).
 //
 // tenantID is logged but not surfaced to the client.
 func writeRateLimitError(w http.ResponseWriter, tenantID, tier string, limit int) {
@@ -140,7 +146,7 @@ func writeRateLimitError(w http.ResponseWriter, tenantID, tier string, limit int
 		Window:    "daily_utc",
 		ResetsAt:  &resetsAt,
 		Upgrade: upgradeBlock{
-			Tier:       "Pro",
+			Tier:       string(license.TierHostedStarter),
 			Wording:    wordingDailyQuota,
 			CompareURL: v1ProUpgradeCompareURL,
 			BuyURL:     v1ProUpgradeBuyURL,
@@ -177,7 +183,7 @@ func writeRateLimitError(w http.ResponseWriter, tenantID, tier string, limit int
 // tier — caller's effective tier label.
 //
 // limit - the cap value the caller tripped (e.g. 4 for active_policies,
-// 2 for hitl_approvals_window on Free, 20 on Pro). 0 for feature_pro_only since there is
+// 2 for hitl_approvals_window on Free, 20 on Hosted Starter). 0 for feature_pro_only since there is
 // no quantitative cap, just a binary gate.
 //
 // remaining — typically 0 at the wall.
@@ -200,7 +206,7 @@ func writeFreeLimitError(w http.ResponseWriter, limitType, tier string, limit, r
 		Window:    window,
 		ResetsAt:  resetsAt,
 		Upgrade: upgradeBlock{
-			Tier:       "Pro",
+			Tier:       string(license.TierHostedStarter),
 			Wording:    wording,
 			CompareURL: v1ProUpgradeCompareURL,
 			BuyURL:     v1ProUpgradeBuyURL,
@@ -229,10 +235,10 @@ func renderWording(limitType string, resetsAt *time.Time) string {
 		return wordingActivePolicies
 	case LimitTypeHITLApprovalsWindow:
 		return fmt.Sprintf(wordingHITLApprovalsWindow, humanizeRelativeTime(resetsAt))
-	case LimitTypeFeatureProOnly:
-		return wordingFeatureProOnly
+	case LimitTypeFeatureHostedStarterOnly:
+		return wordingFeatureHostedStarterOnly
 	default:
-		return "Free tier limit reached. Pro removes this cap."
+		return "Free tier limit reached. Hosted Starter removes this cap."
 	}
 }
 
@@ -312,7 +318,7 @@ func writeRateLimitErrorJSONRPC(w http.ResponseWriter, reqID interface{}, tenant
 		Window:    "daily_utc",
 		ResetsAt:  &resetsAt,
 		Upgrade: upgradeBlock{
-			Tier:       "Pro",
+			Tier:       string(license.TierHostedStarter),
 			Wording:    wordingDailyQuota,
 			CompareURL: v1ProUpgradeCompareURL,
 			BuyURL:     v1ProUpgradeBuyURL,
@@ -340,7 +346,7 @@ func writeMinuteRateLimitErrorJSONRPC(w http.ResponseWriter, reqID interface{}, 
 		Window:    "minute",
 		ResetsAt:  &resetsAt,
 		Upgrade: upgradeBlock{
-			Tier:       "Pro",
+			Tier:       string(license.TierHostedStarter),
 			Wording:    wording,
 			CompareURL: v1ProUpgradeCompareURL,
 			BuyURL:     v1ProUpgradeBuyURL,
@@ -349,11 +355,11 @@ func writeMinuteRateLimitErrorJSONRPC(w http.ResponseWriter, reqID interface{}, 
 	writeEnvelopeJSONRPC(w, reqID, tenantID, envelope, http.StatusTooManyRequests, retrySecs)
 }
 
-// renderPerMinuteWording names Pro's higher limit only to a Free caller;
+// renderPerMinuteWording names Hosted Starter's higher limit only to a Free caller;
 // every other caller is told the limit it reached.
 func renderPerMinuteWording(tier string, limit int) string {
 	if tier == "Free" {
-		return fmt.Sprintf(wordingPerMinuteFree, limit, minuteLimitForTier("Pro"))
+		return fmt.Sprintf(wordingPerMinuteFree, limit, minuteLimitForTier(string(license.TierHostedStarter)))
 	}
 	return fmt.Sprintf(wordingPerMinute, limit)
 }

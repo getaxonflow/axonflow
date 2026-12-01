@@ -454,12 +454,25 @@ const (
 	// Enterprise risk-scoring identities. Independent payment_exception and
 	// support_refund module identities add two more families. The /health wire
 	// and its gap count do not move.
-	pinnedCapabilities        = 92
-	pinnedFamilies            = 23
+	// #4706 adds compliance.kr_ai_governance (an existing family; /health
+	// gaps do not move: the entry states a health_absent_reason).
+	// #4708 adds prepaid_payment_risk.policy_pack as its own family: its own
+	// capability, granted by no fincrime, payment_exception or support_refund
+	// entitlement. Capabilities and families each rise by one; /health gaps do
+	// not move (the entry states a health_absent_reason).
+	// #4766 adds governance.mcp_connector, the Enterprise-only /mcp route, in
+	// the existing governance family: capabilities rise by one, families stay,
+	// /health gaps do not move (the entry states a health_absent_reason).
+	// #4707 adds voice_risk_signal.policy_pack as its own family: its own
+	// capability, granted by no other pack's entitlement. Capabilities and
+	// families each rise by one; /health gaps do not move (the entry states a
+	// health_absent_reason).
+	pinnedCapabilities        = 98
+	pinnedFamilies            = 25
 	pinnedMatrixDisagreements = 16
 	pinnedHealthGaps          = 9
 	pinnedEditionBlindAdverts = 7
-	pinnedAgentHealthEntries  = 32
+	pinnedAgentHealthEntries  = 33
 	pinnedOrchHealthEntries   = 17
 	// Round 8 moved this from 1 to 8, in the direction that costs coverage
 	// rather than invents it. Inverting the receiver default means a package

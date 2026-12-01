@@ -229,8 +229,8 @@ func TestListDecisions_CommunityCapHit429(t *testing.T) {
 	if env.Limit != 5 {
 		t.Errorf("envelope.limit: got %d, want 5 (Community max page)", env.Limit)
 	}
-	if env.Upgrade.Tier != "Pro" {
-		t.Errorf("envelope.upgrade.tier: got %q, want Pro", env.Upgrade.Tier)
+	if env.Upgrade.Tier != "HostedStarter" {
+		t.Errorf("envelope.upgrade.tier: got %q, want HostedStarter", env.Upgrade.Tier)
 	}
 	if env.Upgrade.CompareURL != v11UpgradeCompareURL {
 		t.Errorf("envelope.upgrade.compare_url drift: got %q", env.Upgrade.CompareURL)
@@ -517,18 +517,47 @@ func TestTruncateContextMap(t *testing.T) {
 // only exist under the enterprise build).
 // =============================================================================
 
-func TestResolveDecisionListTier_UnknownHeaderFallsBack(t *testing.T) {
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/decisions", nil)
-	// A self-hosted tier name in this header would be a bug — we ignore
-	// it and fall back to the deployment-wide tier checker (Community
-	// when tierChecker is unset in tests).
-	r.Header.Set("X-Axonflow-Effective-Tier", "Bogus")
-
-	tier, _ := resolveDecisionListTier(r)
-	// The community-tier fallback applies when tierChecker is nil (the
-	// default in this test binary).
-	if tier != license.TierCommunity {
-		t.Errorf("tier: got %q, want Community fallback", tier)
+// TestResolveDecisionListTier_HeaderValues pins the effective-tier header's
+// read (#4821 PR-2). The header names a Hosted caller, so:
+//   - both spellings of the paid rung, "Pro" (what the agent still sends in
+//     the expand phase) and "HostedStarter", resolve to Hosted Starter;
+//   - "Free" resolves to Free;
+//   - ANY OTHER VALUE resolves to Free. Before #4821 it fell to the
+//     deployment-wide tier, which on the Hosted fleet is Enterprise: the most
+//     generous caps for a claim the agent cannot have meant.
+//
+// An absent header is a self-hosted caller and still reads the deployment
+// tier (Community when tierChecker is unset in this test binary).
+func TestResolveDecisionListTier_HeaderValues(t *testing.T) {
+	cases := []struct {
+		header string
+		want   license.Tier
+	}{
+		{"Pro", license.TierHostedStarter},
+		{"HostedStarter", license.TierHostedStarter},
+		{" HostedStarter ", license.TierHostedStarter},
+		{"Free", license.TierFree},
+		{"Bogus", license.TierFree},
+		{"Premium", license.TierFree},
+		{"Enterprise", license.TierFree},
+		{"Plus", license.TierFree},
+		{"hostedstarter", license.TierFree},
+		{"", license.TierCommunity},
+	}
+	for _, tc := range cases {
+		t.Run("header="+tc.header, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, "/api/v1/decisions", nil)
+			if tc.header != "" {
+				r.Header.Set("X-Axonflow-Effective-Tier", tc.header)
+			}
+			tier, limits := resolveDecisionListTier(r)
+			if tier != tc.want {
+				t.Fatalf("tier: got %q, want %q", tier, tc.want)
+			}
+			if want := license.GetTierLimits(tc.want); limits != want {
+				t.Fatalf("limits for %q are not %q's", tc.header, tc.want)
+			}
+		})
 	}
 }
 

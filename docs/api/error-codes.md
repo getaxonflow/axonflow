@@ -224,6 +224,21 @@ curl -H "Authorization: Basic $(echo -n 'your_client_id:your_client_secret' | ba
 
 **Solution:** Request connector access from administrator.
 
+---
+
+### Hosted Route Not Available (Customer Portal)
+
+```json
+{
+  "error": "This route is not available through the Hosted portal; send it to the AxonFlow agent, where it is metered",
+  "code": "hosted_route_not_available"
+}
+```
+
+**Cause:** On Hosted (Community SaaS), the Customer Portal's `/api/v1/*` proxy forwards a session's request straight to the orchestrator, past the Agent's Hosted meter. It therefore refuses the routes the Agent meters (#4835): today `POST /api/v1/plan` (plan generation, which calls the model) and `POST /api/v1/workflows/{id}/steps/{step_id}/gate` (the WCP step gate, a metered policy evaluation). Self-hosted and Enterprise portals forward them as before.
+
+**Solution:** Send the request to the Agent with your Hosted credential, where it is metered as a governed event.
+
 ## Validation Errors (400)
 
 ### Invalid Request Body
@@ -384,6 +399,63 @@ X-RateLimit-Reset: 1705312200
 | Pre-check | 5000/min |
 | Bulk ops | 10/min |
 | MCP | 500/min |
+
+## Hosted Event ID Errors (409)
+
+Hosted (Community SaaS with the paid gate) meters each governed request under
+its event ID (`X-Axonflow-Event-ID`, else `X-Request-ID`).
+
+```json
+{
+  "error": "hosted_event_already_processed",
+  "message": "This event ID was already processed; send a new event ID to make a new request. AxonFlow does not store responses, so a processed event is not run or answered again."
+}
+```
+
+| `error` | Cause | Solution |
+|---------|-------|----------|
+| `hosted_event_already_processed` | The event ID was already processed on a route that performs governed work (#4809, #4835): `/api/request` and `POST /v1/chat/completions` (a model call); `/mcp/resources/query` and `/mcp/tools/execute` (a connector action); and the orchestrator routes the Agent forwards that run the tenant's request, plan or workflow: `POST /api/v1/process`, `POST /api/v1/plan`, `POST /api/v1/plan/execute`, `POST /api/v1/plan/{id}/resume`, `POST /api/v1/workflows/execute` and `POST /api/v1/llm-providers/{name}/test`. AxonFlow stores no responses, so the event is not run or answered again. On a forwarded orchestrator route and on `/v1/chat/completions`, a request that never reached its upstream (the connection failed) is not counted, and its retry is a new request. On `/mcp/resources/query` and `/mcp/tools/execute` the event is counted once the connector is called, whatever the call's outcome. | Send a new event ID; it is metered as a new event. |
+| `hosted_event_id_conflict` | The event ID was already used for a different request. | Use a new event ID for each distinct request. |
+| `hosted_event_id_unverifiable` | The event ID was recorded under a meter key that is no longer configured, or before the keyed fingerprint, so it cannot be checked as a retry. | Send a new event ID. |
+
+A replay of the same request on a policy-evaluation route (pre-check, decide,
+check-input, check-output, the MCP check tools, and since #4835 the policy
+tests `POST /api/policies/test`, `/api/v1/static-policies/test` and
+`/api/v1/system-policies/test`, the orchestrator's policy simulation, impact
+report and conflict analysis, the orchestrator's policy tests
+`POST /api/v1/policies/test`, `/api/v1/policies/{id}/test`,
+`/api/v1/dynamic-policies/{id}/test` and `/api/v1/tenant-policies/{id}/test`,
+the WCP step gate and the WCP checkpoint
+resumes) is answered again as an idempotent retry that adds no usage. It is refused while the minute's window of
+new events is full and once the month's allowance is used up; a replay is not
+itself counted in that window and is bounded by the per-credential request
+limit every call passes. A replay of an earlier month's event is a new event of
+this month.
+
+### AuthZEN batches (`POST /api/v1/access/evaluation`)
+
+AuthZEN meters one event per evaluation (#4835): a singular envelope is one
+event under the request's event ID, and a plural envelope of N entries is N
+events, entry `i` (0-based) stored under the event ID with the suffix `#<i>`
+(`op-7#0`, `op-7#1`, ...). The suffix follows the stored form of the ID (an ID
+longer than 255 bytes is stored as a keyed hash); where the suffix would take
+an ID past 255 bytes, the suffixed ID is itself stored as a keyed hash. The N
+events are reserved in one transaction, all or none, before any entry is
+evaluated:
+
+| Outcome | Response | Usage added |
+|---------|----------|-------------|
+| Every entry new, and they fit | the decision | N |
+| An exact replay of the batch | the decision, answered again | 0 |
+| A replay that adds entries | the decision | the new entries only |
+| One entry changed under its ID | 409 `hosted_event_id_conflict`, nothing evaluated | 0 |
+| One entry recorded under a retired meter key | 409 `hosted_event_id_unverifiable`, nothing evaluated | 0 |
+| The new entries pass the month's allowance | 429 `hosted_monthly_limit_reached`, nothing evaluated | 0 |
+| The new entries pass the minute's window | 429 with `Retry-After: 60`, nothing evaluated | 0 |
+| Replays only, with the allowance used up or the window full | 429, as for a single replay | 0 |
+
+A refused batch evaluates nothing and records no decision; a smaller batch that
+fits is admitted.
 
 ## Server Errors (500/503)
 
@@ -607,7 +679,7 @@ reach it.
 
 Every tier entitled to create approvals (Professional, Enterprise, Enterprise
 Plus) resolves to an unlimited pending-approval allowance, and every tier that
-declares a finite allowance (Community, Free, Pro, Premium, Evaluation) is
+declares a finite allowance (Community, Free, Hosted Starter, Evaluation) is
 refused by the licence-tier gate before it can create the first entry. The two
 sets do not overlap, so the boundary is unreachable in any configuration. If a
 future tier is both entitled and finitely capped, this is the error it would

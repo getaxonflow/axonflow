@@ -5,7 +5,6 @@ package orchestrator
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -58,11 +57,13 @@ func TestABranchlessConditionalIsNotPresentedInTheWorkflowEngine(t *testing.T) {
 }
 
 func TestConfirmModeLeavesABranchlessConditionalOutOfTheGovernedSteps(t *testing.T) {
+	// #4779: confirm mode decides its first step at the gate.
+	withMAPEngine(t, allowedStepVerdict())
 	executor := NewMAPWCPExecutor(workflow_control.NewService(workflow_control.NewMockRepository(), nil, nil), nil)
 	plan := &planning.Plan{OrgID: "org_1", TenantID: "tenant_1", PlanID: "confirm-branchless", Domain: "test", Query: "q"}
 	workflow := &Workflow{Spec: WorkflowSpec{Steps: []WorkflowStep{branchlessConditional(), {Name: "draft", Type: "llm-call"}}}}
 
-	result, err := executor.ExecuteWithConfirm(context.Background(), plan, workflow, "t1", "o1", "u1", "c1")
+	result, err := executor.ExecuteWithConfirm(mapSubjectContext(), plan, workflow, "t1", "o1", "u1", "c1")
 
 	if err != nil {
 		t.Fatalf("confirm mode refused a plan whose only unmapped step is a branchless conditional: %v", err)
@@ -79,7 +80,7 @@ func TestStepModeLeavesABranchlessConditionalOutOfTheGovernedSteps(t *testing.T)
 		{Name: "fetch", Type: "connector-call"}, branchlessConditional(), {Name: "report", Type: "llm-call"},
 	}}}
 
-	result, err := executor.ExecuteWithStep(context.Background(), plan, workflow, "t1", "o1", "u1", "c1")
+	result, err := executor.ExecuteWithStep(mapSubjectContext(), plan, workflow, "t1", "o1", "u1", "c1")
 
 	if err != nil {
 		t.Fatalf("step mode refused a plan whose only unmapped step is a branchless conditional: %v", err)

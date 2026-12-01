@@ -483,7 +483,10 @@ func handleOpenAICompat(w http.ResponseWriter, r *http.Request) {
 
 	providerStart := time.Now()
 	httpClient := &http.Client{
-		Timeout: 120 * time.Second,
+		// #4835: marks the Hosted reservation forwarded unless the dial
+		// fails, so a provider that was never reached does not use allowance.
+		Transport: hostedForwardMarkingTransport{},
+		Timeout:   120 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

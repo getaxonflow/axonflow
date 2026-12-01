@@ -169,40 +169,16 @@ func (r *FieldRedactor) applyToRows(content interface{}, plans []RedactionPlan) 
 			// statement removal on JSON+PII content (the default case). When no
 			// statement removal occurred, afterStatements == strValue (unchanged).
 			afterStatements := newValue
-			for patternStr, patternPlans := range patternMap {
-				re, err := regexp.Compile(patternStr)
-				if err != nil {
-					continue
-				}
-
-				matches := re.FindAllStringIndex(newValue, -1)
-				if matches == nil {
-					continue
-				}
-
-				// Apply redactions from end to start to preserve indices
-				for i := len(matches) - 1; i >= 0; i-- {
-					loc := matches[i]
-					plan := patternPlans[0]
-					matchText := newValue[loc[0]:loc[1]]
-
-					// Get strategy function
-					strategy := r.getStrategy(plan.Strategy)
-					piiType := r.getPIIType(plan.Policy)
-
-					// Apply redaction
-					redactedValue := strategy(matchText, piiType)
-					newValue = newValue[:loc[0]] + redactedValue + newValue[loc[1]:]
-
-					// Record redaction
-					redacted = append(redacted, RedactedField{
-						Path:        fmt.Sprintf("rows[%d].%s", rowIdx, fieldName),
-						OriginalLen: len(matchText),
-						RedactedTo:  redactedValue,
-						PolicyID:    plan.Policy.PolicyID,
-						PIIType:     piiType,
-					})
-				}
+			var applied []maskedOccurrence
+			newValue, applied = maskOnce(newValue, r.compilePatterns(patternMap))
+			for _, m := range applied {
+				redacted = append(redacted, RedactedField{
+					Path:        fmt.Sprintf("rows[%d].%s", rowIdx, fieldName),
+					OriginalLen: m.end - m.start,
+					RedactedTo:  m.redactedTo,
+					PolicyID:    m.policyID,
+					PIIType:     m.piiType,
+				})
 			}
 
 			// If flat masking broke embedded JSON (a match hit a bare number/literal),
@@ -256,31 +232,26 @@ func (r *FieldRedactor) applyToMap(m map[string]interface{}, plans []RedactionPl
 				}
 			}
 			afterStatementsMap := newValue
-			for patternStr, patternPlans := range patternMap {
-				re, err := regexp.Compile(patternStr)
-				if err != nil {
-					continue
-				}
-
-				if re.MatchString(newValue) {
-					plan := patternPlans[0]
-					strategy := r.getStrategy(plan.Strategy)
-					piiType := r.getPIIType(plan.Policy)
-
-					originalLen := len(newValue)
-					newValue = re.ReplaceAllStringFunc(newValue, func(match string) string {
-						return strategy(match, piiType)
-					})
-
-					if newValue != v {
-						redacted = append(redacted, RedactedField{
-							Path:        fieldPath,
-							OriginalLen: originalLen,
-							RedactedTo:  newValue,
-							PolicyID:    plan.Policy.PolicyID,
-							PIIType:     piiType,
-						})
+			// One RedactedField per policy that found something in this field, as
+			// before; the field is masked once (maskOnce).
+			originalLen := len(newValue)
+			var applied []maskedOccurrence
+			newValue, applied = maskOnce(newValue, r.compilePatterns(patternMap))
+			if newValue != v {
+				reported := map[string]bool{}
+				for i := len(applied) - 1; i >= 0; i-- {
+					m := applied[i]
+					if reported[m.policyID] {
+						continue
 					}
+					reported[m.policyID] = true
+					redacted = append(redacted, RedactedField{
+						Path:        fieldPath,
+						OriginalLen: originalLen,
+						RedactedTo:  newValue,
+						PolicyID:    m.policyID,
+						PIIType:     m.piiType,
+					})
 				}
 			}
 			newValue = r.jsonSafeRemask(afterStatementsMap, newValue, patternMap)
@@ -357,37 +328,16 @@ func (r *FieldRedactor) applyToString(content interface{}, plans []RedactionPlan
 	// injection removal is preserved when the string is a JSON document + PII.
 	afterStatements := newStr
 
-	for patternStr, patternPlans := range patternMap {
-		re, err := regexp.Compile(patternStr)
-		if err != nil {
-			continue
-		}
-
-		matches := re.FindAllStringIndex(newStr, -1)
-		if matches == nil {
-			continue
-		}
-
-		// Apply redactions from end to start
-		for i := len(matches) - 1; i >= 0; i-- {
-			loc := matches[i]
-			plan := patternPlans[0]
-			matchText := newStr[loc[0]:loc[1]]
-
-			strategy := r.getStrategy(plan.Strategy)
-			piiType := r.getPIIType(plan.Policy)
-
-			redactedValue := strategy(matchText, piiType)
-			newStr = newStr[:loc[0]] + redactedValue + newStr[loc[1]:]
-
-			redacted = append(redacted, RedactedField{
-				Path:        fmt.Sprintf("string[%d:%d]", loc[0], loc[1]),
-				OriginalLen: len(matchText),
-				RedactedTo:  redactedValue,
-				PolicyID:    plan.Policy.PolicyID,
-				PIIType:     piiType,
-			})
-		}
+	var applied []maskedOccurrence
+	newStr, applied = maskOnce(newStr, r.compilePatterns(patternMap))
+	for _, m := range applied {
+		redacted = append(redacted, RedactedField{
+			Path:        fmt.Sprintf("string[%d:%d]", m.start, m.end),
+			OriginalLen: m.end - m.start,
+			RedactedTo:  m.redactedTo,
+			PolicyID:    m.policyID,
+			PIIType:     m.piiType,
+		})
 	}
 
 	newStr = r.jsonSafeRemask(afterStatements, newStr, patternMap)
@@ -589,7 +539,7 @@ func (r *FieldRedactor) redactStatementsPlain(value string, statementPlans []Red
 	var regions []region
 	for i := range statementPlans {
 		plan := statementPlans[i]
-		re, err := regexp.Compile(plan.Policy.PatternStr)
+		re, err := planPattern(&plan.Policy)
 		if err != nil {
 			continue
 		}
@@ -625,6 +575,19 @@ func (r *FieldRedactor) redactStatementsPlain(value string, statementPlans []Red
 	return value, applied
 }
 
+// planPattern is the compiled expression a plan's policy masks with: the
+// policy's own, which the loader (or the record pass, for an assignment
+// detector) compiled once, so a redaction compiles nothing per call (#4726).
+// Only a policy that carries no compiled pattern, or one whose PatternStr is
+// not the pattern it compiled (a hand-built literal), is compiled here, from
+// PatternStr, as every redaction was before.
+func planPattern(p *CompiledPolicy) (*regexp.Regexp, error) {
+	if p.Pattern != nil && p.Pattern.String() == p.PatternStr {
+		return p.Pattern, nil
+	}
+	return regexp.Compile(p.PatternStr)
+}
+
 // buildPatternMap groups plans by pattern string for efficient matching.
 func (r *FieldRedactor) buildPatternMap(plans []RedactionPlan) map[string][]RedactionPlan {
 	patternMap := make(map[string][]RedactionPlan)
@@ -649,40 +612,188 @@ func (r *FieldRedactor) buildPatternMap(plans []RedactionPlan) map[string][]Reda
 type compiledRedactPattern struct {
 	re       *regexp.Regexp
 	strategy RedactorFunc
+	kind     RedactionStrategy
 	piiType  string
+	policyID string
 }
 
+// compilePatterns is one entry per distinct pattern of the plans, IN A FIXED
+// ORDER (by pattern text): nothing a redaction produces may depend on the
+// iteration order of a Go map (#4753 round 3).
 func (r *FieldRedactor) compilePatterns(patternMap map[string][]RedactionPlan) []compiledRedactPattern {
-	out := make([]compiledRedactPattern, 0, len(patternMap))
-	for patternStr, plans := range patternMap {
-		re, err := regexp.Compile(patternStr)
-		if err != nil || len(plans) == 0 {
+	keys := make([]string, 0, len(patternMap))
+	for patternStr := range patternMap {
+		keys = append(keys, patternStr)
+	}
+	sort.Strings(keys)
+	out := make([]compiledRedactPattern, 0, len(keys))
+	for _, patternStr := range keys {
+		plans := patternMap[patternStr]
+		if len(plans) == 0 {
+			continue
+		}
+		re, err := planPattern(&plans[0].Policy)
+		if err != nil {
 			continue
 		}
 		out = append(out, compiledRedactPattern{
 			re:       re,
 			strategy: r.getStrategy(plans[0].Strategy),
+			kind:     plans[0].Strategy,
 			piiType:  r.getPIIType(plans[0].Policy),
+			policyID: plans[0].Policy.PolicyID,
 		})
 	}
 	return out
 }
 
-// maskFlat applies every compiled pattern to s end-to-start (identical span logic
-// to the inline applyTo* loops) and reports how many spans were masked. Masking
-// inside a JSON string value is itself JSON-safe (the asterisks stay in the quotes).
-func maskFlat(s string, pats []compiledRedactPattern) (string, int) {
-	out := s
-	count := 0
-	for _, p := range pats {
-		locs := p.re.FindAllStringIndex(out, -1)
-		for i := len(locs) - 1; i >= 0; i-- {
-			loc := locs[i]
-			out = out[:loc[0]] + p.strategy(out[loc[0]:loc[1]], p.piiType) + out[loc[1]:]
-			count++
+// A VALUE IS MASKED ONCE, FROM WHAT THE DETECTORS FOUND IN IT AS IT WAS
+// (#4753 round 3).
+//
+// The redactor used to apply one pattern after another, each to the text the
+// previous one had already rewritten, in the iteration order of a Go map. So
+// what was masked depended on the order: a pattern that matched part of a
+// value (four digits of a card number) and ran first rewrote it, the pattern
+// that matched the whole value then no longer matched, and the rest stayed
+// readable; an assignment masked to the end of its line removed the label a
+// second detector needed to find the next line. The same input was stored two
+// ways from one run to the next.
+//
+// maskOnce locates every occurrence of every pattern on the value AS GIVEN,
+// merges occurrences that overlap into one span (their union), and replaces
+// each span once. The output cannot depend on any order, and a character any
+// detector's occurrence covers is inside a replaced span.
+//
+// A merged span is replaced by the strongest strategy among its occurrences'
+// (one that keeps no character of the value - remove, hash, tokenize, any
+// custom one - over mask, over partial), and among equals the occurrence that
+// starts first, then the longest, then the lowest policy id. Where that
+// strategy keeps the span's length (mask, partial), every byte that any one
+// of the span's occurrences hides under its own strategy is hidden as well
+// (mergedReplacement). So a merged span never shows a character that one of
+// its occurrences alone would have hidden.
+//
+// It returns the masked value and one maskedOccurrence per occurrence found,
+// from the end of the value to its start (the order the per-pattern loop
+// reported a single pattern's occurrences in), each with the replacement of
+// the span it fell in.
+
+// maskedOccurrence is one occurrence of one pattern in the value as given.
+type maskedOccurrence struct {
+	start, end int
+	redactedTo string
+	policyID   string
+	piiType    string
+	pattern    int
+}
+
+// redactionStrength orders the strategies by how little of a value they keep.
+func redactionStrength(kind RedactionStrategy) int {
+	switch kind {
+	case StrategyPartial:
+		return 0
+	case StrategyMask, "":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func maskOnce(value string, pats []compiledRedactPattern) (string, []maskedOccurrence) {
+	var found []maskedOccurrence
+	for i, p := range pats {
+		for _, loc := range p.re.FindAllStringIndex(value, -1) {
+			if loc[1] == loc[0] {
+				continue
+			}
+			found = append(found, maskedOccurrence{start: loc[0], end: loc[1], policyID: p.policyID, piiType: p.piiType, pattern: i})
 		}
 	}
-	return out, count
+	if len(found) == 0 {
+		return value, nil
+	}
+	sort.SliceStable(found, func(i, j int) bool {
+		a, b := found[i], found[j]
+		switch {
+		case a.start != b.start:
+			return a.start < b.start
+		case a.end != b.end:
+			return a.end > b.end
+		case a.policyID != b.policyID:
+			return a.policyID < b.policyID
+		}
+		return a.pattern < b.pattern
+	})
+	var out strings.Builder
+	last := 0
+	for i := 0; i < len(found); {
+		start, end, lead := found[i].start, found[i].end, i
+		j := i + 1
+		for ; j < len(found) && found[j].start < end; j++ {
+			if found[j].end > end {
+				end = found[j].end
+			}
+			if redactionStrength(pats[found[j].pattern].kind) > redactionStrength(pats[found[lead].pattern].kind) {
+				lead = j
+			}
+		}
+		replacement := mergedReplacement(value, start, end, found[i:j], found[lead], pats)
+		out.WriteString(value[last:start])
+		out.WriteString(replacement)
+		last = end
+		for k := i; k < j; k++ {
+			found[k].redactedTo = replacement
+		}
+		i = j
+	}
+	out.WriteString(value[last:])
+	// Reported from the end of the value to its start.
+	for l, r := 0, len(found)-1; l < r; l, r = l+1, r-1 {
+		found[l], found[r] = found[r], found[l]
+	}
+	return out.String(), found
+}
+
+// mergedReplacement is the replacement of the merged span value[start:end],
+// whose occurrences are occs and whose strategy is lead's.
+//
+// One occurrence: its strategy's output, exactly as the per-pattern loop gave
+// it. Several: the lead's output over the whole span; where that output has
+// the span's length (mask and partial; a strategy that keeps nothing of the
+// value is used as it is, whatever its length), every byte that ANY occurrence's own
+// strategy hides when applied to that occurrence alone is hidden too
+// (master R3 round 3). The merged output therefore never shows a byte a single
+// occurrence hides: a four-digit detector that masks a card's first group
+// whole hides the first digit the card's mask alone would keep. An occurrence
+// whose own output changes its length hides every byte of it.
+func mergedReplacement(value string, start, end int, occs []maskedOccurrence, lead maskedOccurrence, pats []compiledRedactPattern) string {
+	p := pats[lead.pattern]
+	replacement := p.strategy(value[start:end], p.piiType)
+	if len(occs) == 1 || redactionStrength(p.kind) >= 2 || len(replacement) != end-start {
+		return replacement
+	}
+	out := []byte(replacement)
+	for _, o := range occs {
+		op := pats[o.pattern]
+		orig := value[o.start:o.end]
+		alone := op.strategy(orig, op.piiType)
+		for k := 0; k < len(orig); k++ {
+			if len(alone) != len(orig) || alone[k] != orig[k] {
+				if at := o.start - start + k; out[at] == value[start+at] {
+					out[at] = '*'
+				}
+			}
+		}
+	}
+	return string(out)
+}
+
+// maskFlat masks s once (maskOnce) and reports how many occurrences were
+// masked. Masking inside a JSON string value is itself JSON-safe (the asterisks
+// stay in the quotes).
+func maskFlat(s string, pats []compiledRedactPattern) (string, int) {
+	out, applied := maskOnce(s, pats)
+	return out, len(applied)
 }
 
 // maskJSONNode walks a decoded JSON value, masking string leaves in place (JSON-safe)

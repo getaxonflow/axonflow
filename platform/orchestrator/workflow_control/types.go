@@ -305,6 +305,20 @@ type StepGateRequest struct {
 	// GateOverride bypasses the policy evaluator and forces a specific decision.
 	// Used by MAP confirm/step modes to enforce require_approval regardless of policies.
 	GateOverride *GateDecision `json:"-"`
+	// GateEvaluator, when set, decides this one gate in place of the service's
+	// policy evaluator. Used by MAP confirm/step modes (#4779): the multi-agent
+	// plane decides the held step itself, and a challenge holds it with the
+	// requirement's own approval row. It runs exactly where the service's
+	// evaluator runs, after the hold and pending refusals, so a refused gate
+	// writes no approval. Never client-suppliable (json:"-"), and never set
+	// together with GateOverride.
+	GateEvaluator PolicyEvaluator `json:"-"`
+	// Requester is the party a hold this gate writes is raised for: a
+	// VERIFIED email (the agent's validated token or the portal's session),
+	// else the calling credential's id - never a raw X-User-Email, which a
+	// caller could set to name someone else and lock them out of reviewing
+	// (#4816 R3). Set by the handler; never client-suppliable (json:"-").
+	Requester string `json:"-"`
 	// Email is the trust-gated caller identity (X-User-Email) used ONLY to
 	// resolve ADR-060 (#2989 P3b) governance segments for policy enforcement
 	// (#3281). Never client-suppliable - json:"-" keeps it off the wire the

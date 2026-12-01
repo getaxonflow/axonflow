@@ -25,7 +25,7 @@ package license
 // the platform tests never saw. One declaration, byte-identical across the
 // pair and guarded, cannot drift.
 //
-// The SaaS Plugin tables (FreeLimits, ProLimits, PremiumLimits) are NOT here:
+// The Hosted tables (FreeLimits, HostedStarterLimits) are NOT here:
 // they exist only in the enterprise build and remain in tier_support.go, where
 // #3823 still tracks their fork.
 //

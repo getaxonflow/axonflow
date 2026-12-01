@@ -79,8 +79,19 @@ relevance_exemption = _gen.relevance_exemption
 # The measured counts, asserted exactly and moved in the same PR as any change
 # to the population (2026-09-23, #4169): 20 workflows on main or a schedule plus
 # 78 that run on a release tag; the mirror carries 5 of them, build-community.yml
-# (exempt) among them.
-SELECTED_ENTERPRISE = 99
+# (exempt) among them. 99 -> 100 with model-route-redaction-e2e.yml (#4710,
+# #4718), which runs on a release tag and reports a red run; 100 -> 101 with
+# onboarding-defaults-e2e.yml (#4716, #4717), the same shape; 101 -> 102 with
+# approval-records-e2e.yml (#4711, #4730), the same shape; 102 -> 103 with
+# prepaid-payment-risk-e2e.yml (#4708), the same shape again; 103 -> 104 with
+# mcp-session-credential-e2e.yml (#4770), the same shape; 104 -> 105 with
+# step-gate-reviewer-e2e.yml (#4724), the same shape; 105 -> 106 with
+# connector-oauth-e2e.yml (#4766), the same shape; 106 -> 107 with
+# voice-risk-signal-e2e.yml (#4707), the same shape; 107 -> 108 with
+# portal-shared-limits-e2e.yml (#4820), the same shape; 108 -> 109 with
+# hosted-event-replay-e2e.yml (#4809), the same shape; 109 -> 110 with
+# plugin-licence-retired-e2e.yml (#4821), the same shape.
+SELECTED_ENTERPRISE = 110
 SELECTED_MIRROR = 5
 SYNC_WORKFLOW = os.path.join(ROOT, ".github/workflows/sync-community-repo.yml")
 ON_ENTERPRISE = os.path.isfile(SYNC_WORKFLOW)

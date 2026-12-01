@@ -136,9 +136,11 @@ func TestTheLoaderAndTheEvaluatorResolveTheSameValidator(t *testing.T) {
 
 	compared := 0
 	for _, row := range census {
-		cp := &CompiledPolicy{PolicyID: row.PolicyID, Category: PolicyCategory(row.Category), Enabled: true}
+		// As the rows are loaded: shipped, so tenant 'global', with the tier the
+		// census records (a shipped row's tier can read 'tenant', #4775).
+		cp := &CompiledPolicy{PolicyID: row.PolicyID, Category: PolicyCategory(row.Category), Enabled: true, Tier: row.Tier, TenantID: globalTenantSentinel}
 		fromEvaluator := evaluator.getValidator(cp)
-		fromLoader := loader.getValidatorForPolicy(row.PolicyID, PolicyCategory(row.Category))
+		fromLoader := loader.getValidatorForRow(row.PolicyID, PolicyCategory(row.Category), row.Tier, globalTenantSentinel)
 		compared++
 		if (fromEvaluator == nil) != (fromLoader == nil) {
 			t.Errorf("%s: the evaluator resolves %v and the loader resolves %v; a row gated on one path and bare on the other is a control that depends on which handler asked",

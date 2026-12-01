@@ -85,8 +85,17 @@ func enfProxySetup(t *testing.T) {
 // by the organization's licence, with the user token given ("" for none).
 func enfProxy(t *testing.T, org, userToken, query string) enfResponse {
 	t.Helper()
+	return enfProxyRequest(t, org, userToken, ClientRequest{RequestType: "chat", Query: query})
+}
+
+// enfProxyRequest is enfProxy with the request's type and context the caller's:
+// an in-line redaction applies only to a prompt request type (#4718 R3 M3), and
+// a forwarded context member is masked with the prompt (M2).
+func enfProxyRequest(t *testing.T, org, userToken string, in ClientRequest) enfResponse {
+	t.Helper()
 	clientID := enfProxyClientFor(org)
-	body, err := json.Marshal(ClientRequest{ClientID: clientID, RequestType: "sql", Query: query, UserToken: userToken})
+	in.ClientID, in.UserToken = clientID, userToken
+	body, err := json.Marshal(in)
 	if err != nil {
 		t.Fatal(err)
 	}

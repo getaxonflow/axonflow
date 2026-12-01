@@ -188,6 +188,11 @@ func declaredDigestReaders() []digestReader {
 			"checkoutbinding.Digest is a PACKAGE FUNCTION over the tenant, checkout-attempt and Stripe Session identifiers; tenant deletion recomputes that binding before recording an expired Session in its erasure audit, and no pdp.Bundle field is read", 2, false},
 		{"platform/agent/billing/webhook.go", "erasedCheckoutExpiryMatches", "checkoutbinding", classNotABundle,
 			"checkoutbinding.Digest is the same PACKAGE FUNCTION over the tenant, checkout-attempt and Stripe Session identifiers; the delayed expiry path recomputes it to match the erasure receipt, and no pdp.Bundle field is read", 0, true},
+		// #4766 PR-5c: the connector pack page reads the owner's grant row.
+		{"platform/agent/hosted_connector_pack_billing_enterprise.go", "tenantPackRows", "g", classNotABundle,
+			"g is a connectorPackGrantRow; Digest is the pack document digest the owner's grant pinned (hosted_connector_pack_grants.pack_digest), scanned from the row, never a pdp.Bundle field", 0, true},
+		{"platform/agent/hosted_connector_pack_billing_enterprise.go", "list", "grant", classNotABundle,
+			"grant is a connectorPackGrantRow; its Digest is compared with the loaded pack's contract.ExactDigest to report whether the owner's consent is current, as admission does; no pdp.Bundle field is read", 0, true},
 		{"platform/agent/capabilityplane/plane.go", "validate", "p", classNotABundle,
 			"p is a capabilityplane Proposal; its Digest names the proposed outcome evidence and is syntax-validated here, never used as a pdp.Bundle digest", 0, true},
 		{"ee/platform/actiongateway/authority.go", "Admit", "declaration", classNotABundle,
@@ -259,6 +264,43 @@ func declaredDigestReaders() []digestReader {
 		// here in future is UNDECLARED.
 		{"platform/agent/decision_enforcing_seam.go", "decideRequestPass", "installedFincrimeRegistry", classNotABundle,
 			"the trusted FinCrime registry's SHA-256 digest is computed from the registry file at boot, then recorded with covered decisions; it is not a policy bundle digest", 0, false},
+		// #4784: the kr-ai-governance pack (#4706) and its operator profile. The
+		// profile's Digest is minted by krgovernance.ParseRegistryAt from the file's
+		// bytes; PackRef.Digest is the instantiated pack's digest the evidence
+		// bundle names. Neither is a policy bundle. Every file is enterprise-tagged,
+		// so the community sync strips it.
+		{"platform/agent/krgovernance/krgovernance.go", "ParseRegistryAt", "r", classNotABundle,
+			"r is the kr-ai-governance operator profile; ParseRegistryAt computes this digest from the profile file's raw bytes, not from a policy bundle", 0, true},
+		{"platform/agent/krgovernance/evidence.go", "BuildEvidence", "pack", classNotABundle,
+			"pack is a krgovernance.PackRef (the instantiated pack's version and digest); the evidence bundle compares and names it, it is not a policy bundle", 2, true},
+		{"platform/agent/krgovernance/evidence.go", "BuildEvidence", "profile", classNotABundle,
+			"profile is the kr-ai-governance operator profile; the evidence bundle compares and records its file digest, not a policy bundle digest", 3, true},
+		{"platform/agent/kr_ai_governance_enterprise.go", "installKRAIGovernance", "profile", classNotABundle,
+			"the operator profile's file digest in the boot activation log line", 0, true},
+		{"platform/agent/kr_ai_governance_enterprise.go", "resolveKRAIGovernancePolicy", "installedKRAIGovernanceProfile", classNotABundle,
+			"the operator profile's file digest in the per-decision log line", 0, true},
+		{"platform/agent/prepaid_payment_risk_enterprise.go", "installPrepaidPaymentRisk", "profile", classNotABundle,
+			"the prepaid-payment-risk operator profile's file digest in the boot activation log line", 0, true},
+		{"platform/agent/prepaid_payment_risk_enterprise.go", "resolvePrepaidPaymentRiskPolicy", "profile", classNotABundle,
+			"profile is the prepaid-payment-risk operator profile; its file digest is recorded with the decision and logged, not a policy bundle digest", 2, true},
+		// #4784: the prepaid-payment-risk operator profile (#4762). ParseRegistryAt
+		// computes the profile file's own SHA-256 from its raw bytes and stores it
+		// on the parsed profile; it is not a policy bundle digest. The file is
+		// enterprise-tagged, so the community sync strips it.
+		{"platform/agent/prepaidrisk/prepaidrisk.go", "ParseRegistryAt", "r", classNotABundle,
+			"r is the prepaid-payment-risk operator profile; ParseRegistryAt computes this digest from the profile file's raw bytes for audit and pinning, not from a policy bundle", 0, true},
+		// The voice-risk-signal operator profile (#4707, #4796). ParseRegistryAt
+		// MINTS the profile's Digest as the SHA-256 of the file's raw bytes at
+		// boot; the field is json:"-", so no input sets it. The overlay records
+		// that digest on the decision row (profile_digest) and logs it, and the
+		// install logs it; none is an advertised digest or a policy bundle. Every
+		// file is enterprise-tagged, so the community sync strips it.
+		{"platform/agent/voicerisk/profile.go", "ParseRegistryAt", "r", classNotABundle,
+			"r is the voice-risk-signal operator profile; ParseRegistryAt computes this digest from the profile file's raw bytes for audit and pinning, not from a policy bundle", 0, true},
+		{"platform/agent/voice_risk_signal_enterprise.go", "installVoiceRiskSignal", "profile", classNotABundle,
+			"the voice-risk-signal operator profile's file digest in the boot activation log line", 0, true},
+		{"platform/agent/voice_risk_signal_enterprise.go", "applyVoiceRiskSignalOverlay", "profile", classNotABundle,
+			"profile is the voice-risk-signal operator profile; its file digest, computed by this process at boot, is recorded with the decision (profile_digest) and logged, not a policy bundle digest", 2, true},
 		{"platform/agent/fincrime/typed.go", "ParseRegistry", "r", classNotABundle,
 			"r is the trusted FinCrime registry; ParseRegistry computes this digest from the file bytes for audit and approval binding, not from a policy bundle", 0, false},
 		{"platform/shared/requirements/approval/challenge.go", "IssueChallenge", "req", classNotABundle,

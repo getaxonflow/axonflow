@@ -483,7 +483,7 @@ func auditExportHandler(w http.ResponseWriter, r *http.Request) {
 	// Apply the same tier-based retention floor as search so an export can't
 	// reach past the tenant's allowed window.
 	if auditCleanupService != nil {
-		cutoff := auditCleanupService.RetentionCutoff()
+		cutoff := auditCleanupService.RetentionCutoffFor(r.Context(), tenantID)
 		if !cutoff.IsZero() && (crit.StartTime.IsZero() || crit.StartTime.Before(cutoff)) {
 			crit.StartTime = cutoff
 		}

@@ -1,4 +1,4 @@
-# Grafana contact-point provisioning for V1 SaaS Plugin Pro alerts.
+# Grafana contact-point provisioning for AxonFlow ops alerts.
 # https://grafana.com/docs/grafana/latest/alerting/set-up/provision-alerting-resources/file-provisioning/
 #
 # Two contact points:
@@ -10,9 +10,9 @@
 # in axonflow-internal-docs/engineering/V1_PAID_TIER_OBSERVABILITY_RUNBOOK.md
 # for how to wire those for production deployment.
 #
-# Email choice rationale: the V1 SaaS Plugin Pro launch is single-operator
-# (Saurabh) per the V1 launch tracker. SMS / PagerDuty / Slack integration
-# is deferred to V2 when the team grows beyond one. Email gets through to
+# Email choice rationale: the hosted service is run by a single operator.
+# SMS / PagerDuty / Slack integration is deferred until the team grows
+# beyond one. Email gets through to
 # the correct human reliably enough for a 60s page on critical-class alerts.
 
 apiVersion: 1

@@ -19,6 +19,7 @@ import (
 
 	"axonflow/platform/agent"
 	sharedaudit "axonflow/platform/shared/audit"
+	sharedpolicy "axonflow/platform/shared/policy"
 )
 
 // auditSearchCriteria is the normalized shape SearchAuditLogs matches against.
@@ -148,6 +149,13 @@ type AuditLogger struct {
 
 // AuditEntry represents a single audit log entry
 type AuditEntry struct {
+	// record is what the Agent sent about the record of the request this entry
+	// records (OrchestratorRequest.record, #4726), copied by the request-based
+	// Log* functions; maskRefusedQueryForRecord applies it to a refused or
+	// failed entry whose query is the forwarded one. Unexported: never
+	// serialised, never settable.
+	record agentRecord
+
 	ID             string                 `json:"id"`
 	RequestID      string                 `json:"request_id"`
 	Timestamp      time.Time              `json:"timestamp"`
@@ -477,6 +485,7 @@ func (l *AuditLogger) LogSuccessfulRequest(ctx context.Context, req Orchestrator
 		stampCrossBorderTransfer(entry, req, providerInfo)
 	}
 
+	entry.record = req.record
 	l.enqueueEntry(entry)
 	return entry
 }
@@ -568,6 +577,7 @@ func (l *AuditLogger) LogBlockedResponse(ctx context.Context, req OrchestratorRe
 		stampCrossBorderTransfer(entry, req, providerInfo)
 	}
 
+	entry.record = req.record
 	l.enqueueEntry(entry)
 	return entry
 }
@@ -652,6 +662,7 @@ func (l *AuditLogger) LogBlockedMedia(ctx context.Context, req OrchestratorReque
 		CorrelationID:   correlationID,
 	}
 
+	entry.record = req.record
 	l.enqueueEntry(entry)
 	return entry
 }
@@ -692,6 +703,7 @@ func (l *AuditLogger) LogBlockedRequest(ctx context.Context, req OrchestratorReq
 	}
 	stampAnchoredDecision(entry, decided)
 
+	entry.record = req.record
 	l.enqueueEntry(entry)
 }
 
@@ -715,6 +727,7 @@ func (l *AuditLogger) LogFailedRequest(ctx context.Context, req OrchestratorRequ
 		ComplianceFlags: l.detectComplianceFlags(req, nil),
 	}
 
+	entry.record = req.record
 	l.enqueueEntry(entry)
 }
 
@@ -1258,6 +1271,18 @@ func (l *AuditLogger) IsHealthy() bool {
 
 // enqueueEntry adds an entry to the processing queue
 func (l *AuditLogger) enqueueEntry(entry *AuditEntry) {
+	// What the record keeps of an error text is bounded AFTER it is masked and
+	// cleaned, so the bound never cuts a value the cleaning has not seen whole
+	// (master R3 round 4); before, only the cleaning's own budget caps what is
+	// processed (record_error_text.go).
+	preCut := false
+	if entry != nil {
+		entry.ErrorMessage, preCut = capErrorTextForProcessing(entry.ErrorMessage)
+	}
+	maskRefusedQueryForRecord(entry)
+	if entry != nil {
+		entry.ErrorMessage = boundedStoredErrorText(entry.ErrorMessage, preCut)
+	}
 	select {
 	case l.auditQueue <- entry:
 		// Entry queued successfully
@@ -1269,6 +1294,95 @@ func (l *AuditLogger) enqueueEntry(entry *AuditEntry) {
 		}
 	}
 }
+
+// maskRefusedQueryForRecord stores a refused request's prompt masked for the
+// record (#4710), at the one point every entry this logger writes passes
+// through. A request this process refused, failed or withheld the answer to
+// was not answered with the prompt it carried, and its record must not hold
+// the identifiers in it: the agent forwards a prompt it was not asked to
+// redact as sent (posture warn or unset), so the orchestrator's refusal is the
+// only place such a prompt is refused. An allowed entry stores the query as it
+// was forwarded to the model. The query hash is recomputed only where masking
+// changed the query and the hash was of the query: a workflow, plan, tool or
+// override entry hashes its own identifiers, which stay as they were.
+//
+// A failed request's error text is masked by the same transform, because a
+// provider's error can quote the input it was sent - escaped, truncated or in
+// part. Where the mask cannot be applied, an exact echo of the prompt is
+// replaced by the stored prompt and any other error text is kept: an error
+// that does not echo the prompt is the operator's diagnosis, not the value.
+func maskRefusedQueryForRecord(entry *AuditEntry) {
+	if entry == nil || entry.PolicyDecision == sharedaudit.DecisionAllowed {
+		return
+	}
+	opts := sharedpolicy.EvalOptions{TenantID: entry.TenantID, OrgID: entry.OrgID, OrgScope: sharedpolicy.OrgScopePtr(entry.OrgID)}
+	original := entry.Query
+	// What the Agent sent applies to an entry of the forwarded query only: a
+	// struct copy of the request carrying another query (a step, a rewritten
+	// prompt) is masked by this process, as an entry with no Agent hop is.
+	agent := entry.record.appliesTo(original)
+	switch {
+	case original == "":
+	case agent.text == sharedpolicy.PromptWithheldForRecord:
+		entry.Query = agent.text
+	case agent.text != "":
+		// ONE DETECTOR SET FOR BOTH PROCESSES' RECORDS (#4726): the Agent masked
+		// this forwarded prompt for the record with its detectors, the installed
+		// packs' included, which this process does not carry. This process's own
+		// mask then runs over that text, so the record is never weaker than the
+		// one it would have computed alone; where its own mask cannot run (no
+		// engine, policies unreadable) the record is the withheld text, as it is
+		// for an entry with no Agent text.
+		entry.Query = sharedpolicy.PromptForRecord(context.Background(), agent.text, opts)
+	default:
+		entry.Query = sharedpolicy.PromptForRecord(context.Background(), original, opts)
+		if agent.omittedForSize {
+			// The Agent's text was too long for the hop, so this record is
+			// masked with this process's detectors only. Say so on the row: a
+			// value only an installed policy pack detects may be in it.
+			if entry.PolicyDetails == nil {
+				entry.PolicyDetails = map[string]interface{}{}
+			}
+			entry.PolicyDetails[recordMaskDetailKey] = recordMaskOrchestratorOnly
+			entry.PolicyDetails[recordMaskDetailKey+"_reason"] = recordMaskOverHopLimit
+		}
+	}
+	if entry.Query != original && entry.QueryHash == hashQuery(original) {
+		entry.QueryHash = hashQuery(entry.Query)
+	}
+	if entry.ErrorMessage == "" {
+		return
+	}
+	masked := original != "" && entry.Query != original
+	if masked {
+		// An exact echo of the prompt is replaced by the stored prompt.
+		entry.ErrorMessage = strings.ReplaceAll(entry.ErrorMessage, original, entry.Query)
+	}
+	// This process's detectors mask what they can find in the error text.
+	if own, err := sharedpolicy.MaskForRecord(context.Background(), entry.ErrorMessage, opts); err == nil {
+		entry.ErrorMessage = own
+	}
+	if masked {
+		// Then what they cannot find (#4726): whatever masked the stored prompt -
+		// the Agent's detectors, the installed packs' included, or this
+		// process's own - every value it masked is removed from the error text,
+		// and an error text one could still be in, in another shape than a
+		// detector matches (an SSN echoed as `123 45 6789`), is withheld
+		// (errorTextForRecord). It is gated on the stored prompt differing from
+		// the query, not on the Agent having sent a text, so an entry of the
+		// shortcut and of a route with no Agent hop is held to it as well.
+		entry.ErrorMessage = errorTextForRecord(entry.ErrorMessage, original, entry.Query)
+	}
+}
+
+// policy_details keys a row carries when the Agent masked its prompt and the
+// result was too long for the hop (sharedidentity.RecordPromptOmittedForSize):
+// the row's prompt is then masked with this process's detectors only.
+const (
+	recordMaskDetailKey        = "record_mask"
+	recordMaskOrchestratorOnly = "orchestrator_detectors_only"
+	recordMaskOverHopLimit     = "agent_record_text_over_hop_size_limit"
+)
 
 // processAuditQueue processes audit entries from the queue
 func (l *AuditLogger) processAuditQueue() {

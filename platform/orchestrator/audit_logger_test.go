@@ -1644,6 +1644,11 @@ func TestLogBlockedRequest(t *testing.T) {
 
 // TestLogFailedRequest tests logging failed requests
 func TestLogFailedRequest(t *testing.T) {
+	// With a policy engine installed, as the process runs: the prompt holds
+	// nothing a detector masks, so the error text is recorded as it is. Without
+	// one the prompt is withheld and its words are removed from the error text
+	// too (TestAnErrorEchoIsCleanedWhereverTheStoredPromptWasMasked).
+	recordTestEngine(t)
 	logger := &AuditLogger{
 		auditQueue:   make(chan *AuditEntry, 100),
 		shutdownChan: make(chan struct{}),

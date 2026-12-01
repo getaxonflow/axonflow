@@ -13,6 +13,7 @@ import (
 
 	"axonflow/platform/agent/fincrime"
 	"axonflow/platform/decision/activation"
+	"axonflow/platform/decision/contract"
 	"axonflow/platform/decision/policypack"
 	"axonflow/platform/shared/deploymode"
 	"axonflow/platform/shared/edition"
@@ -62,7 +63,50 @@ func modePolicyPacks() (string, []string, error) {
 // policyPackDir is where the Enterprise image carries the policy packs
 // (platform/agent/Dockerfile copies ee/policy-packs there). A variable so a test
 // can point the loader at the repository's copy.
-var policyPackDir = "/opt/axonflow/policy-packs"
+var policyPackDir = defaultPolicyPackDir
+
+const defaultPolicyPackDir = "/opt/axonflow/policy-packs"
+
+// EnvPolicyPackDir points the agent at another copy of the policy packs: an
+// agent built and run outside the image (a host binary) has no
+// /opt/axonflow/policy-packs, and an Enterprise build loads its module packs
+// at boot (#4828). Operator-set, read once at boot.
+//
+// IT CHANGES WHERE THE PACKS ARE READ, NEVER HOW THEY ARE VERIFIED. Every pack
+// is loaded by policypack.Load whichever directory it comes from: its committed
+// document must be exactly what its source compiles to, and the directory's
+// pack must name itself and be the pack this binary ships, source for source
+// (checkShippedPolicyPack, #4854). A PRODUCTION agent still refuses the
+// override and reads only the image's packs (#4851 R3).
+const EnvPolicyPackDir = "AXONFLOW_POLICY_PACK_DIR"
+
+// resolvePolicyPackDir applies EnvPolicyPackDir on an Enterprise build: it
+// refuses a value that is not an existing directory, refuses any directory
+// but the image's on a production agent, and logs the directory the packs are
+// read from. A Community build ignores the setting.
+func resolvePolicyPackDir() error {
+	// Only the Enterprise agent loads module packs; a Community build keeps
+	// main's behaviour, the setting unread (#4851 R3).
+	if edition.Current != edition.Enterprise {
+		return nil
+	}
+	if v := strings.TrimSpace(os.Getenv(EnvPolicyPackDir)); v != "" {
+		// A production agent reads its packs only from the image. The packs
+		// are verified for internal consistency, not against a digest the
+		// binary carries, so a coherently edited pack in another directory
+		// would load: production refuses the override instead (#4851 R3).
+		if v != defaultPolicyPackDir && isExplicitProduction(os.Getenv("ENVIRONMENT")) {
+			return fmt.Errorf("%s=%q: a production agent reads its policy packs only from the image's %s; unset %s", EnvPolicyPackDir, v, defaultPolicyPackDir, EnvPolicyPackDir)
+		}
+		info, err := os.Stat(v)
+		if err != nil || !info.IsDir() {
+			return fmt.Errorf("%s=%q is not a directory the agent can read: %v", EnvPolicyPackDir, v, err)
+		}
+		policyPackDir = v
+	}
+	log.Printf("Policy packs are read from %s", policyPackDir)
+	return nil
+}
 
 // installedPolicyPacks are the packs this process installed at boot, and
 // installedPackDetectors their detectors compiled for the shared engine. Both
@@ -85,6 +129,9 @@ var (
 // installPolicyPacks loads the installed packs and compiles their detectors, or
 // says why this process must not start.
 func installPolicyPacks() error {
+	if err := resolvePolicyPackDir(); err != nil {
+		return err
+	}
 	packs, err := loadInstalledPolicyPacks()
 	if err != nil {
 		return err
@@ -126,6 +173,18 @@ func installPolicyPacks() error {
 			return err
 		}
 	}
+	// #4706: the Korean AI governance pack's version pin and operator profile.
+	if err := installKRAIGovernance(packs); err != nil {
+		return err
+	}
+	// #4708: the prepaid payment risk pack's version pin and operator profile.
+	if err := installPrepaidPaymentRisk(packs); err != nil {
+		return err
+	}
+	// #4707: the voice risk signal overlay's version pin and operator profile.
+	if err := installVoiceRiskSignal(packs); err != nil {
+		return err
+	}
 	installedPolicyPacks, installedPackDetectors = packs, detectors
 	installedFincrimeRegistry = fincrimeRegistry
 	installedPaymentExceptionPack = paymentPack
@@ -141,6 +200,25 @@ func installPolicyPacks() error {
 // vocabulary for that alone: which realms a person can answer in is settled by
 // the identity bootstrap, which has run when the enforcer is installed.
 func instantiatePolicyPacks(packs []*policypack.Pack) ([]activation.InstalledPack, error) {
+	// #4708: the per-tenant prepaid-payment-risk pack is instantiated with the
+	// deployment's packs. The first call here is the enforcer's install
+	// (installAnchoredEnforcer), after the identity bootstrap has settled the
+	// realms, so a pack that cannot be instantiated refuses the process at
+	// boot rather than answering 503 on its first covered request. Built once
+	// and kept; a no-op when the pack is not installed.
+	if err := instantiatePrepaidPaymentRiskAtBoot(); err != nil {
+		return nil, err
+	}
+	// #4707: the voice-risk-signal overlay, the same way.
+	if err := instantiateVoiceRiskSignalAtBoot(); err != nil {
+		return nil, err
+	}
+	return instantiatePacksForDeployment(packs)
+}
+
+// instantiatePacksForDeployment is instantiatePolicyPacks' own work: the given
+// packs, instantiated for the deployment's realms.
+func instantiatePacksForDeployment(packs []*policypack.Pack) ([]activation.InstalledPack, error) {
 	if len(packs) == 0 {
 		return nil, nil
 	}
@@ -155,10 +233,15 @@ func instantiatePolicyPacks(packs []*policypack.Pack) ([]activation.InstalledPac
 	return installed, nil
 }
 
+// deploymentWidePolicyPacks are the installed packs every organization root
+// composes. The outcome-module packs, the kr-ai-governance pack (#4706) and the
+// prepaid-payment-risk pack (#4708) are resolved per request for the
+// organization and tenant that activates them (resolveOutcomeModulePolicy),
+// never composed deployment-wide; so is the voice-risk-signal overlay (#4707).
 func deploymentWidePolicyPacks(packs []*policypack.Pack) []*policypack.Pack {
 	out := make([]*policypack.Pack, 0, len(packs))
 	for _, p := range packs {
-		if p.Source.ID != "payment-exception" && p.Source.ID != "support-refund" {
+		if p.Source.ID != "payment-exception" && p.Source.ID != "support-refund" && p.Source.ID != "kr-ai-governance" && p.Source.ID != "prepaid-payment-risk" && p.Source.ID != "voice-risk-signal" {
 			out = append(out, p)
 		}
 	}
@@ -185,7 +268,46 @@ func loadPolicyPack(name string) (*policypack.Pack, error) {
 	if pack.Source.ID != name {
 		return nil, fmt.Errorf("the pack in that directory is %q, not %q", pack.Source.ID, name)
 	}
+	if err := checkShippedPolicyPack(pack); err != nil {
+		return nil, err
+	}
 	return pack, nil
+}
+
+// shippedPackPin is what the binary knows about a pack it ships: its version
+// and the digest of its source (#4854). The committed document is not pinned
+// apart: policypack.Load already requires it to be exactly what the source
+// compiles to, by this binary's compiler.
+type shippedPackPin struct {
+	Version      int
+	SourceDigest string
+}
+
+// policyPackSourceDigest is the pinned digest of a pack's decoded source:
+// independent of formatting, sensitive to every field.
+func policyPackSourceDigest(src *policypack.Source) (string, error) {
+	return contract.ExactDigest(src)
+}
+
+// checkShippedPolicyPack refuses a pack this binary does not ship, or one
+// whose source is not the shipped one, wherever it was read from: the image's
+// directory included (#4854). policypack.Load checks a pack only against
+// itself, so a pack edited coherently (source changed, document re-rendered)
+// would otherwise load.
+func checkShippedPolicyPack(pack *policypack.Pack) error {
+	pin, ok := shippedPolicyPackPins[pack.Source.ID]
+	if !ok {
+		return fmt.Errorf("the binary ships no pack %q", pack.Source.ID)
+	}
+	digest, err := policyPackSourceDigest(&pack.Source)
+	if err != nil {
+		return fmt.Errorf("pack %q: %w", pack.Source.ID, err)
+	}
+	if digest != pin.SourceDigest || pack.Source.Version != pin.Version {
+		return fmt.Errorf("pack %q is not the one this binary ships (source %s v%d, shipped %s v%d)",
+			pack.Source.ID, digest, pack.Source.Version, pin.SourceDigest, pin.Version)
+	}
+	return nil
 }
 
 // loadInstalledPolicyPacks reads EnvPolicyPacks and loads each named pack, or

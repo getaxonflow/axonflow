@@ -28,6 +28,9 @@ const (
 	paymentExceptionPolicyArtifactSHA = "245d20a13a1dc52e40d3a67202119ba2d3dabeda16b3da8314b9805e68e38de5"
 	paymentExceptionActivationFact    = "payment_exception_activation_block"
 	paymentExceptionRetryFact         = "payment_exception_retry_stepup"
+	// The one tool target the payment-exception resolver claims.
+	paymentExceptionTargetServer = "payment-ops"
+	paymentExceptionTargetTool   = "payment-ops.retry_disbursement"
 )
 
 var paymentEvidenceDigest = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -125,12 +128,12 @@ func activePaymentExceptionPolicy(ctx context.Context, db *sql.DB, orgID, tenant
 		return nil, identity, errors.New("signed payment exception module and policy identity is unavailable")
 	}
 	packs := append([]activation.InstalledPack(nil), instantiatedDeploymentPolicyPacks...)
-	packs = append(packs, *instantiatedPaymentExceptionPack)
+	packs = append(packs, hostedModuleApprovalPack(*instantiatedPaymentExceptionPack))
 	return packs, identity, nil
 }
 
 func exactPaymentRetry(orgID, tenantID, stage string, target DecisionTarget, context map[string]interface{}) (bool, bool) {
-	if stage != DecisionStageTool || target.Type != "tool" || target.Server != "payment-ops" || target.Tool != "payment-ops.retry_disbursement" {
+	if stage != DecisionStageTool || target.Type != "tool" || target.Server != paymentExceptionTargetServer || target.Tool != paymentExceptionTargetTool {
 		return false, false
 	}
 	v, ok := context["payment_exception"].(map[string]interface{})

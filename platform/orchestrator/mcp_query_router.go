@@ -74,8 +74,9 @@ func (r *MCPQueryRouter) RouteToAgent(ctx context.Context, req OrchestratorReque
 		params = make(map[string]interface{})
 	}
 
-	log.Printf("[MCPRouter] Routing query to agent - connector: %s, query: %s, user: %s",
-		logutil.Sanitize(connector), logutil.Sanitize(req.Query), logutil.Sanitize(req.User.Email))
+	// The query's LENGTH, never its text (#4710).
+	log.Printf("[MCPRouter] Routing query to agent - connector: %s, query_length: %d, user: %s",
+		logutil.Sanitize(connector), len(req.Query), logutil.Sanitize(req.User.Email))
 
 	tenantID := req.User.TenantID
 	if tenantID == "" {

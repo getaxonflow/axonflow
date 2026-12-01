@@ -281,7 +281,7 @@ func stepGateFromDecision(v anchoredenforcer.Verdict, riskScore float64, now tim
 		// states one; otherwise the queue derives it from the risk score
 		// (deriveSeverityFromResult, #4249 row 5667311128).
 		result.Severity = contract.ApprovalSeverity(dec.Obligations)
-		result.hold = &stepGateHold{decisionID: dec.DecisionID, approval: dec.Approval}
+		result.hold = newStepGateHold(dec)
 		return &workflow_control.StepGateEvaluation{
 			Decision:          workflow_control.GateDecisionRequireApproval,
 			Reason:            "Step requires human approval",
@@ -436,6 +436,20 @@ func approvalExpiredReason(decisionID string, expiresAt time.Time) string {
 type stepGateHold struct {
 	decisionID string
 	approval   *contract.ApprovalRequirement
+	// requirements are the policies whose requirement asked for the approval
+	// (the decision's matched requirement), recorded on the row as the agent's
+	// hold records them (#4724): a clause naming a pack's pool resolves only
+	// through a row whose requirements name the pack.
+	requirements []string
+}
+
+// newStepGateHold is the hold a challenge decision holds a step with.
+func newStepGateHold(dec *contract.Decision) *stepGateHold {
+	h := &stepGateHold{decisionID: dec.DecisionID, approval: dec.Approval, requirements: []string{}}
+	if m := dec.Determining.Canonical().MatchedRequirement; m != nil {
+		h.requirements = append([]string(nil), m...)
+	}
+	return h
 }
 
 // requestContext is the hold as the approval queue row records it.
@@ -451,6 +465,9 @@ func (h *stepGateHold) requestContext(plane string) map[string]interface{} {
 	out := map[string]interface{}{
 		"plane":       plane,
 		"decision_id": h.decisionID,
+	}
+	if h.requirements != nil {
+		out["requirements"] = h.requirements
 	}
 	if h.approval == nil {
 		return out

@@ -217,6 +217,16 @@ func templateArtifact(t *testing.T, w *world, ed authoring.Edition, rename func(
 func templateArtifactOf(t *testing.T, w *world, ed authoring.Edition, doc *pdp.Document) (*authoring.Artifact, authoring.Findings, error) {
 	t.Helper()
 	doc.Version = 1
+	// A policy copied under a new identifier carries that identifier on every
+	// obligation it attaches: an obligation's source is the policy that attaches
+	// it (pdp.RuleObligationSourceNotItsPolicy, #4742 R3 M1).
+	for i := range doc.Policies {
+		obs := append([]contract.Obligation(nil), doc.Policies[i].Obligations...)
+		for j := range obs {
+			obs[j].SourcePolicy = doc.Policies[i].ID
+		}
+		doc.Policies[i].Obligations = obs
+	}
 	profile, err := authoring.ProfileFor(ed)
 	if err != nil {
 		t.Fatal(err)

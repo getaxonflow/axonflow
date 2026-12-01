@@ -492,6 +492,11 @@ const (
 	RuleAssuranceUnknown       = "ASSURANCE_CLASS_UNKNOWN"
 	RuleAssuranceOnPermission  = "ASSURANCE_CLASS_ON_A_PERMISSION"
 	RuleAssuranceMismatch      = "ASSURANCE_CLASS_CONTRADICTS_THE_POLICY"
+	// RuleObligationSourceNotItsPolicy (#4742 R3 M1): an obligation's
+	// source_policy is the policy that attaches it, never a claim it makes
+	// about another. The decision trace, the audit row and the Hosted module
+	// approval scope all read it as that.
+	RuleObligationSourceNotItsPolicy = "OBLIGATION_SOURCE_NOT_ITS_POLICY"
 )
 
 // AllRules returns every authoring rejection rule this validator can emit, in
@@ -518,6 +523,7 @@ func AllRules() []string {
 		RuleIdentifierWrongKind,
 		RuleMalformedCondition,
 		RuleMalformedIdentifier,
+		RuleObligationSourceNotItsPolicy,
 		RuleOrgPolicyPiercesSystem,
 		RulePermissionEmitsDeny,
 		RulePoolNotInteractive,
@@ -692,6 +698,11 @@ func (d *Document) Validate() []ValidationError {
 		for _, o := range p.Obligations {
 			if err := o.Validate(); err != nil {
 				errs = append(errs, ValidationError{RuleMalformedCondition, p.ID, err.Error()})
+				continue
+			}
+			if o.SourcePolicy != p.ID {
+				errs = append(errs, ValidationError{RuleObligationSourceNotItsPolicy, p.ID,
+					fmt.Sprintf("the %s obligation names %q as its source_policy; an obligation's source is the policy that attaches it", o.Type, o.SourcePolicy)})
 				continue
 			}
 			if o.Type == contract.ObApprovalChallenge {

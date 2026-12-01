@@ -2,7 +2,7 @@
 
 **Last Updated:** February 2026
 
-**Platform Version:** 11.5.1 | **SDK Version:** 9.5.1
+**Platform Version:** 11.6.0 | **SDK Version:** 9.5.1
 
 Proxy Mode is the simplest way to add governance to your AI applications. AxonFlow acts as a proxy between your application and LLM providers, handling policy enforcement, PII detection, rate limiting, and audit logging automatically.
 
@@ -210,6 +210,19 @@ const response = await axonflow.protect(async () => {
 
 // Response: "The customer's email is [EMAIL REDACTED]"
 ```
+
+### 3a. In-line Redaction of the Prompt (11.6.0)
+
+Under an organization's `pii=redact` detection posture, Proxy Mode (`POST /api/request`) masks the detected values in a prompt and forwards the **masked** text to the model. Before 11.6.0 it refused that request with `unsupported_obligation`. The response says what was masked:
+
+```json
+{ "success": true, "redacted": true, "redacted_fields": ["query", "context.system_prompt"] }
+```
+
+- This applies to prompt request types: `chat`, `llm_chat`, `completion`, `multi-agent-plan` and `generate-plan`.
+- Every other request type (`sql`, `mcp-query`, `execute-plan` and the rest) runs or looks up its text exactly as sent, so masking a value would change the result. Such a request is still refused. The refusal's reason names `POST /api/v1/mcp/check-input` as the route that performs the redaction.
+- The audit record stores the masked prompt, never the raw one.
+- A client can discover the behaviour as `proxy_inline_redaction` in the agent's `/health` capabilities.
 
 ### 4. Rate Limiting
 

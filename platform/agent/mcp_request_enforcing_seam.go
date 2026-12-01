@@ -204,7 +204,16 @@ func maskMCPStatement(ctx context.Context, enforced requestPassEnforcement, stat
 	for _, text := range texts {
 		contents = append(contents, text)
 	}
-	results, err := engine.RedactDecidedBatch(ctx, contents, sharedpolicy.PhaseRequest, opts, ids)
+	// Every detector the decision matched in a value category masks what is
+	// handed back too, with the obligation's, in one mask (#4759): the caller
+	// forwards redacted_statement, so a credential matched under its stored
+	// action is never handed back beside `redacted: true`.
+	results, err := engine.RedactDecidedBatchWithMatched(ctx, contents, sharedpolicy.PhaseRequest, opts, ids, observation.MatchedDetectors())
+	if errors.Is(err, sharedpolicy.ErrValueCannotBeMasked) {
+		// A matched value this pass cannot mask whole is refused, never handed
+		// back, and never answered as an outage a client might fail open on.
+		return statement, nil, false, undischargeableRedaction(enforced.decision, "a value a matched detector found cannot be masked whole ("+err.Error()+")"), nil
+	}
 	if err != nil {
 		return statement, nil, false, "", err
 	}
@@ -224,10 +233,35 @@ func maskMCPStatement(ctx context.Context, enforced requestPassEnforcement, stat
 	if err != nil {
 		return statement, nil, false, "", err
 	}
+	if alsoMasked, requiredMasked := maskedBy(results, ids); alsoMasked && !requiredMasked {
+		// What was masked is only what a matched detector outside the
+		// obligation found: the obligation's own detectors masked nothing, which
+		// is the refusal below, as before #4759.
+		didMask, params = false, nil
+	}
 	if refusal := redactionOutcome(enforced.decision, didMask, params); refusal != "" {
 		return statement, nil, false, refusal, nil
 	}
 	return out, params, true, "", nil
+}
+
+// maskedBy reports, over a discharge's results, whether a detector outside
+// required masked something (also) and whether one of required did.
+func maskedBy(results []*sharedpolicy.ResponseResult, required []string) (also, req bool) {
+	want := make(map[string]bool, len(required))
+	for _, id := range required {
+		want[id] = true
+	}
+	for _, r := range results {
+		for _, f := range r.RedactedFields {
+			if want[f.PolicyID] {
+				req = true
+			} else {
+				also = true
+			}
+		}
+	}
+	return also, req
 }
 
 // redactionOutcome decides what a permit's redaction of the request means for
@@ -381,12 +415,22 @@ func maskIndonesiaBeforeTheRequestPass(ctx context.Context, orgID, tenantID, dec
 // route's satellite entry and its canonical audit row (emit) and is encoded
 // with the pass's engine, subject type and policy bundle. A request the engine
 // could not decide is 503 and decides nothing (PRD v11 §1.7).
-func refuseMCPConnectorRequest(ctx context.Context, w http.ResponseWriter, enforced requestPassEnforcement, pending *pendingApproval,
+func refuseMCPConnectorRequest(ctx context.Context, w http.ResponseWriter, enforced requestPassEnforcement, held approvalHoldResult, route string,
 	auditEntry *MCPQueryAuditEntry, startTime time.Time,
 	emit func(verdict string, policyIDs, reasons, redactedFields []string, policyNames map[string]string)) bool {
 	seam := mcpRequestSeamFrom(ctx)
+	// #4714: every final verdict of this route is a signed chain record.
+	chain := func(verdict string, reasons []string) {
+		chainMCPRequestVerdict(ctx, mcpChainVerdict{
+			orgID: auditEntry.OrgID, tenantID: auditEntry.TenantID, clientID: auditEntry.ClientID,
+			decisionID: auditEntry.DecisionID, route: route,
+			verdict: verdict, reasons: reasons, enforced: enforced, held: held,
+			latencyMs: time.Since(startTime).Milliseconds(),
+		})
+	}
 	if enforced.unavailable != "" {
 		recordAnchoredEnforcement(mcpRequestSeamScope, enforced.engine, anchoredenforcer.VerdictUnavailable, enforced.unavailable)
+		chain(chainVerdictError, []string{enforced.unavailable})
 		emit(mcpVerdictError, []string{"decision_enforcement_unavailable"}, []string{enforced.unavailable}, nil, nil)
 		sendMCPPassRefusal(w, seam, http.StatusServiceUnavailable, enforceCauseMessages[enforced.unavailable])
 		return true
@@ -394,20 +438,24 @@ func refuseMCPConnectorRequest(ctx context.Context, w http.ResponseWriter, enfor
 	result, reason := enforced.staticPolicyResult(mcpRequestSeamScope)
 	if !result.Blocked {
 		recordAnchoredEnforcement(mcpRequestSeamScope, enforced.engine, VerdictAllow, reason)
+		chain(VerdictAllow, []string{reason})
 		return false
 	}
 	// The projection may refuse a permit, so the record says why the request
 	// was refused, not what the engine's reason for the permit was.
 	seam.recordRequestPass(enforced, reason)
 	recordAnchoredEnforcement(mcpRequestSeamScope, enforced.engine, VerdictDeny, reason)
+	chain(VerdictDeny, []string{result.Reason})
 	auditEntry.RequestBlocked = true
 	auditEntry.RequestBlockReason = result.Reason
 	auditEntry.DurationMs = time.Since(startTime).Milliseconds()
 	logMCPQueryAudit(*auditEntry)
-	emit(mcpVerdictBlocked, result.TriggeredPolicies, []string{result.Reason}, nil, policyIdentityNames(enforced.policyIdentities))
+	// #4711: a call held for a person's approval is recorded as a hold
+	// (needs_approval), never as the refusal nobody can release.
+	emit(mcpRefusalAuditVerdict(held), result.TriggeredPolicies, []string{result.Reason}, nil, policyIdentityNames(enforced.policyIdentities))
 	// A call held for a person's approval (#4370) is refused the same way,
 	// and the envelope names the pending approval the retry spends.
-	sendMCPPassRefusalWith(w, seam, http.StatusForbidden, "Request blocked: "+result.Reason, pending)
+	sendMCPPassRefusalWith(w, seam, http.StatusForbidden, "Request blocked: "+result.Reason, held.pending)
 	return true
 }
 

@@ -144,31 +144,6 @@ func TestHostingMode(t *testing.T) {
 	}
 }
 
-func TestIsSaaSPluginPathAud(t *testing.T) {
-	cases := []struct {
-		aud  string
-		want bool
-	}{
-		{AudSaaSPlugin, true},          // canonical
-		{AudSaaSFull, true},            // full-scope SaaS
-		{AudLegacyPluginClaim, true},   // backward-compat
-		{AudSaaSSDK, false},            // wrong scope on this path
-		{AudSelfHostedFull, false},     // wrong quadrant — must reject
-		{AudSelfHostedPlugin, false},   // wrong quadrant
-		{AudSelfHostedSDK, false},      // wrong quadrant
-		{"", false},                    // missing aud — reject on this path
-		{"garbage", false},             // unknown — reject
-		{"axonflow.saas.http", false},  // future quadrant not yet enabled — fail closed
-	}
-	for _, tc := range cases {
-		t.Run(tc.aud+"="+boolStr(tc.want), func(t *testing.T) {
-			if got := IsSaaSPluginPathAud(tc.aud); got != tc.want {
-				t.Errorf("IsSaaSPluginPathAud(%q) = %t, want %t", tc.aud, got, tc.want)
-			}
-		})
-	}
-}
-
 func boolStr(b bool) string {
 	if b {
 		return "accept"

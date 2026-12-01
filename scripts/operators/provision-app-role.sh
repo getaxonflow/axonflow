@@ -375,7 +375,9 @@ printf "\n"
 # ---------------------------------------------------------------------------
 printf "%b%b[3/5] ALTER ROLE WITH PASSWORD%b\n" "$BOLD" "$BLUE" "$NC"
 
-TMPSQL=$(mktemp /tmp/v9-provision-app-role.XXXXXX.sql)
+# BSD mktemp (macOS) randomises only TRAILING X's: a ".sql" suffix made this a
+# fixed name, and two concurrent provisions failed "File exists" (#4789).
+TMPSQL=$(mktemp "${TMPDIR:-/tmp}/v9-provision-app-role.XXXXXX")
 chmod 600 "$TMPSQL"
 
 # Build the SQL — single transaction so partial failures don't half-apply.

@@ -148,6 +148,7 @@ var (
 	complianceCategories = []string{
 		"compliance-gdpr", "compliance-hipaa", "compliance-rbi", "compliance-sebi", "compliance-euaiact",
 		"compliance-masfeat", "compliance-glba", "compliance-fairlending", "compliance-bsa-aml", "compliance-nydfs",
+		"compliance-kr-ai", "compliance-prepaid-risk", "compliance-voice-risk",
 	}
 	// sharedpolicy.AllTextPIICategories() - an explicit LIST, which is not the
 	// PII family: a pii category added to the database and not to that function

@@ -16,6 +16,8 @@ import (
 // a policy was dropped, or FORCE RLS was relaxed on any table in this set.
 var hostedCustomerDataTables = []string{
 	"hosted_subscriptions", "hosted_governance_events", "hosted_checkout_attempts",
+	"hosted_connector_trials", "hosted_connector_pack_addons", "hosted_connector_pack_grants",
+	"hosted_connector_pack_usage",
 	"audit_logs", "admin_audit_log", "llm_call_audits",
 	"plans", "plan_versions", "workflows", "workflow_steps", "workflow_checkpoints",
 	"evidence_exports", "plugin_user_licenses", "community_saas_daily_usage",
@@ -51,11 +53,17 @@ var hostedCustomerDataTables = []string{
 	// Legacy child tables carry no direct customer key. Keep them explicit so
 	// dropping their last policy cannot make them disappear from the census.
 	"customer_agent_versions", "mas_kill_switch_history", "scim_group_members",
+	// #4728: the approver directory and pack-pool bindings the reviewer gate
+	// reads (community-saas/209). Required: without them every Hosted pack
+	// hold admits no reviewer, and a dropped policy would expose one
+	// organization's approvers to another.
+	"scim_users", "scim_groups", "policy_pack_pool_bindings",
 }
 
 // These child tables belong to migration sets that community-saas does not
-// install on a clean database: customer_agent_versions and scim_group_members
-// are Enterprise, while mas_kill_switch_history is banking. Older Hosted
+// install on a clean database: customer_agent_versions is Enterprise, and
+// mas_kill_switch_history is banking. (scim_group_members was one until
+// community-saas/209 installed it on every Hosted database, #4728.) Older Hosted
 // databases can still contain them from the pre-selector migration era. Their
 // absence is therefore valid on a clean Hosted schema, but when present they
 // stay in hostedCustomerDataTables so the explicit check still catches a
@@ -64,7 +72,6 @@ var hostedCustomerDataTables = []string{
 var hostedOptionalLegacyCustomerDataTables = map[string]struct{}{
 	"customer_agent_versions": {},
 	"mas_kill_switch_history": {},
-	"scim_group_members":      {},
 }
 
 func verifyHostedCustomerDataRLS(ctx context.Context, db *sql.DB) error {

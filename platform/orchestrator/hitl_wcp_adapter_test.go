@@ -25,6 +25,7 @@ import (
 	"axonflow/platform/agent/hitl/queue"
 	"axonflow/platform/agent/license"
 	"axonflow/platform/orchestrator/workflow_control"
+	sharedpolicy "axonflow/platform/shared/policy"
 )
 
 // entitledTier is the tier override every test here installs.
@@ -42,6 +43,13 @@ func entitledTier(context.Context) license.Tier { return license.TierEnterprise 
 
 func newTestAdapter(t *testing.T, db *sql.DB, maxPending int) *wcpHITLAdapter {
 	t.Helper()
+	// These sqlmock tests assert the arguments the queue INSERT binds and have
+	// no policy engine to mask a record with; without one the record mask
+	// withholds every text (#4730). They run as an organization whose
+	// detectors match nothing: the step name is stored as sent.
+	t.Cleanup(queue.SetRecordMaskForTest(func(_ context.Context, text string, _ sharedpolicy.EvalOptions) (string, error) {
+		return text, nil
+	}))
 	enq := queue.NewEnqueuer(db, queue.Config{
 		Plane:               wcpHITLRequestType,
 		MaxPendingApprovals: maxPending,

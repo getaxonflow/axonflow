@@ -30,6 +30,7 @@ import (
 	"github.com/rs/cors"
 
 	"axonflow/platform/agent"
+	"axonflow/platform/agent/hitl/queue"
 	"axonflow/platform/agent/license"
 	"axonflow/platform/agent/node_enforcement"
 	"axonflow/platform/orchestrator/cloudstorage"     // Cloud storage backends for audit exports (#589)
@@ -334,6 +335,15 @@ type OrchestratorRequest struct {
 	Context     map[string]interface{} `json:"context"`
 	Media       []MediaContentRequest  `json:"media,omitempty"` // Optional media (images) for multimodal requests
 	Timestamp   time.Time              `json:"timestamp"`
+
+	// record is what the Agent sent about this request's record: the prompt as
+	// a record must store it, computed with the Agent's detectors (the installed
+	// policy packs' included) and carried on the trusted hop
+	// (sharedidentity.HeaderRecordPrompt, #4726), bound to the query it was sent
+	// with. Unexported, so no JSON body can set it: only the proxy-authenticated
+	// Agent forward reaches it, through the authn middleware. The zero value
+	// when the Agent sent nothing.
+	record agentRecord
 
 	// mediaAnalysis is the media analysis this process wrote for the request
 	// (#4254, R3 A-H2), read by the fact producer. Unexported, so a caller can
@@ -1565,6 +1575,7 @@ func initializeComponents() {
 	// tierChecker already initialized above (before LLM registry creation)
 	if usageDB != nil {
 		auditCleanupService = NewAuditCleanupService(usageDB, tierChecker)
+		WarnIfHostedRetentionUnset()
 
 		// #2590: config-governed retention executor for the six audit tables
 		// that had a retention config row but no executing prune branch
@@ -1925,6 +1936,12 @@ func initializeComponents() {
 			workflowControlService.SetHITLMirrorResolver(&wcpHITLMirrorResolver{db: usageDB})
 			log.Println("✅ WCP HITL mirror resolver wired (#3408)")
 		}
+		// #4724: the reviewer clause a held step names is checked against a
+		// verified reviewer's directory groups, read in this process.
+		wireStepReviewerGate()
+		// #4771: the step-gate review events are forwarded to the agent's
+		// signed decision chain (Enterprise; a no-op on Community).
+		wireStepGateChainForward(usageDB, rls3039AdminDB)
 
 		// Wire unified execution tracking for WCP (#1075)
 		wcpExecutionTracker := NewWCPExecutionTracker(executionRepo, workflowControlService)
@@ -1965,6 +1982,10 @@ func initializeComponents() {
 		// Initialize MAP WCP Executor for confirm/step modes (MAP v1.0 Phase 3a)
 		if planService != nil {
 			mapWCPExecutor = NewMAPWCPExecutor(workflowControlService, planService)
+			// #4779: a step a requirement challenges is held on its own
+			// approval row and spent from it, through the workflow step gate's
+			// queue (the adapter InitializeWCPHITL wired, with its tier gate).
+			mapWCPExecutor.SetRequirementHolds(wcpPolicyAdapter.hitlApproval, usageDB)
 			log.Println("MAP WCP Executor initialized (confirm/step modes) ✅")
 		}
 
@@ -2607,6 +2628,7 @@ func processRequestHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.disableLLMFailover = llmFailoverDisabledFrom(r.Context())
+	req.record = forwardedRecordPromptFrom(r.Context()).forQuery(req.Query)
 
 	// Add request ID if not provided
 	if req.RequestID == "" {
@@ -2801,8 +2823,9 @@ func processRequestHandler(w http.ResponseWriter, r *http.Request) {
 	// 2. Route based on request type
 	// MCP queries should go to agent MCP handler, not LLM
 	if req.RequestType == "mcp-query" {
-		log.Printf("[Orchestrator] Routing MCP query to agent - connector: %v, query: %s",
-			logutil.Sanitize(fmt.Sprintf("%v", req.Context["connector"])), logutil.Sanitize(req.Query))
+		// The query's LENGTH, never its text (#4710).
+		log.Printf("[Orchestrator] Routing MCP query to agent - connector: %v, query_length: %d",
+			logutil.Sanitize(fmt.Sprintf("%v", req.Context["connector"])), len(req.Query))
 
 		response, err := mcpQueryRouter.RouteToAgent(ctx, req)
 		latencyMs := time.Since(startTime).Milliseconds()
@@ -2839,12 +2862,9 @@ func processRequestHandler(w http.ResponseWriter, r *http.Request) {
 	var providerInfo *ProviderInfo
 	var err error
 
-	// Diagnostic logging for skip_llm troubleshooting
-	queryPreview := req.Query
-	if len(queryPreview) > 50 {
-		queryPreview = queryPreview[:50] + "..."
-	}
-	log.Printf("[LLM] Request received: skip_llm=%v, query=%q", req.SkipLLM, logutil.Sanitize(queryPreview))
+	// Diagnostic logging for skip_llm troubleshooting. The prompt's LENGTH,
+	// never its text (#4710): the log is a copy of the prompt nobody masks.
+	log.Printf("[LLM] Request received: skip_llm=%v, query_length=%d", req.SkipLLM, len(req.Query))
 
 	if req.SkipLLM {
 		log.Printf("[LLM] SKIPPING: Using mock response (skip_llm=true)")
@@ -3580,7 +3600,7 @@ func auditSearchHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Enforce tier-based retention window on search start time
 	if auditCleanupService != nil {
-		cutoff := auditCleanupService.RetentionCutoff()
+		cutoff := auditCleanupService.RetentionCutoffFor(r.Context(), searchReq.TenantID)
 		if !cutoff.IsZero() && (searchReq.StartTime.IsZero() || searchReq.StartTime.Before(cutoff)) {
 			searchReq.StartTime = cutoff
 		}
@@ -3701,7 +3721,7 @@ func tenantAuditLogsHandler(w http.ResponseWriter, r *http.Request) {
 	// Search audit logs for specific tenant with retention window
 	var startTime time.Time
 	if auditCleanupService != nil {
-		cutoff := auditCleanupService.RetentionCutoff()
+		cutoff := auditCleanupService.RetentionCutoffFor(r.Context(), tenantID)
 		if !cutoff.IsZero() {
 			startTime = cutoff
 		}
@@ -4831,7 +4851,8 @@ func planRequestHandler(w http.ResponseWriter, r *http.Request) {
 	// Generate plan ID
 	planID := fmt.Sprintf("plan_%d_%s", time.Now().Unix(), generateRandomString(8))
 
-	log.Printf("[GeneratePlan] Query: %s, Domain: %s, Mode: %s, PlanID: %s", logutil.Sanitize(req.Query), logutil.Sanitize(req.Domain), logutil.Sanitize(req.ExecutionMode), planID)
+	// The query's LENGTH, never its text (#4710).
+	log.Printf("[GeneratePlan] QueryLength: %d, Domain: %s, Mode: %s, PlanID: %s", len(req.Query), logutil.Sanitize(req.Domain), logutil.Sanitize(req.ExecutionMode), planID)
 
 	// Step 1: Generate execution plan (without executing)
 	planGenReq := PlanGenerationRequest{
@@ -5254,6 +5275,11 @@ func executePlanHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Dispatch to WCP-gated execution — returns immediately with awaiting_approval status
+		// #4779: the gate decides the first held step for the caller that
+		// executes the plan, as the resume decides each run for its caller.
+		ctx = withResumePrincipal(ctx, req.User)
+		// The plan's requester for every step is its executor (#4816 R3).
+		ctx = withPlanRequester(ctx, workflow_control.GateRequester(r.Context(), req.User.Email, r.Header.Get("X-Client-ID")))
 		var wcpResult *MAPWCPExecutionResult
 		if plan.ExecutionMode == "confirm" {
 			wcpResult, err = mapWCPExecutor.ExecuteWithConfirm(ctx, plan, &workflow,
@@ -5265,6 +5291,13 @@ func executePlanHandler(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			log.Printf("[ExecutePlan] WCP execution setup failed for plan %s: %v", logutil.Sanitize(planID), err)
 			_ = planService.MarkPlanFailed(r.Context(), planID, orgID, err.Error())
+			// A first step the multi-agent plane withheld at its gate (#4779)
+			// is a governance refusal, answered as the resume answers one.
+			var withheld *mapStepWithheldError
+			if errors.As(err, &withheld) {
+				sendErrorResponse(w, "Step withheld by policy: "+err.Error(), http.StatusForbidden)
+				return
+			}
 			sendErrorResponse(w, "WCP execution setup failed: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -5993,9 +6026,23 @@ func resumePlanHandler(w http.ResponseWriter, r *http.Request) {
 		rejectStepID := nextPendingStepID
 		rejected := false
 		if rejectStepID != "" {
-			if err := workflowControlService.RejectStep(r.Context(), targetWorkflowID, rejectStepID,
+			// #4724: the reviewer a clause-bearing step is checked against,
+			// from a verified identity only, as on the step routes.
+			reviewCtx := workflow_control.WithStepReviewer(r.Context(), workflow_control.ReviewerFromRequest(r))
+			if err := workflowControlService.RejectStep(reviewCtx, targetWorkflowID, rejectStepID,
 				r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Org-ID"),
 				resumePlanActorIdentity(r), "Step rejected by user via plan resume"); err != nil {
+				// A refused review and an unreadable approval are answers, not
+				// "no pending step": the AbortWorkflow fallback would abort the
+				// plan a reviewer was refused on, leaving its step pending.
+				if errors.Is(err, queue.ErrReviewerNotEligible) {
+					sendErrorResponse(w, stepDecisionErrorMessage(err), http.StatusForbidden)
+					return
+				}
+				if errors.Is(err, workflow_control.ErrApprovalStateUnreadable) {
+					sendErrorResponse(w, err.Error(), http.StatusServiceUnavailable)
+					return
+				}
 				log.Printf("[ResumePlan] RejectStep failed for %s/%s, falling back to AbortWorkflow: %v",
 					targetWorkflowID, rejectStepID, err)
 			} else {
@@ -6028,7 +6075,8 @@ func resumePlanHandler(w http.ResponseWriter, r *http.Request) {
 		// resumePlanActorIdentity, which mirrors the sibling planes and never
 		// returns empty - see its doc for why an empty value here left the
 		// #3408 mirror pending.
-		if err := workflowControlService.ApproveStep(r.Context(), targetWorkflowID, pendingStepID, r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Org-ID"), resumePlanActorIdentity(r), "Approved by user via plan resume"); err != nil {
+		reviewCtx := workflow_control.WithStepReviewer(r.Context(), workflow_control.ReviewerFromRequest(r))
+		if err := workflowControlService.ApproveStep(reviewCtx, targetWorkflowID, pendingStepID, r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Org-ID"), resumePlanActorIdentity(r), "Approved by user via plan resume"); err != nil {
 			log.Printf("[ResumePlan] Failed to approve step %s: %v", pendingStepID, err)
 			// #4249: a refusal is a conflict, not a server error - the step is
 			// no longer pending (a concurrent decision landed) or the workflow
@@ -6038,7 +6086,7 @@ func resumePlanHandler(w http.ResponseWriter, r *http.Request) {
 			if msg := err.Error(); strings.Contains(msg, "not pending approval") || strings.Contains(msg, "terminal state") {
 				status = http.StatusConflict
 			}
-			sendErrorResponse(w, "Failed to approve step: "+err.Error(), status)
+			sendErrorResponse(w, "Failed to approve step: "+stepDecisionErrorMessage(err), status)
 			return
 		}
 	}
@@ -6145,7 +6193,12 @@ func resumePlanHandler(w http.ResponseWriter, r *http.Request) {
 	var resumer UserContext
 	applyAuthoritativePrincipal(r, &resumer)
 	ctx = withResumePrincipal(ctx, resumer)
-	execContext := make(map[string]interface{})
+	// #4779: the step's holds are named under the plan's bound workflow, and
+	// it runs with the input its gate decided it over.
+	ctx = withPlanStepWorkflow(ctx, targetWorkflowID)
+	// The plan's requester is its executor, as recorded on its workflow.
+	ctx = withPlanRequester(ctx, planRequesterOf(gated.Metadata))
+	execContext := planStepExecContext()
 	stepResult, err := mapWCPExecutor.ExecuteSingleStep(ctx, plan, &workflow, stepIndex, execContext, r.Header.Get("X-User-ID"), workflowEngine)
 	// A step whose processor failed comes back as a failed result with no
 	// error. It is the resume's failure too: the step is not marked completed
@@ -6211,22 +6264,40 @@ func resumePlanHandler(w http.ResponseWriter, r *http.Request) {
 	// #4254: a step type the multi-agent map does not name is not gated under a
 	// borrowed one. The plan stops here rather than advancing to a step this
 	// plane cannot govern.
-	nextGateType, err := mapStepTypeToWCP(nextStep.Type)
-	if err != nil {
+	if _, err := mapStepTypeToWCP(nextStep.Type); err != nil {
 		log.Printf("[ResumePlan] Plan %s: %v", logutil.Sanitize(planID), err)
 		_ = planService.MarkPlanFailed(r.Context(), planID, orgID, err.Error())
 		sendErrorResponse(w, "Next step cannot be gated: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	requireApproval := workflow_control.GateDecisionRequireApproval
-	_, _ = workflowControlService.StepGate(r.Context(), targetWorkflowID,
-		mapStepGateID(nextStepIndex, nextStep),
-		&workflow_control.StepGateRequest{
-			StepName:     nextStep.Name,
-			StepType:     nextGateType,
-			StepInput:    mapHeldStepInput(nextStep),
-			GateOverride: &requireApproval,
-		}, r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Org-ID"), r.Header.Get("X-User-ID"), r.Header.Get("X-Tenant-ID"))
+	// #4779: the next step is decided at its gate, AFTER this step's completion
+	// is recorded above, by the builder its run decides it with: an allow holds
+	// it by the mode's floor, a challenge by its requirement's approval row,
+	// and anything else withholds it and fails the plan. The gate's answer used
+	// to be discarded, so a gate that failed left the plan "awaiting approval"
+	// of a step nothing held.
+	// A next step the plane WITHHOLDS at its gate fails the plan (403). A gate
+	// that could not be written for another reason (the next step is already
+	// held by a row written first, or another step's pending row stops the
+	// workflow) is answered as before, and now named on the response: the plan
+	// awaits, and its step is decided when it runs.
+	nextGateError := ""
+	if _, gateErr := mapWCPExecutor.gatePlanStep(ctx, plan, &workflow, targetWorkflowID, nextStepIndex, nextStep, workflowEngine,
+		r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Org-ID"), r.Header.Get("X-User-ID"), r.Header.Get("X-Tenant-ID")); gateErr != nil {
+		var withheld *mapStepWithheldError
+		if errors.As(gateErr, &withheld) {
+			log.Printf("[ResumePlan] Plan %s: the next step %s was withheld at its gate: %v", logutil.Sanitize(planID), nextStep.Name, gateErr)
+			_ = workflowControlService.AbortWorkflow(r.Context(), targetWorkflowID, "the next step was withheld at its gate: "+gateErr.Error(), r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Org-ID"))
+			_ = planService.MarkPlanFailed(r.Context(), planID, orgID, gateErr.Error())
+			if mapExecutionTracker != nil {
+				_ = mapExecutionTracker.SyncPlanStatus(r.Context(), planID, planning.PlanStatusFailed, gateErr.Error())
+			}
+			sendErrorResponse(w, "Next step withheld by policy: "+gateErr.Error(), http.StatusForbidden)
+			return
+		}
+		log.Printf("[ResumePlan] Plan %s: the next step %s was not gated: %v", logutil.Sanitize(planID), nextStep.Name, gateErr)
+		nextGateError = gateErr.Error()
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -6239,6 +6310,7 @@ func resumePlanHandler(w http.ResponseWriter, r *http.Request) {
 		"total_steps":    len(workflow.Spec.Steps),
 
 		"ignored_foreign_gate_rows": ignoredForeignGateRows,
+		"next_step_gate_error":      nextGateError,
 	})
 }
 

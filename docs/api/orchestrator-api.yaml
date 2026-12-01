@@ -51,7 +51,7 @@ info:
   # 1.1.0 through 139 commits between them. Kept true by
   # tests/regression-test-required/api_spec_coverage_test.sh, and WRITTEN by
   # scripts/docs/stamp-docs-versions.py.
-  version: 11.5.1
+  version: 11.6.0
   contact:
     name: AxonFlow Support
     url: https://getaxonflow.com/support
@@ -611,10 +611,22 @@ paths:
         `prompt`, `statement` and `parameters` as written, then what its
         processor sends (the rendered prompt of an `llm-call`; the statement and
         built parameters of a `connector-call`) or, for any other step type, the
-        input it is passed. In `confirm` and `step` mode a step's hold asks no
-        policy; each step is decided when it runs (`POST
-        /api/v1/plan/{id}/resume`), for the credential that resumed the plan, in
-        the plan's organization, and anything but an allow fails the step.
+        input it is passed. In `confirm` and `step` mode each step is decided
+        twice, by the same builder over the same content (#4779):
+          - **at its gate**, for the person the step is gated for (the
+            executor, for the first; the resumer whose run gated it, for each
+            next step). An allow holds it for the mode's own approval, as
+            before; a typed approval requirement's challenge holds it by that
+            requirement's approval row, whose reviewer clause decides who may
+            approve it and which records that person as its `requester`, who
+            may not; anything else withholds it, and the plan fails (403).
+          - **when it runs** (`POST /api/v1/plan/{id}/resume`), for the caller
+            that resumed the plan, in the plan's organization. An allow runs
+            it; a challenge runs it only by spending its requirement's
+            approval, once, on the step as it was approved; anything else fails
+            it. When the gate and the run disagree (their callers' segments
+            differ), the run fails closed or still needs the eligible
+            approval.
 
         **Requires authentication**: requests must be routed through the AxonFlow
         Agent (`user.id` must be set). The `X-Tenant-ID` / `X-Org-ID` headers set
@@ -672,6 +684,13 @@ paths:
             HITL confirm/step mode was requested in Community edition (a
             `PlanResponse` or flat error body).
 
+            Or, in `confirm` and `step` mode, the first held step was withheld
+            at its gate (#4779): the policy blocked it, the plane could not
+            decide it, or its requirement asks for more than one approval
+            (#4369) or has no queue to be held in. The body is a flat
+            `ErrorResponse` whose `error` begins "Step withheld by policy";
+            the plan is marked failed and its workflow aborted.
+
             Or a step was refused before it ran (#4382), in `auto`,
             `sequential`, `parallel` or `balanced` mode: the body is a
             `MultiAgentStepRefusal` (`execution_blocked`;
@@ -697,6 +716,7 @@ paths:
                 oneOf:
                   - $ref: '#/components/schemas/PlanResponse'
                   - $ref: '#/components/schemas/MultiAgentStepRefusal'
+                  - $ref: '#/components/schemas/ErrorResponse'
         '404':
           description: Plan not found
           content:
@@ -1153,9 +1173,22 @@ paths:
             see the plan's workflow (`this plan belongs to another tenant`); or
             the resumed step was withheld by policy (`error` begins "Step
             withheld by policy"): the step is decided when it runs, and
-            anything but an allow fails it and the plan. A policy approval
-            requirement on the step is refused as `approval_required` rather
-            than held again (#4249).
+            anything but an allow fails it and the plan. A step a typed
+            requirement challenges runs only by spending the approval its gate
+            held it with (#4779); otherwise it is refused as
+            `approval_required` naming why: `approval_pending`,
+            `approval_rejected`, `approval_expired`, `approval_consumed` (a
+            spent approval is never re-admitted), `bound_input_changed` (the
+            step or its requirement changed since it was approved),
+            `approval_reviewer_unattributed`, `approval_reviewer_excluded` (the
+            approval was given by the person it was raised for) or
+            `approval_not_found` (including a step held before the upgrade, by
+            the mode's own approval only). Or the next step was withheld at its
+            gate (`error` begins "Next step withheld by policy"): the step that
+            ran stands, the plan is failed and its workflow aborted. Or the
+            reviewer clause of the step the resume would approve refused the
+            caller (#4724): `reviewer_identity_unverified`,
+            `not_eligible_for_any_clause` or `requester`.
           content:
             application/json:
               schema:
@@ -1999,7 +2032,12 @@ paths:
       tags:
         - LLM Providers
       summary: Get provider health
-      description: Check health status of a specific LLM provider
+      description: |
+        Check health status of a specific LLM provider. A health check can be
+        a completion (Bedrock and SDK custom providers), so the result is
+        cached per tenant per provider for 60 seconds; within that window the
+        stored result is returned and its `last_checked` is the time of the
+        check it reports.
       operationId: getLLMProviderHealth
       parameters:
         - name: name
@@ -2110,6 +2148,9 @@ paths:
       description: |
         Returns status information for all configured LLM providers.
         Includes enabled status, configuration summary, and last health check.
+        Each provider the tenant owns is checked at most once per 60 seconds;
+        within that window its cached result (with its `last_checked`) is
+        returned.
       operationId: getAllLLMProvidersStatus
       responses:
         '200':
@@ -3366,7 +3407,19 @@ paths:
       tags:
         - Dynamic Policies
       summary: Test policy against input
-      description: Test how a specific policy evaluates against sample input
+      description: |
+        Test how a specific policy evaluates against sample input.
+
+        **Hosted metering (#4835).** Reached through the Agent on Hosted
+        (Community SaaS with the paid gate), this route is a metered policy
+        evaluation: one governed event per request, named by the
+        `X-Axonflow-Event-ID` header (else `X-Request-ID`). An exact replay
+        is answered again with no new usage; the same event ID with a
+        different body is refused 409 `hosted_event_id_conflict`; past the
+        minute's window or the month's allowance it is refused 429. The
+        same holds for `POST /api/v1/policies/test`,
+        `/api/v1/policies/{id}/test`, `/api/v1/dynamic-policies/{id}/test`
+        and `/api/v1/tenant-policies/{id}/test`.
       operationId: testPolicyById
       parameters:
         - name: id
@@ -3524,7 +3577,19 @@ paths:
       tags:
         - Dynamic Policies
       summary: Test policy evaluation
-      description: Test how dynamic policies evaluate a sample request
+      description: |
+        Test how dynamic policies evaluate a sample request.
+
+        **Hosted metering (#4835).** Reached through the Agent on Hosted
+        (Community SaaS with the paid gate), this route is a metered policy
+        evaluation: one governed event per request, named by the
+        `X-Axonflow-Event-ID` header (else `X-Request-ID`). An exact replay
+        is answered again with no new usage; the same event ID with a
+        different body is refused 409 `hosted_event_id_conflict`; past the
+        minute's window or the month's allowance it is refused 429. The
+        same holds for `POST /api/v1/policies/test`,
+        `/api/v1/policies/{id}/test`, `/api/v1/dynamic-policies/{id}/test`
+        and `/api/v1/tenant-policies/{id}/test`.
       operationId: testPolicy
       requestBody:
         required: true
@@ -7213,6 +7278,17 @@ paths:
         Callers that need to unambiguously detect retries or uncertain-territory
         scenarios should prefer `retry_context` over the deprecated `cached`
         boolean.
+
+        **Hosted metering (#4835).** Reached through the Agent on Hosted
+        (Community SaaS with the paid gate), each step gate is one metered
+        policy evaluation, named by the `X-Axonflow-Event-ID` header (else
+        `X-Request-ID`), not by the body's `idempotency_key`. An unchanged
+        retry under the same event ID is answered again with no new usage
+        (and `retry_policy: idempotent` answers the gate's cached
+        decision); a retry that changes the body, such as
+        `retry_policy: reevaluate`, needs a new event ID, else 409
+        `hosted_event_id_conflict`, and is a new metered evaluation. The
+        checkpoint resumes are metered the same way.
       operationId: checkStepGate
       parameters:
         - name: workflow_id
@@ -10564,6 +10640,11 @@ paths:
                       type: object
                   hitl_approvals:
                     type: array
+                    description: |
+                      Approval records. `original_query` is the approval's
+                      text masked for the record, as the audit records are:
+                      a row written before the mask existed is masked here at
+                      export, so the bundle never carries the raw value.
                     items:
                       type: object
                   exported_at:
@@ -11875,10 +11956,10 @@ components:
             type: string
           description: Per-plugin version this platform was tested against.
           example:
-            openclaw: "2.10.4"
-            claude-code: "1.14.0"
-            cursor: "1.10.0"
-            codex: "1.10.0"
+            openclaw: "2.11.0"
+            claude-code: "1.15.0"
+            cursor: "1.11.0"
+            codex: "1.11.0"
             claude-desktop: "0.4.1"
             n8n: "1.2.1"
             google-adk: "1.4.0"
@@ -12664,6 +12745,16 @@ components:
             workflow's gate route). The resume neither approves, rejects
             nor waits on them. Present on an approving resume that read
             the workflow's gate rows.
+        next_step_gate_error:
+          type: string
+          description: |
+            Why the next step's gate could not be written after this
+            resume ran a step, or empty. The step is not held by this
+            resume (it is already held by a gate row written first, or
+            another step's pending approval stops the workflow); the plan
+            still awaits it, and the step is decided when it runs. A next
+            step the multi-agent plane withholds at its gate is not
+            reported here: it fails the plan with 403 (#4779).
         workflow_id:
           type: string
           description: |
@@ -13796,7 +13887,7 @@ components:
               Documented because the mechanism is retained.
             - `tier_disabled` - the deployment's licence tier does not enable
               HITL approvals. Entitled tiers are `Professional`, `Enterprise`
-              and `Enterprise Plus`; `Community`, `Free`, `Pro`, `Premium` and
+              and `Enterprise Plus`; `Community`, `Free`, `HostedStarter` and
               `Evaluation` are refused. Approve, reject and the pending
               listings remain reachable on a refused tier so existing entries
               can still be drained.
@@ -17829,7 +17920,7 @@ components:
       properties:
         error:
           type: string
-          example: "Free tier shows the last 5 decisions in 24h. Pro raises this to 100 decisions in the last 30 days."
+          example: "Free tier shows the last 5 decisions in 24h. Hosted Starter raises this to 100 decisions in the last 30 days."
         limit_type:
           type: string
           example: "decision_list_size"
@@ -17847,7 +17938,7 @@ components:
           properties:
             tier:
               type: string
-              example: "Pro"
+              example: "HostedStarter"
             wording:
               type: string
             compare_url:

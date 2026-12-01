@@ -71,7 +71,7 @@ func TestWriteRateLimitError_EnvelopeShape(t *testing.T) {
 	if !env.ResetsAt.After(time.Now()) {
 		t.Errorf("envelope.resets_at = %v is not in the future", env.ResetsAt)
 	}
-	if env.Upgrade.Tier != "Pro" {
+	if env.Upgrade.Tier != "HostedStarter" {
 		t.Errorf("envelope.upgrade.tier = %q, want Pro", env.Upgrade.Tier)
 	}
 	if env.Upgrade.CompareURL != v1ProUpgradeCompareURL {
@@ -83,8 +83,8 @@ func TestWriteRateLimitError_EnvelopeShape(t *testing.T) {
 	if env.Upgrade.Wording == "" {
 		t.Error("envelope.upgrade.wording is empty")
 	}
-	if !strings.Contains(env.Upgrade.Wording, "Pro raises this to 2,000/day") {
-		t.Errorf("envelope.upgrade.wording missing locked phrase 'Pro raises this to 2,000/day'; got %q", env.Upgrade.Wording)
+	if !strings.Contains(env.Upgrade.Wording, "Hosted Starter replaces the daily limit with a monthly allowance") {
+		t.Errorf("envelope.upgrade.wording missing the Hosted Starter phrase; got %q", env.Upgrade.Wording)
 	}
 }
 
@@ -93,7 +93,7 @@ func TestWriteRateLimitError_EnvelopeShape(t *testing.T) {
 // silently coercing "Free" → "free" or "Premium" → "premium" would break
 // downstream consumers.
 func TestWriteRateLimitError_TierPassthrough(t *testing.T) {
-	for _, tier := range []string{"Free", "Pro", "Premium", "Enterprise", "custom-tier-name"} {
+	for _, tier := range []string{"Free", "HostedStarter", "Premium", "Enterprise", "custom-tier-name"} {
 		t.Run(tier, func(t *testing.T) {
 			rr := httptest.NewRecorder()
 			writeRateLimitError(rr, "cs_t", tier, 200)
@@ -213,7 +213,7 @@ func TestWriteFreeLimitError_HITLWindow(t *testing.T) {
 // the binary Pro-only feature gate. No clock, no window, no Retry-After.
 func TestWriteFreeLimitError_FeatureProOnly(t *testing.T) {
 	rr := httptest.NewRecorder()
-	writeFreeLimitError(rr, LimitTypeFeatureProOnly, "Free", 0, 0, "", nil)
+	writeFreeLimitError(rr, LimitTypeFeatureHostedStarterOnly, "Free", 0, 0, "", nil)
 
 	if rr.Code != http.StatusForbidden {
 		t.Fatalf("status = %d, want 403", rr.Code)
@@ -226,13 +226,13 @@ func TestWriteFreeLimitError_FeatureProOnly(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &env); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if env.LimitType != LimitTypeFeatureProOnly {
-		t.Errorf("limit_type = %q, want %q", env.LimitType, LimitTypeFeatureProOnly)
+	if env.LimitType != LimitTypeFeatureHostedStarterOnly {
+		t.Errorf("limit_type = %q, want %q", env.LimitType, LimitTypeFeatureHostedStarterOnly)
 	}
 	if env.ResetsAt != nil {
 		t.Errorf("resets_at = %v, want nil for feature_pro_only", env.ResetsAt)
 	}
-	if !strings.Contains(env.Upgrade.Wording, "Pro feature") {
+	if !strings.Contains(env.Upgrade.Wording, "Hosted Starter feature") {
 		t.Errorf("wording missing locked feature_pro_only phrase; got %q", env.Upgrade.Wording)
 	}
 }
@@ -246,10 +246,10 @@ func TestRenderWording_AllLimitTypes(t *testing.T) {
 		limitType string
 		anchor    string
 	}{
-		{LimitTypeDailyQuota, "2,000/day"},
+		{LimitTypeDailyQuota, "monthly allowance"},
 		{LimitTypeActivePolicies, "4 active custom policies"},
 		{LimitTypeHITLApprovalsWindow, "HITL approval limit reached"},
-		{LimitTypeFeatureProOnly, "Pro feature"},
+		{LimitTypeFeatureHostedStarterOnly, "Hosted Starter feature"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.limitType, func(t *testing.T) {
@@ -453,7 +453,7 @@ func TestWriteRateLimitErrorJSONRPC_EnvelopeShape(t *testing.T) {
 // TestWriteRateLimitErrorJSONRPC_TierPassthrough asserts the tier
 // label passes verbatim through the JSON-RPC envelope.
 func TestWriteRateLimitErrorJSONRPC_TierPassthrough(t *testing.T) {
-	for _, tier := range []string{"Free", "Pro", "Premium"} {
+	for _, tier := range []string{"Free", "HostedStarter", "Premium"} {
 		t.Run(tier, func(t *testing.T) {
 			rr := httptest.NewRecorder()
 			writeRateLimitErrorJSONRPC(rr, 42, "cs_t", tier, 2000)
@@ -485,7 +485,7 @@ func TestWriteRateLimitErrorJSONRPC_LimitPassthrough(t *testing.T) {
 	for _, limit := range []int{200, 2000, 5000} {
 		t.Run(strconv.Itoa(limit), func(t *testing.T) {
 			rr := httptest.NewRecorder()
-			writeRateLimitErrorJSONRPC(rr, 1, "cs_t", "Pro", limit)
+			writeRateLimitErrorJSONRPC(rr, 1, "cs_t", "HostedStarter", limit)
 			var rpcResp struct {
 				Result struct {
 					Content []struct {

@@ -27,6 +27,17 @@ package agent
 //   - recordPreCheckDecision (gateway_handlers.go): the early-return deny paths
 //     (kill-switch / Indonesia-PII / RBI-PII / budget).
 //
+// #4714 added, all through recordSignedChainRecord (Enterprise only,
+// approval_chain_enterprise.go):
+//
+//   - the MCP request routes' final verdicts (/mcp/tools/execute,
+//     /mcp/resources/query, /api/v1/mcp/check-input): chainMCPRequestVerdict;
+//   - an approval hold's held call and its spend (approval_hold_enterprise.go):
+//     chainHeldCall, chainApprovalConsumed;
+//   - every human review of a queue row - approved, rejected, refused by the
+//     reviewer clause - from both hitl.Service copies, through
+//     queue.RecordReviewEvent: recordReviewEventToChain.
+//
 // Design invariants this helper guarantees, matching the brief:
 //
 //   1. OrgID is ALWAYS validated before the entry is built. decision_chain is
@@ -47,6 +58,7 @@ package agent
 import (
 	"context"
 	"log"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -141,34 +153,17 @@ func decisionOutcomeForVerdict(verdict string) DecisionOutcome {
 // outcome, type, policies and timing are), mirroring decision_chain's existing
 // digest contract.
 func recordSignedDecision(ctx context.Context, decisionID, orgID, tenantID, stage, verdict string, policyIDs, reasons []string, latencyMs int64) {
-	t := decisionChainTracker
-	if t == nil {
-		// Signing not wired (DB-less deployment or init failure). The verify
-		// endpoints report any records as unsigned honestly; nothing to do.
-		return
-	}
-	if orgID == "" {
-		// decision_chain is FORCE RLS: an empty OrgID would be rejected by
-		// RecordDecision. Skip + meter rather than error the hot path.
-		decisionChainRecordSkipped.WithLabelValues("missing_org").Inc()
-		return
-	}
-	if decisionID == "" {
-		decisionChainRecordSkipped.WithLabelValues("missing_decision_id").Inc()
-		return
-	}
-
 	outcome := decisionOutcomeForVerdict(verdict)
-	entry := DecisionEntry{
-		ChainID:           decisionID,
-		RequestID:         decisionID,
-		OrgID:             orgID,
-		TenantID:          tenantID,
-		DecisionType:      decisionTypeForStage(stage),
-		DecisionOutcome:   outcome,
-		PoliciesEvaluated: policyIDs,
-		ProcessingTimeMs:  latencyMs,
-		Metadata: map[string]interface{}{
+	rec := signedChainRecord{
+		chainID:      decisionID,
+		requestID:    decisionID,
+		orgID:        orgID,
+		tenantID:     tenantID,
+		decisionType: decisionTypeForStage(stage),
+		outcome:      outcome,
+		policyIDs:    policyIDs,
+		latencyMs:    latencyMs,
+		metadata: map[string]interface{}{
 			"stage":   stage,
 			"verdict": verdict,
 			"reasons": reasons,
@@ -177,15 +172,124 @@ func recordSignedDecision(ctx context.Context, decisionID, orgID, tenantID, stag
 	// On a block, attribute the last-evaluated policy as the trigger, matching
 	// RecordFromTransparencyInfo's convention.
 	if outcome == DecisionOutcomeBlocked && len(policyIDs) > 0 {
-		entry.PolicyTriggered = policyIDs[len(policyIDs)-1]
+		rec.policyTriggered = policyIDs[len(policyIDs)-1]
+	}
+	recordSignedChainRecord(ctx, rec)
+}
+
+// signedChainRecord is one record for the signing chain, with every field a
+// caller may set. recordSignedDecision fills the subset the decide and gateway
+// planes have always signed; the tool-decision and approval-event writers
+// (#4714, approval_chain_enterprise.go) fill the rest.
+//
+// What is SIGNED is what computeRecordDigest covers: the ids, org, tenant,
+// client, user, type, outcome, policies, trigger, input hash, data sources,
+// timing and position. metadata is carried for the reader and is NOT signed
+// (JSONB does not round-trip byte-for-byte), so a fact a verifier must be able
+// to rely on goes in a signed field, never only in metadata.
+type signedChainRecord struct {
+	chainID, requestID string
+	orgID, tenantID    string
+	clientID, userID   string
+	decisionType       DecisionType
+	outcome            DecisionOutcome
+	policyIDs          []string
+	policyTriggered    string
+	inputHash          string
+	requiresReview     bool
+	dataSources        []string
+	latencyMs          int64
+	metadata           map[string]interface{}
+	// sync writes the record before returning (RecordDecisionSync), for a
+	// record whose position in its chain must follow the event that caused it.
+	sync bool
+}
+
+// recordSignedChainRecord is the one writer behind every live chain record. It
+// keeps recordSignedDecision's invariants for every caller: a nil tracker is a
+// no-op, a record with no org or no chain id is skipped and metered, and a
+// write error is logged and metered and NEVER propagated - the decision or the
+// review it records stands whether or not its record persists. It reports
+// whether the record was handed to the tracker without error.
+func recordSignedChainRecord(ctx context.Context, rec signedChainRecord) bool {
+	t := decisionChainTracker
+	if t == nil {
+		// Signing not wired (DB-less deployment or init failure). The verify
+		// endpoints report any records as unsigned honestly; nothing to do.
+		return false
+	}
+	if rec.orgID == "" {
+		// decision_chain is FORCE RLS: an empty OrgID would be rejected by
+		// RecordDecision. Skip + meter rather than error the hot path.
+		decisionChainRecordSkipped.WithLabelValues("missing_org").Inc()
+		return false
+	}
+	if rec.chainID == "" {
+		decisionChainRecordSkipped.WithLabelValues("missing_decision_id").Inc()
+		return false
+	}
+	requestID := rec.requestID
+	if requestID == "" {
+		requestID = rec.chainID
+	}
+	entry := DecisionEntry{
+		ChainID:             rec.chainID,
+		RequestID:           requestID,
+		OrgID:               rec.orgID,
+		TenantID:            rec.tenantID,
+		ClientID:            rec.clientID,
+		UserID:              rec.userID,
+		DecisionType:        rec.decisionType,
+		DecisionOutcome:     rec.outcome,
+		PoliciesEvaluated:   rec.policyIDs,
+		PolicyTriggered:     rec.policyTriggered,
+		InputHash:           rec.inputHash,
+		RequiresHumanReview: rec.requiresReview,
+		DataSources:         rec.dataSources,
+		ProcessingTimeMs:    rec.latencyMs,
+		Metadata:            rec.metadata,
 	}
 
-	// Async: this enqueues; the worker holds the per-chain advisory lock, signs
-	// and writes. A full queue degrades to a synchronous write inside
-	// RecordDecision (still off the response's critical section only insofar as
-	// the queue isn't saturated, the degradation is logged by the tracker).
-	if err := t.RecordDecision(ctx, entry); err != nil {
+	// Async by default: this enqueues; the worker holds the per-chain advisory
+	// lock, signs and writes. A full queue degrades to a synchronous write
+	// inside RecordDecision (the degradation is logged by the tracker).
+	var err error
+	if rec.sync {
+		// Detached and bounded (R3): the event being recorded is already
+		// durable, so a client that disconnects must not cancel its record,
+		// and a stalled chain store must not hold the caller's answer (a held
+		// call's 403, a reviewer's 200) for longer than this.
+		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), signedChainSyncTimeout)
+		err = t.RecordDecisionSync(syncCtx, entry)
+		cancel()
+	} else {
+		err = t.RecordDecision(ctx, entry)
+	}
+	if err != nil {
 		decisionChainRecordSkipped.WithLabelValues("record_error").Inc()
 		log.Printf("[DecisionChain] live record failed (best-effort, verdict unaffected): %v", err)
+		return false
 	}
+	return true
 }
+
+// mcpChainVerdict is one MCP request-route verdict for the signing chain
+// (chainMCPRequestVerdict, #4714): the route's final, projected verdict and
+// what the approval hold did to it.
+type mcpChainVerdict struct {
+	orgID, tenantID, clientID string
+	decisionID, route         string
+	// verdict is the wire verdict: allow | deny | error.
+	verdict   string
+	reasons   []string
+	enforced  requestPassEnforcement
+	held      approvalHoldResult
+	latencyMs int64
+}
+
+// signedChainSyncTimeout bounds one synchronous chain write.
+const signedChainSyncTimeout = 2 * time.Second
+
+// chainVerdictError is the wire verdict a route records when nothing could be
+// decided (decisionOutcomeForVerdict maps it to DecisionOutcomeError).
+const chainVerdictError = "error"

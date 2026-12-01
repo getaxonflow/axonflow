@@ -641,7 +641,7 @@ func TestNoShippedTierCanReachTheCap(t *testing.T) {
 	tiers := []license.Tier{
 		license.TierCommunity, license.TierEvaluation, license.TierProfessional,
 		license.TierEnterprise, license.TierEnterprisePlus,
-		license.TierFree, license.TierPro, license.TierPremium,
+		license.TierFree, license.TierHostedStarter,
 	}
 	checked := 0
 	for _, tr := range tiers {
@@ -706,14 +706,13 @@ func TestHITLEntitlementMatchesTheOperatorDecision(t *testing.T) {
 		license.TierEnterprisePlus: true,
 		// The SaaS-plugin tiers. They were missing from an earlier version of
 		// this map, so a product change entitling one of them would have gone
-		// unasserted - and Pro already carries MaxHITLApprovalsPerWeek 20,
+		// unasserted - and Hosted Starter already carries MaxHITLApprovalsPerWeek 20,
 		// which makes that a plausible move rather than a hypothetical.
-		license.TierFree:    false,
-		license.TierPro:     false,
-		license.TierPremium: false,
+		license.TierFree:          false,
+		license.TierHostedStarter: false,
 	}
-	if len(want) != 8 {
-		t.Fatalf("the entitlement map covers %d tiers, want 8 - see TestTierListCoversEveryDeclaredTier", len(want))
+	if len(want) != 7 {
+		t.Fatalf("the entitlement map covers %d tiers, want 7 - see TestTierListCoversEveryDeclaredTier", len(want))
 	}
 	for tr, expected := range want {
 		if got := license.IsHITLApprovalEntitled(tr); got != expected {
@@ -1033,7 +1032,7 @@ func TestTierListCoversEveryDeclaredTier(t *testing.T) {
 	covered := map[string]bool{
 		"TierCommunity": true, "TierEvaluation": true, "TierProfessional": true,
 		"TierEnterprise": true, "TierEnterprisePlus": true,
-		"TierFree": true, "TierPro": true, "TierPremium": true,
+		"TierFree": true, "TierHostedStarter": true,
 	}
 	for name := range declared {
 		if !covered[name] {

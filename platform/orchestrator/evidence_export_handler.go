@@ -18,6 +18,7 @@ import (
 	"github.com/gorilla/mux"
 
 	"axonflow/platform/agent"
+	"axonflow/platform/agent/hitl/queue"
 )
 
 const evalDisclaimer = "NOT FOR REGULATORY SUBMISSION - EVALUATION LICENSE"
@@ -429,6 +430,11 @@ func (h *EvidenceExportHandler) queryWorkflowSteps(r *http.Request, tenantID str
 	return out, err
 }
 
+// evidenceRecordedColumn is the helper column queryHITLApprovals selects to
+// learn whether a row is in stored form; it is removed before the row is
+// exported.
+const evidenceRecordedColumn = "record_form_stamped"
+
 // queryHITLApprovals queries hitl_approval_queue for the given tenant and date range.
 func (h *EvidenceExportHandler) queryHITLApprovals(r *http.Request, tenantID string, start, end time.Time, limit int) ([]map[string]interface{}, error) {
 	// #3048: org-scoped — bare, this read 0 rows under axonflow_app_role and
@@ -442,7 +448,8 @@ func (h *EvidenceExportHandler) queryHITLApprovals(r *http.Request, tenantID str
 	var out []map[string]interface{}
 	err := agent.WithOrgScope(r.Context(), h.db, exportScope, func(tx *sql.Tx) error {
 		rows, qErr := tx.QueryContext(r.Context(),
-			`SELECT id, request_id, tenant_id, original_query, request_type, status, severity, created_at, expires_at, reviewed_at
+			`SELECT id, request_id, tenant_id, original_query, request_type, status, severity, created_at, expires_at, reviewed_at,
+			        `+queue.RecordedFormSQL+` AS `+evidenceRecordedColumn+`
 			 FROM hitl_approval_queue
 			 WHERE tenant_id = $1 AND created_at >= $2 AND created_at <= $3
 			 ORDER BY created_at DESC
@@ -459,6 +466,23 @@ func (h *EvidenceExportHandler) queryHITLApprovals(r *http.Request, tenantID str
 	})
 	if err != nil {
 		return nil, err
+	}
+	// #4730: the bundle carries the approval's text as the record stores it,
+	// masked. A row written since #4730 is stamped as being in stored form and
+	// passes through with no detector run; a row an earlier build wrote (which
+	// the stored-row command has not rewritten yet) is masked HERE by the same
+	// transform, so no export leaves the deployment holding the raw value
+	// either way. The stamp is the query's own helper column and is not
+	// exported.
+	for _, row := range out {
+		recorded, _ := row[evidenceRecordedColumn].(bool)
+		delete(row, evidenceRecordedColumn)
+		if text, ok := row["original_query"].(string); ok {
+			row["original_query"] = queue.ReadText(r.Context(), exportScope, tenantID, recorded, text)
+		}
+		if text, ok := row["request_type"].(string); ok && queue.CallerAuthoredRequestType(text) {
+			row["request_type"] = queue.ReadLabel(r.Context(), exportScope, tenantID, recorded, text)
+		}
 	}
 	return out, nil
 }

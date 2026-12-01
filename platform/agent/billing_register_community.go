@@ -11,9 +11,9 @@ import (
 	"github.com/gorilla/mux"
 )
 
-// RegisterBillingWebhook is a community-edition no-op. Stripe-driven license
-// issuance is a paid feature; community self-hosted deployments don't
-// receive Stripe webhooks. The symbol exists so platform/agent/run.go can
+// RegisterBillingWebhook is a community-edition no-op. The Stripe webhook
+// maintains Hosted subscription state, which exists only on the hosted
+// service; community self-hosted deployments don't receive Stripe webhooks. The symbol exists so platform/agent/run.go can
 // call it unconditionally regardless of build tag.
 func RegisterBillingWebhook(_ *mux.Router, _ *sql.DB) {}
 

@@ -177,6 +177,39 @@ const (
 	CategoryComplianceBSAAML      PolicyCategory = "compliance-bsa-aml"     // Bank Secrecy Act / SAR, 31 CFR 1020.320
 	CategoryComplianceNYDFS       PolicyCategory = "compliance-nydfs"       // NYDFS 23 NYCRR Part 500
 
+	// Korean AI governance (#4706, ADR-071). Carries the kr-ai-governance
+	// policy pack's controls, which read typed facts rather than text
+	// patterns. No shipped static row carries it; the category exists so the
+	// pack's controls are admitted where the decide request pass evaluates the
+	// compliance categories, under a name no other jurisdiction's lever reads.
+	// It is in AllPolicyCategories so a row that names it is resolved by a
+	// pinned path (legacy_resolution.tsv). An organization's recorded detection
+	// override displaces shipped corpus controls only, never a pack control
+	// (activation/overrides.go), so it cannot re-action the pack.
+	CategoryComplianceKRAI PolicyCategory = "compliance-kr-ai"
+
+	// Prepaid payment risk (#4708, ADR-073). Carries the prepaid-payment-risk
+	// policy pack's controls, which read typed facts rather than text
+	// patterns. No shipped static row carries it; the category exists so the
+	// pack's controls are admitted where the decide request pass evaluates the
+	// compliance categories, under a name no other pack's lever reads. The
+	// family prefix is plumbing, not a claim: the pack states no legal
+	// compliance. As with the Korean category, an organization's recorded
+	// detection override displaces shipped corpus controls only, never a pack
+	// control, so it cannot re-action the pack.
+	CategoryCompliancePrepaidRisk PolicyCategory = "compliance-prepaid-risk"
+
+	// Voice risk signal (#4707, ADR-072). Carries the voice-risk-signal policy
+	// pack's controls, which read the verified facts of a partner detector's
+	// signed result rather than text patterns. No shipped static row carries
+	// it; the category exists so the pack's controls are admitted where the
+	// decide request pass evaluates the compliance categories, under a name no
+	// other pack's lever reads. The family prefix is plumbing, not a claim:
+	// the pack states no legal compliance and no detection accuracy. An
+	// organization's recorded detection override displaces shipped corpus
+	// controls only, never a pack control, so it cannot re-action the pack.
+	CategoryComplianceVoiceRisk PolicyCategory = "compliance-voice-risk"
+
 	// Financial crime category (ADR-061 / #3329). Carries the FinCrime
 	// Policy Pack rows so they are governed neither by the PII/SQLi posture
 	// levers (BuildActionOverrides) nor by capability scoping, and are
@@ -259,6 +292,13 @@ type CompiledPolicy struct {
 
 	// Optional validator for semantic validation
 	Validator ValidatorFunc
+
+	// record is what a RECORD masks with when this policy is an assignment
+	// detector (recordSpan): compiled ONCE, with the policy, by the loader
+	// (compilePolicy), so no record pass compiles an expression (#4726). nil on
+	// a policy the loader did not build (a test's literal), which the record
+	// pass resolves through the same process-wide table (recordExpressionsFor).
+	record *recordExpressions
 }
 
 // GetActionForPhase returns the appropriate action for the given phase.
@@ -347,7 +387,8 @@ func AllPolicyCategories() []PolicyCategory {
 		CategoryComplianceGDPR, CategoryComplianceHIPAA, CategoryComplianceRBI,
 		CategoryComplianceSEBI, CategoryComplianceEUAIAct, CategoryComplianceMASFEAT,
 		CategoryComplianceGLBA, CategoryComplianceFairLending,
-		CategoryComplianceBSAAML, CategoryComplianceNYDFS,
+		CategoryComplianceBSAAML, CategoryComplianceNYDFS, CategoryComplianceKRAI,
+		CategoryCompliancePrepaidRisk, CategoryComplianceVoiceRisk,
 		CategoryFinCrime,
 		CategoryMediaSafety, CategoryMediaBiometric, CategoryMediaDocument, CategoryMediaPII,
 	}
@@ -455,7 +496,7 @@ func LegacyTemplateCategories() []PolicyCategory {
 func OrgOverrideCategoryFor(cat PolicyCategory) string {
 	switch {
 	case IsPIIPolicyCategory(cat):
-		return "pii"
+		return OrgOverrideCategoryPII
 	case cat == CategorySecuritySQLi:
 		return "sqli"
 	case cat == CategorySecurityDangerous:
@@ -500,7 +541,8 @@ func IsComplianceCategory(cat PolicyCategory) bool {
 	case CategoryComplianceGDPR, CategoryComplianceHIPAA, CategoryComplianceRBI,
 		CategoryComplianceSEBI, CategoryComplianceEUAIAct, CategoryComplianceMASFEAT,
 		CategoryComplianceGLBA, CategoryComplianceFairLending,
-		CategoryComplianceBSAAML, CategoryComplianceNYDFS:
+		CategoryComplianceBSAAML, CategoryComplianceNYDFS, CategoryComplianceKRAI,
+		CategoryCompliancePrepaidRisk, CategoryComplianceVoiceRisk:
 		return true
 	}
 	return false
@@ -537,6 +579,9 @@ func AllComplianceCategories() []PolicyCategory {
 		CategoryComplianceFairLending,
 		CategoryComplianceBSAAML,
 		CategoryComplianceNYDFS,
+		CategoryComplianceKRAI,
+		CategoryCompliancePrepaidRisk,
+		CategoryComplianceVoiceRisk,
 	}
 }
 
@@ -595,6 +640,10 @@ type EvalOptions struct {
 	// Request context
 	ConnectorName string
 	Parameters    map[string]interface{} // Optional parameters to scan individually
+	// ParameterCategories, when set, admits the categories whose policies scan
+	// Parameters; a policy of any other category scans the query only. Nil
+	// admits every category the evaluation loads (#4727 N1).
+	ParameterCategories func(PolicyCategory) bool
 
 	// ToolIdentity is the raw identity of the governed tool this content is
 	// bound for (or came from), used for capability-scoped evaluation (#2801):
@@ -682,6 +731,12 @@ type RequestResult struct {
 	// inputs (#3895). Set on every evaluation. A caller reads it; it never
 	// constructs one.
 	Observation *Observation
+
+	// scan is what this evaluation established about the exact text it read,
+	// for a record mask of that same text (record_decided.go, #4726): which
+	// compiled detectors ran over it and accepted nothing. It holds the text
+	// the caller passed in and pointers to compiled patterns, nothing else.
+	scan *detectorScan
 }
 
 // ResponseResult contains the results of response-phase policy evaluation.

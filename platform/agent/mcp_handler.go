@@ -1549,6 +1549,9 @@ func mcpQueryHandler(w http.ResponseWriter, r *http.Request) {
 			writeHostedMonthlyLimitReached(w)
 			return
 		}
+		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
+			return
+		}
 		if authErr.RetryAfter != "" {
 			w.Header().Set("Retry-After", authErr.RetryAfter)
 		}
@@ -1556,6 +1559,16 @@ func mcpQueryHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := auth.Client
+
+	// #4835: this route runs a connector, so Authenticate reserved its Hosted
+	// event. A 5xx written before the connector is called releases the row
+	// (the work never ran); markHostedConnectorAttempt, just before the
+	// connector call, keeps it from then on whatever the call returns.
+	if client != nil && client.hostedReservation != nil {
+		var release func()
+		w, release = client.hostedReservation.guard(r.Context(), w)
+		defer release()
+	}
 
 	// Stamp auth identity (TenantID/OrgID/ClientID/AuthKind) into the
 	// request context so downstream functions reached via `ctx` agree
@@ -1756,6 +1769,13 @@ func mcpQueryHandler(w http.ResponseWriter, r *http.Request) {
 		auditEntry.DurationMs = time.Since(startTime).Milliseconds()
 		logMCPQueryAudit(auditEntry)
 		emitDecisionAudit(mcpVerdictBlocked, []string{readOnlyPosturePolicyID}, []string{reason}, nil, nil)
+		// #4714: the posture's block is a tool decision on this route too.
+		chainMCPRequestVerdict(ctx, mcpChainVerdict{
+			orgID: auditEntry.OrgID, tenantID: auditEntry.TenantID, clientID: auditEntry.ClientID,
+			decisionID: auditEntry.DecisionID, route: "mcp_query", verdict: VerdictDeny, reasons: []string{reason},
+			enforced:  requestPassEnforcement{evaluatedPolicies: []string{readOnlyPosturePolicyID}, blockingPolicyID: readOnlyPosturePolicyID},
+			latencyMs: time.Since(startTime).Milliseconds(),
+		})
 		sendMCPPassRefusal(w, nil, http.StatusForbidden, "Request blocked: "+reason)
 		return
 	}
@@ -1812,10 +1832,12 @@ func mcpQueryHandler(w http.ResponseWriter, r *http.Request) {
 		auditEntry.RequestPoliciesEvaluated = inputOutcome.StaticResult.PoliciesEvaluated
 	}
 	auditEntry.RequestMatchedPolicies = requestEnforced.evaluatedPolicies
-	if refuseMCPConnectorRequest(ctx, w, requestEnforced, held.pending, &auditEntry, startTime, emitDecisionAudit) {
+	if refuseMCPConnectorRequest(ctx, w, requestEnforced, held, "mcp_query", &auditEntry, startTime, emitDecisionAudit) {
 		return
 	}
 
+	// #4835 R3: counted from here on; see markHostedConnectorAttempt.
+	markHostedConnectorAttempt(client)
 	result, err := connector.Query(ctx, query)
 	if err != nil {
 		log.Printf("[MCP] Query failed: %v", err)
@@ -2035,6 +2057,9 @@ func mcpExecuteHandler(w http.ResponseWriter, r *http.Request) {
 			writeHostedMonthlyLimitReached(w)
 			return
 		}
+		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
+			return
+		}
 		if authErr.RetryAfter != "" {
 			w.Header().Set("Retry-After", authErr.RetryAfter)
 		}
@@ -2042,6 +2067,16 @@ func mcpExecuteHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	client := auth.Client
+
+	// #4835: this route runs a connector, so Authenticate reserved its Hosted
+	// event. A 5xx written before the connector is called releases the row
+	// (the work never ran); markHostedConnectorAttempt, just before the
+	// connector call, keeps it from then on whatever the call returns.
+	if client != nil && client.hostedReservation != nil {
+		var release func()
+		w, release = client.hostedReservation.guard(r.Context(), w)
+		defer release()
+	}
 
 	// Stamp auth identity (TenantID/OrgID/ClientID/AuthKind) into the
 	// request context so downstream functions reached via `ctx` agree
@@ -2156,6 +2191,13 @@ func mcpExecuteHandler(w http.ResponseWriter, r *http.Request) {
 			// gate is a direct call that always fires BEFORE connector
 			// resolution, so the elapsed time is enforcement only.
 			time.Since(startTime).Milliseconds())
+		// #4714: the posture's block is a tool decision on this route too.
+		chainMCPRequestVerdict(ctx, mcpChainVerdict{
+			orgID: auditEntry.OrgID, tenantID: user.TenantID, clientID: client.ClientID,
+			decisionID: auditEntry.DecisionID, route: "mcp_execute", verdict: VerdictDeny, reasons: []string{reason},
+			enforced:  requestPassEnforcement{evaluatedPolicies: []string{readOnlyPosturePolicyID}, blockingPolicyID: readOnlyPosturePolicyID},
+			latencyMs: time.Since(startTime).Milliseconds(),
+		})
 		sendMCPPassRefusal(w, nil, http.StatusForbidden, "Request blocked: "+reason)
 		return
 	}
@@ -2284,10 +2326,12 @@ func mcpExecuteHandler(w http.ResponseWriter, r *http.Request) {
 		auditEntry.RequestPoliciesEvaluated = inputOutcome.StaticResult.PoliciesEvaluated
 	}
 	auditEntry.RequestMatchedPolicies = requestEnforced.evaluatedPolicies
-	if refuseMCPConnectorRequest(ctx, w, requestEnforced, held.pending, &auditEntry, startTime, emitDecisionAudit) {
+	if refuseMCPConnectorRequest(ctx, w, requestEnforced, held, "mcp_execute", &auditEntry, startTime, emitDecisionAudit) {
 		return
 	}
 
+	// #4835 R3: counted from here on; see markHostedConnectorAttempt.
+	markHostedConnectorAttempt(client)
 	result, err := connector.Execute(ctx, cmd)
 	if err != nil {
 		log.Printf("[MCP] Execute failed: %v", err)
@@ -2622,6 +2666,9 @@ func mcpCheckInputHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if authErr.Code == "hosted_monthly_limit_reached" {
 			writeHostedMonthlyLimitReached(w)
+			return
+		}
+		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
 			return
 		}
 		if authErr.RetryAfter != "" {
@@ -3000,6 +3047,13 @@ func mcpCheckInputHandler(w http.ResponseWriter, r *http.Request) {
 				nil,                                  // #3365: guard ids resolve via the builtin table
 				time.Since(startTime).Milliseconds(), // #3424: agent-local check-input evaluation, no downstream hop
 				req.ConnectorType, req.Tool)          // #2904: tool_server, tool_name
+			// #4714: the posture's block is a tool decision on this route too.
+			chainMCPRequestVerdict(ctx, mcpChainVerdict{
+				orgID: orgID, tenantID: tenantID, clientID: auth.Client.ID,
+				decisionID: decisionID, route: "mcp_check_input", verdict: VerdictDeny, reasons: []string{reason},
+				enforced:  requestPassEnforcement{evaluatedPolicies: []string{readOnlyPosturePolicyID}, blockingPolicyID: readOnlyPosturePolicyID},
+				latencyMs: time.Since(startTime).Milliseconds(),
+			})
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
 			_ = json.NewEncoder(w).Encode(MCPCheckInputResponse{
@@ -3073,6 +3127,15 @@ func mcpCheckInputHandler(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 		}
 		projected := projectMCPStatement(ctx, orgID, enforced, pepHandshake, req.Statement, evaluated, outcome.Options, observation)
+		// #4714: the route's final verdict is a signed chain record.
+		chainCheckInput := func(verdict string, reasons []string) {
+			chainMCPRequestVerdict(ctx, mcpChainVerdict{
+				orgID: orgID, tenantID: tenantID, clientID: auth.Client.ID,
+				decisionID: decisionID, route: "mcp_check_input",
+				verdict: verdict, reasons: reasons, enforced: enforced, held: held,
+				latencyMs: time.Since(startTime).Milliseconds(),
+			})
+		}
 		policiesEvaluated := 0
 		if outcome.StaticResult != nil {
 			auditEntry.RequestPoliciesEvaluated = outcome.StaticResult.PoliciesEvaluated
@@ -3087,6 +3150,7 @@ func mcpCheckInputHandler(w http.ResponseWriter, r *http.Request) {
 			// could not decide. The canonical "error" row keeps the unevaluated
 			// attempt portal-visible under the same decision_id (#2641).
 			recordAnchoredEnforcement(mcpRequestSeamScope, enforced.engine, anchoredenforcer.VerdictUnavailable, projected.unavailable)
+			chainCheckInput(chainVerdictError, []string{projected.unavailable})
 			auditEntry.DurationMs = time.Since(startTime).Milliseconds()
 			logMCPQueryAudit(auditEntry)
 			writeMCPDecisionAudit(ctx, usageDB,
@@ -3110,6 +3174,7 @@ func mcpCheckInputHandler(w http.ResponseWriter, r *http.Request) {
 		legacyValidators := seam.legacyValidatorsActed()
 		if !projected.allowed {
 			recordAnchoredEnforcement(mcpRequestSeamScope, enforced.engine, VerdictDeny, projected.reasonCode)
+			chainCheckInput(VerdictDeny, []string{projected.blockReason})
 			matches := anchoredPolicyMatches(enforced)
 			auditEntry.RequestBlocked = true
 			auditEntry.RequestBlockReason = projected.blockReason
@@ -3118,7 +3183,8 @@ func mcpCheckInputHandler(w http.ResponseWriter, r *http.Request) {
 			// Dual-write to audit_logs so explainDecision(id) resolves this
 			// decision. The query column carries a NON-PII descriptor, never the
 			// raw statement; the statement hash keeps it correlatable (#2641).
-			writeExplainableAuditLog(ctx, usageDB,
+			// #4711: a held call's row is a hold (needs_approval), not a block.
+			writeExplainableAuditLogAs(ctx, usageDB, mcpRefusalAuditVerdict(held),
 				decisionID, auditEntry.AuditID,
 				tenantID, orgID, auth.Client.ID, userEmail,
 				userID, userRole,
@@ -3146,6 +3212,19 @@ func mcpCheckInputHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		recordAnchoredEnforcement(mcpRequestSeamScope, enforced.engine, VerdictAllow, projected.reasonCode)
+		// #4714: a CLEAN allow is already a signed chain record on its own
+		// decision's chain (emitInputDecision -> recordDecideDecision ->
+		// recordSignedDecision, below), so it is not written twice. A redacted
+		// allow (written through writeMCPDecisionAudit, which chains nothing)
+		// and the allow that spent an approval (which belongs on the approval's
+		// chain) are written here.
+		allowVerdict := VerdictAllow
+		if projected.redacted {
+			allowVerdict = mcpVerdictRedacted
+		}
+		if projected.redacted || held.outcome == approvalSpentOutcome {
+			chainCheckInput(allowVerdict, []string{projected.reasonCode})
+		}
 		if projected.redacted {
 			// The masked units on this surface are the statement and each masked
 			// parameter, recorded by name (#2641 sibling finding #3; #4264).
@@ -3253,6 +3332,9 @@ func mcpCheckOutputHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if authErr.Code == "hosted_monthly_limit_reached" {
 			writeHostedMonthlyLimitReached(w)
+			return
+		}
+		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
 			return
 		}
 		if authErr.RetryAfter != "" {

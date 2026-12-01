@@ -6,12 +6,18 @@
 // detection_action_overrides (migration core/120), written together with the
 // admin_audit_log row that makes the change attributable.
 //
-// It has two callers, and they write through the same function:
+// Its callers all write through the same function:
 //
 //   - the customer portal's detection-posture API (PUT and DELETE
 //     /api/v1/detection-posture/{category}), for an operator's change;
-//   - the Community SaaS registration (POST /api/v1/register), which records
-//     sqli=block for every organization it creates (#4017).
+//   - the Community SaaS registration (POST /api/v1/register) and the Hosted
+//     signup, which record sqli=block for every organization they create
+//     (#4017);
+//   - the customer portal's two admin onboarding routes (POST
+//     /api/v1/admin/organizations and /api/v1/admin/onboard-customer), which
+//     record the new-organization defaults, sqli=block and pii=redact, in the
+//     transaction that creates the organization (#4716,
+//     SetNewOrganizationDefaults).
 //
 // ONE TRANSACTION. Set and Delete take the caller's *sql.Tx and write the
 // override and its audit row on it, so a posture change never commits without
@@ -236,6 +242,52 @@ func audit(ctx context.Context, tx *sql.Tx, action, org string, actor Actor, det
 		Success:    true,
 	}); err != nil {
 		return fmt.Errorf("detectionposture: audit %s for org %q: %w", action, org, err)
+	}
+	return nil
+}
+
+// CategoryAction is one (category, action) pair of a posture.
+type CategoryAction struct {
+	Category string
+	Action   string
+}
+
+// newOrganizationDefaults is the posture an organization starts with when it
+// is onboarded (#4716): destructive or injected SQL on a tool route is refused,
+// and a detected personal identifier is masked before the request goes on.
+//
+// It is recorded as the organization's OWN posture, through Set, so it is
+// attributable and an operator changes it like any other override. An
+// organization that existed before #4716 has no such rows and is not given
+// them: its categories keep each policy's own action until someone sets them.
+var newOrganizationDefaults = []CategoryAction{
+	{Category: CategorySQLI, Action: ActionBlock},
+	{Category: CategoryPII, Action: ActionRedact},
+}
+
+// NewOrganizationDefaults returns the posture SetNewOrganizationDefaults
+// records, in the order it records it. The slice is a copy.
+func NewOrganizationDefaults() []CategoryAction {
+	out := make([]CategoryAction, len(newOrganizationDefaults))
+	copy(out, newOrganizationDefaults)
+	return out
+}
+
+// SetNewOrganizationDefaults records every new-organization default for org on
+// tx, each with its DETECTION_POSTURE_SET audit row, and stops at the first
+// failure. tx must carry app.current_org_id = org, and it is the transaction
+// that creates the organization: the caller commits the organization and its
+// posture together, or neither.
+//
+// It is for the moment an organization is CREATED. It replaces whatever action
+// is recorded for those categories, so a caller that may be looking at an
+// existing organization (an upsert) must call it only when the row was
+// inserted.
+func SetNewOrganizationDefaults(ctx context.Context, tx *sql.Tx, org string, actor Actor) error {
+	for _, d := range newOrganizationDefaults {
+		if err := Set(ctx, tx, org, d.Category, d.Action, actor); err != nil {
+			return err
+		}
 	}
 	return nil
 }

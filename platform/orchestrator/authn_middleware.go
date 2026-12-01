@@ -5,14 +5,18 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/base64"
 	"log"
 	"net/http"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/rs/cors"
 
+	"axonflow/platform/orchestrator/workflow_control"
 	sharedidentity "axonflow/platform/shared/identity"
 	logutil "axonflow/platform/shared/logger"
+	sharedpolicy "axonflow/platform/shared/policy"
 	"axonflow/platform/shared/serviceauth"
 )
 
@@ -173,10 +177,91 @@ func requireInternalProxyAuth(next http.Handler) http.Handler {
 		// and a struct field would be one more thing a JSON body could set.
 		ctx := withIdentityEstablished(r.Context(),
 			sharedidentity.IdentityIsEstablished(r.Header.Get(sharedidentity.HeaderIdentitySource)))
+		// #4724: whether the X-User-Email beside the marker is a reviewer a
+		// step gate may check a reviewer clause against (the agent's validated
+		// token or the portal's session), read here and only here, after the
+		// proxy token validated. It establishes no segment membership.
+		ctx = workflow_control.WithReviewerIdentityVerified(ctx,
+			sharedidentity.ReviewerIdentityIsVerified(r.Header.Get(sharedidentity.HeaderIdentitySource)))
 		ctx = withLLMFailoverDisabled(ctx,
 			sharedidentity.DisableLLMFailoverIsAsserted(r.Header.Get(sharedidentity.HeaderDisableLLMFailover)))
+		// The Agent's record text (#4726), read here and only here, after the
+		// proxy token validated.
+		ctx = withForwardedRecordPrompt(ctx, r.Header.Get(sharedidentity.HeaderRecordPrompt))
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+type forwardedRecordPromptKey struct{}
+
+// agentRecord is what the Agent sent about ONE forwarded query's record
+// (sharedidentity.HeaderRecordPrompt, #4726). The zero value is "it sent
+// nothing".
+type agentRecord struct {
+	// text is the record text: the Agent's masked prompt, or the withheld text
+	// (the Agent could not mask it, or the carrier was bad).
+	text string
+	// omittedForSize: the Agent masked the prompt and the result was too long
+	// for the header. This process then masks the query itself and marks the
+	// row (maskRefusedQueryForRecord).
+	omittedForSize bool
+	// query is the forwarded query the header was sent with, bound by the
+	// handler that decoded the request body (forQuery). What the Agent sent
+	// applies to an audit entry of THIS query only: an entry whose query is
+	// another text (a step's, a rewritten one) is masked by this process.
+	query string
+}
+
+// present reports whether the Agent sent anything.
+func (a agentRecord) present() bool { return a.text != "" || a.omittedForSize }
+
+// forQuery binds what the Agent sent to the query it was sent with.
+func (a agentRecord) forQuery(query string) agentRecord {
+	if !a.present() {
+		return agentRecord{}
+	}
+	a.query = query
+	return a
+}
+
+// appliesTo is what the Agent sent, for an entry recording query: itself when
+// query is the forwarded query it was bound to, nothing otherwise.
+func (a agentRecord) appliesTo(query string) agentRecord {
+	if !a.present() || a.query != query {
+		return agentRecord{}
+	}
+	return a
+}
+
+// withForwardedRecordPrompt puts what the Agent sent on the context, decoded.
+// The size marker says the Agent's text could not be carried. The withheld
+// marker, and a value that does not decode or is not UTF-8, become the
+// withheld text: a record never falls back to raw because its carrier was bad.
+func withForwardedRecordPrompt(ctx context.Context, header string) context.Context {
+	if header == "" {
+		return ctx
+	}
+	record := agentRecord{text: sharedpolicy.PromptWithheldForRecord}
+	switch header {
+	case sharedidentity.RecordPromptWithheld:
+	case sharedidentity.RecordPromptOmittedForSize:
+		record = agentRecord{omittedForSize: true}
+	default:
+		if b, err := base64.RawURLEncoding.DecodeString(header); err == nil && utf8.Valid(b) && len(b) > 0 {
+			record.text = string(b)
+		}
+	}
+	return context.WithValue(ctx, forwardedRecordPromptKey{}, record)
+}
+
+// forwardedRecordPromptFrom is what the Agent sent about this request's
+// record; the zero value when it sent nothing.
+func forwardedRecordPromptFrom(ctx context.Context) agentRecord {
+	if ctx == nil {
+		return agentRecord{}
+	}
+	record, _ := ctx.Value(forwardedRecordPromptKey{}).(agentRecord)
+	return record
 }
 
 type llmFailoverDisabledKey struct{}

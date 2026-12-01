@@ -306,6 +306,13 @@ func installedPackKey(packs []activation.InstalledPack) string {
 	refs := make([]string, len(packs))
 	for i, p := range packs {
 		refs[i] = p.Ref()
+		// #4742: a pack resolved with the Hosted module approval scope builds
+		// an engine whose profile discharges its approval_challenge, so it is
+		// a DIFFERENT activation from the same pack without it, and the two
+		// must never share a cached engine.
+		if p.HostedModuleApproval {
+			refs[i] += "+hosted-module-approval"
+		}
 	}
 	return strings.Join(refs, ",")
 }

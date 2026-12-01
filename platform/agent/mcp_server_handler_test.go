@@ -189,7 +189,7 @@ func TestMCPServer_ToolsList_CommunityMode(t *testing.T) {
 	// decision-list tool (list_recent_decisions per #1982) + 5 V1 Plugin
 	// Pro tools (axonflow_get_tenant_id, axonflow_request_approval,
 	// axonflow_create_tenant_policy, axonflow_get_cost_estimate,
-	// axonflow_list_pro_features per umbrella #1958) = 16. Community
+	// axonflow_list_hosted_starter_features since #4821) = 16. Community
 	// mode resolves to empty tier so the V1 Pro tier filter is a no-op
 	// and every tool is visible.
 	if len(tools) != 16 {
@@ -208,7 +208,7 @@ func TestMCPServer_ToolsList_CommunityMode(t *testing.T) {
 		"axonflow_request_approval":     false,
 		"axonflow_create_tenant_policy": false,
 		"axonflow_get_cost_estimate":    false,
-		"axonflow_list_pro_features":    false,
+		"axonflow_list_hosted_starter_features": false,
 	}
 	for _, tool := range tools {
 		tm, _ := tool.(map[string]interface{})
@@ -1347,12 +1347,12 @@ func TestMCPListRecentDecisions_429PreservesEnvelope(t *testing.T) {
 		w.Header().Set("X-Axonflow-Upgrade-URL", "https://getaxonflow.com/pricing/")
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write([]byte(`{
-			"error":"Free tier shows the last 5 decisions in 24h. Pro raises this to 100 decisions in the last 30 days.",
+			"error":"Free tier shows the last 5 decisions in 24h. Hosted Starter raises this to 100 decisions in the last 30 days.",
 			"limit_type":"decision_list_size",
 			"tier":"Free",
 			"limit":5,
 			"remaining":0,
-			"upgrade":{"tier":"Pro","wording":"...","compare_url":"https://getaxonflow.com/pricing/","buy_url":"https://getaxonflow.com/pricing/"}
+			"upgrade":{"tier":"HostedStarter","wording":"...","compare_url":"https://getaxonflow.com/pricing/","buy_url":"https://getaxonflow.com/pricing/"}
 		}`))
 	}))
 	defer stub.Close()
@@ -1400,7 +1400,9 @@ func TestMCPListRecentDecisions_HappyPath(t *testing.T) {
 		if got := r.URL.Query().Get("limit"); got != "3" {
 			t.Errorf("limit filter: got %q, want 3", got)
 		}
-		// Verify tier header was forwarded.
+		// Verify tier header was forwarded. A Hosted Starter session sends the
+		// legacy value "Pro" on this internal hop for one minor (#4821 PR-2,
+		// expand/contract): the previous orchestrator reads only Pro.
 		if got := r.Header.Get("X-Axonflow-Effective-Tier"); got != "Pro" {
 			t.Errorf("X-Axonflow-Effective-Tier header: got %q, want Pro", got)
 		}
@@ -1413,7 +1415,7 @@ func TestMCPListRecentDecisions_HappyPath(t *testing.T) {
 	orchestratorURL = stub.URL
 	defer func() { orchestratorURL = original }()
 
-	session := &mcpSession{tenantID: "tenant-a", clientID: "test", tier: "Pro"}
+	session := &mcpSession{tenantID: "tenant-a", clientID: "test", tier: "HostedStarter"}
 	result, err := mcpToolListRecentDecisions(session, map[string]interface{}{
 		"decision": "deny",
 		"limit":    float64(3),

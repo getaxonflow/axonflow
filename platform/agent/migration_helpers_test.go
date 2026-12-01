@@ -722,12 +722,18 @@ func TestOutcomeRuntimeE2EUsesProductionMigrationProfile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(compose, []byte("AXONFLOW_BACKEND_PROFILE: self-hosted-outcomes")) {
-		t.Fatal("payment/refund runtime E2E does not boot through the supported self-hosted outcome migration profile")
+	// The default is still the self-hosted outcome profile. Since #4728 the one
+	// override is the community-saas (Hosted) leg, which sets it EMPTY because
+	// the production Community SaaS task definition sets no backend profile.
+	if !bytes.Contains(compose, []byte("AXONFLOW_BACKEND_PROFILE: ${OUTCOME_BACKEND_PROFILE-self-hosted-outcomes}")) {
+		t.Fatal("payment/refund runtime E2E does not boot through the supported self-hosted outcome migration profile by default")
 	}
 	script, err := os.ReadFile(filepath.Join(repoRoot, "runtime-e2e", "4477_payment_exception", "test.sh"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if n := bytes.Count(script, []byte("OUTCOME_BACKEND_PROFILE=")); n != 1 || !bytes.Contains(script, []byte("export OUTCOME_BACKEND_PROFILE=\n")) {
+		t.Fatalf("runtime E2E overrides the backend profile %d time(s); want exactly one, to EMPTY, in the community-saas leg", n)
 	}
 	for _, forbidden := range []string{
 		`< "$ROOT/migrations/community-saas/189_hosted_subscriptions.sql"`,

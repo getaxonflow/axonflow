@@ -157,6 +157,9 @@ var NeverClientAssertableHeaders = []string{
 	// email's segment route rows instead of every segment's (#4249 row
 	// 5697957634).
 	HeaderIdentitySource,
+	// A forged record text would be STORED as the record of a refusal: the
+	// Agent mints it only on its own forward (#4726).
+	HeaderRecordPrompt,
 }
 
 // AdminAuthorityFromHeader reports whether a HeaderAdminAuthority value asserts

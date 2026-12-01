@@ -32,6 +32,9 @@ func TestIsComplianceCategory(t *testing.T) {
 		{"BSA/AML canonical spelling", PolicyCategory("compliance-bsa-aml"), true},
 		{"NYDFS compliance", CategoryComplianceNYDFS, true},
 		{"NYDFS canonical spelling", PolicyCategory("compliance-nydfs"), true},
+		{"Korean AI governance (#4706)", PolicyCategory("compliance-kr-ai"), true},
+		{"prepaid payment risk (#4708)", PolicyCategory("compliance-prepaid-risk"), true},
+		{"voice risk signal (#4707)", PolicyCategory("compliance-voice-risk"), true},
 
 		// Plausible drifted spellings of the US families. Each is the shape
 		// core/127 had to repair for the four earlier families, and each must
@@ -81,7 +84,7 @@ func TestAllComplianceCategories(t *testing.T) {
 	// plane whitelists spread this function, so a category added here starts
 	// being evaluated on the proxy, gateway pre-check, openai-compat and MCP
 	// planes. A silent addition is a silent change to what four planes govern.
-	expectedCount := 10
+	expectedCount := 13
 	if len(categories) != expectedCount {
 		t.Errorf("AllComplianceCategories() returned %d categories, want %d", len(categories), expectedCount)
 	}
@@ -100,6 +103,12 @@ func TestAllComplianceCategories(t *testing.T) {
 		"compliance-fairlending": true,
 		"compliance-bsa-aml":     true,
 		"compliance-nydfs":       true,
+		// #4706: the kr-ai-governance pack's category; no static row carries it.
+		"compliance-kr-ai": true,
+		// #4708: the prepaid-payment-risk pack's category; no static row carries it.
+		"compliance-prepaid-risk": true,
+		// #4707: the voice-risk-signal pack's category; no static row carries it.
+		"compliance-voice-risk": true,
 	}
 
 	for _, cat := range categories {

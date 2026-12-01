@@ -9,12 +9,14 @@ package orchestrator
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"time"
 
 	"axonflow/platform/agent/hitl/queue"
+	"axonflow/platform/agent/rls"
 	"axonflow/platform/orchestrator/workflow_control"
 	logutil "axonflow/platform/shared/logger"
 )
@@ -127,8 +129,13 @@ func (r *wcpHITLMirrorResolver) ResolveStepMirror(ctx context.Context, orgID, te
 		// reviewers depending on which surface the auditor reads.
 		ReviewerID:    reviewerID,
 		ReviewerEmail: reviewerID,
-		ReviewerRole:  "workflow_approver",
-		Comment:       comment,
+		// #4830 R3: whether the reviewer was a VERIFIED identity (the agent's
+		// validated token or the portal's session) is recorded on the row, so
+		// the signed chain record says so. A step with no reviewer clause is
+		// still approvable by a header-asserted identity, as before; it is
+		// recorded as such, never with a verified approver's role.
+		ReviewerRole: stepReviewerRole(ctx),
+		Comment:      comment,
 	}, tenantID)
 
 	switch {
@@ -136,6 +143,10 @@ func (r *wcpHITLMirrorResolver) ResolveStepMirror(ctx context.Context, orgID, te
 		log.Printf("[WCP-HITL] mirror %s resolved to %s for %s/%s",
 			requestID, status, logutil.Sanitize(workflowID), logutil.Sanitize(stepID))
 		queue.RecordMirrorResolve(status)
+		// #4771: the committed review is a signed record on the approval's
+		// chain. The agent writes it from the row (the reviewer, the policy and
+		// the binding are the row's), so the event names only the row.
+		queue.RecordReviewEvent(ctx, queue.ReviewEvent{Action: status, OrgID: orgID, TenantID: tenantID, RequestID: requestID})
 	case errors.Is(err, queue.ErrNotPending):
 		// Normal: no adapter was wired when the gate fired, or a second
 		// approve attempt found the mirror already terminal. Counted rather
@@ -147,6 +158,20 @@ func (r *wcpHITLMirrorResolver) ResolveStepMirror(ctx context.Context, orgID, te
 			logutil.Sanitize(workflowID), logutil.Sanitize(stepID), requestID, err)
 		queue.RecordMirrorResolve("error")
 	}
+}
+
+// The reviewer roles a step hold's mirror records: a verified reviewer's, and
+// a header-asserted one's.
+const (
+	stepReviewerVerified   = "workflow_approver"
+	stepReviewerUnverified = "workflow_approver_unverified"
+)
+
+func stepReviewerRole(ctx context.Context) string {
+	if workflow_control.ReviewerIdentityIsVerified(ctx) {
+		return stepReviewerVerified
+	}
+	return stepReviewerUnverified
 }
 
 // StepMirrorExpiry reads the expiry of the step's CURRENT hold - the row
@@ -168,6 +193,46 @@ func (r *wcpHITLMirrorResolver) StepMirrorExpiry(ctx context.Context, orgID, ten
 	}
 	return expiresAt, expired, found, err
 }
+
+// StepHoldRequestContext reads, from the request context the step's CURRENT
+// hold recorded, ONLY the reviewer terms - its approval clauses, requirements,
+// requester and separation of duties (#4724) - for the step gate's reviewer
+// check; no caller text is read (workflow_control.StepHoldContextReader). found is
+// false when the step has no row. A row's request context is written once, at
+// enqueue, so reading it after the id lookup reads the same hold.
+func (r *wcpHITLMirrorResolver) StepHoldRequestContext(ctx context.Context, orgID, tenantID, workflowID, stepID string) (map[string]interface{}, bool, error) {
+	if r == nil || r.db == nil || orgID == "" {
+		return nil, false, nil
+	}
+	id, found, err := queue.CurrentHoldID(ctx, r.db, orgID, wcpStepHold(workflowID, stepID))
+	if err != nil || !found {
+		return nil, false, err
+	}
+	var raw []byte
+	err = rls.WithOrgScope(ctx, r.db, orgID, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT jsonb_strip_nulls(jsonb_build_object(
+			'approval_clauses', request_context->'approval_clauses',
+			'requirements', request_context->'requirements',
+			'requester', request_context->'requester',
+			'separation_of_duties', request_context->'separation_of_duties'))
+			FROM hitl_approval_queue WHERE request_id = $1`, id).Scan(&raw)
+	})
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, fmt.Errorf("the step's current hold %s was not found when its request context was read", id)
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("read the step hold's request context: %w", err)
+	}
+	out := map[string]interface{}{}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, false, fmt.Errorf("the step hold's request context is not a JSON object: %w", err)
+	}
+	return out, true, nil
+}
+
+// The step gate's reviewer check reads every clause through this resolver: a
+// resolver that lost the method would decide clause-bearing steps unchecked.
+var _ workflow_control.StepHoldContextReader = (*wcpHITLMirrorResolver)(nil)
 
 // wcpStepHold names a WCP step's holds for the queue's by-id reads.
 func wcpStepHold(workflowID, stepID string) queue.StepHold {

@@ -22,8 +22,9 @@ import (
 
 // Community-SaaS inactivity sweep: daily background goroutine that terminates
 // unpaid tenants inactive for >3 months or past the 1-year hard cap and
-// cascade-deletes their tenant-scoped data. Active Hosted subscriptions and
-// valid legacy prepaid licenses are never sweep candidates. Tombstone rows stay
+// cascade-deletes their tenant-scoped data. Active Hosted subscriptions are
+// never sweep candidates; a retired Plugin Pro licence does not spare a tenant
+// (#4821). Tombstone rows stay
 // in community_saas_registrations indefinitely so the tenant_id PK slot is
 // never reused (ADR-048).
 //
@@ -95,11 +96,12 @@ type communitySaasSweepQueryRower interface {
 // clauses are selected only for entitlement tables present in this deployment.
 // A database lookup failure is returned and makes the sweep fail closed.
 func communitySaasPaidAccessExclusion(ctx context.Context, q communitySaasSweepQueryRower) (string, error) {
-	var hasHostedSubscriptions, hasLegacyLicenses bool
+	// Paid access is an active Hosted Starter subscription only. The retired
+	// Plugin Pro licence (plugin_user_licenses) spares no tenant (#4821).
+	var hasHostedSubscriptions bool
 	if err := q.QueryRowContext(ctx, `
-		SELECT to_regclass('public.hosted_subscriptions') IS NOT NULL,
-		       to_regclass('public.plugin_user_licenses') IS NOT NULL`).
-		Scan(&hasHostedSubscriptions, &hasLegacyLicenses); err != nil {
+		SELECT to_regclass('public.hosted_subscriptions') IS NOT NULL`).
+		Scan(&hasHostedSubscriptions); err != nil {
 		return "", fmt.Errorf("discover paid-access tables: %w", err)
 	}
 	var exclusion strings.Builder
@@ -113,25 +115,16 @@ func communitySaasPaidAccessExclusion(ctx context.Context, q communitySaasSweepQ
 		          AND subscription.paid_until > NOW()
 		   )`)
 	}
-	if hasLegacyLicenses {
-		exclusion.WriteString(`
-		   AND NOT EXISTS (
-		       SELECT 1
-		         FROM public.plugin_user_licenses license
-		        WHERE license.tenant_id = registration.tenant_id
-		          AND license.revoked_at IS NULL
-		          AND (license.expires_at IS NULL OR license.expires_at > NOW())
-		   )`)
-	}
 	return exclusion.String(), nil
 }
 
-// lockCommunitySaasSweepCandidates serializes the destructive sweep with both
-// entitlement writers. Candidate registration rows are locked before their
-// entitlement rows so Hosted INSERT ... ON CONFLICT statements cannot create
-// or reactivate paid access between the exclusion check and cascade deletion.
-// The per-tenant advisory lock uses the same key as the legacy license issuer,
-// avoiding the inverse registration/license row-lock order used by that path.
+// lockCommunitySaasSweepCandidates serializes the destructive sweep with the
+// Hosted entitlement writer. Candidate registration rows are locked before
+// their subscription rows so Hosted INSERT ... ON CONFLICT statements cannot
+// create or reactivate paid access between the exclusion check and cascade
+// deletion. The per-tenant advisory lock is the same key the webhook takes.
+// (The retired Plugin Pro licence issuer, #4821, no longer writes anything,
+// so its rows are not locked.)
 func lockCommunitySaasSweepCandidates(ctx context.Context, tx *sql.Tx) error {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT registration.tenant_id
@@ -179,11 +172,10 @@ func lockCommunitySaasSweepCandidates(ctx context.Context, tx *sql.Tx) error {
 		return fmt.Errorf("lock retention registrations: %w", err)
 	}
 
-	var hasHostedSubscriptions, hasLegacyLicenses bool
+	var hasHostedSubscriptions bool
 	if err := tx.QueryRowContext(ctx, `
-		SELECT to_regclass('public.hosted_subscriptions') IS NOT NULL,
-		       to_regclass('public.plugin_user_licenses') IS NOT NULL`).
-		Scan(&hasHostedSubscriptions, &hasLegacyLicenses); err != nil {
+		SELECT to_regclass('public.hosted_subscriptions') IS NOT NULL`).
+		Scan(&hasHostedSubscriptions); err != nil {
 		return fmt.Errorf("discover paid-access tables for locking: %w", err)
 	}
 	if hasHostedSubscriptions {
@@ -194,16 +186,6 @@ func lockCommunitySaasSweepCandidates(ctx context.Context, tx *sql.Tx) error {
 			 ORDER BY subscription.tenant_id
 			 FOR UPDATE`, tenantIDs); err != nil {
 			return fmt.Errorf("lock Hosted subscriptions: %w", err)
-		}
-	}
-	if hasLegacyLicenses {
-		if err := lockCommunitySaasRows(ctx, tx, `
-			SELECT license.tenant_id
-			  FROM public.plugin_user_licenses AS license
-			 WHERE license.tenant_id = ANY($1)
-			 ORDER BY license.tenant_id
-			 FOR UPDATE`, tenantIDs); err != nil {
-			return fmt.Errorf("lock legacy licenses: %w", err)
 		}
 	}
 	return nil

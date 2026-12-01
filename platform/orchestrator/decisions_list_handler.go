@@ -97,7 +97,7 @@ const limitTypeDecisionListSize = "decision_list_size"
 // V1.1 wording for the decision-list cap-hit envelope. Mirrors the
 // tone established by umbrella #1958: factual, names the Free cap and
 // the Pro replacement value, no coercive language.
-const wordingDecisionListSize = "Free tier shows the last 5 decisions in 24h. Pro raises this to 100 decisions in the last 30 days."
+const wordingDecisionListSize = "Free tier shows the last 5 decisions in 24h. Hosted Starter raises this to 100 decisions in the last 30 days."
 
 // Legacy upgrade-prompt URLs. The retired direct payment link must not be
 // emitted. Gated hosted callers receive the authenticated POST checkout
@@ -266,16 +266,15 @@ func listDecisionsHandler(w http.ResponseWriter, r *http.Request) {
 // license is Enterprise. Self-hosted callers fall through to the
 // process-wide tierChecker.
 func resolveDecisionListTier(r *http.Request) (license.Tier, license.TierLimits) {
-	if h := strings.TrimSpace(r.Header.Get("X-Axonflow-Effective-Tier")); h != "" {
-		t := license.Tier(h)
-		// Only honor known SaaS Plugin tiers from the header. Self-hosted
-		// tier names appearing in this header would be an agent-side bug;
-		// fail closed to the deployment tier rather than trust an
-		// unrecognized claim.
-		switch t {
-		case license.TierFree, license.TierPro, license.TierPremium:
-			return t, license.GetTierLimits(t)
-		}
+	if h := strings.TrimSpace(r.Header.Get(license.EffectiveTierHeader)); h != "" {
+		// The header names a Hosted caller. Both spellings of the paid rung
+		// are read ("Pro" from an agent of this release or the last, and
+		// "HostedStarter"; #4821 expand/contract), and ANY OTHER VALUE IS
+		// FREE. Before #4821 an unrecognised value fell to the deployment
+		// tier, which on the Hosted fleet is Enterprise: the most generous
+		// caps for the claim the agent could not have meant.
+		t := license.TierFromEffectiveTierHeader(h)
+		return t, license.GetTierLimits(t)
 	}
 	if tierChecker != nil {
 		t := tierChecker.Tier()
@@ -442,7 +441,7 @@ func writeDecisionListLimitError(w http.ResponseWriter, tier string, limit int) 
 		Limit:     limit,
 		Remaining: 0,
 		Upgrade: decisionListUpgrade{
-			Tier:       "Pro",
+			Tier:       string(license.TierHostedStarter),
 			Wording:    wordingDecisionListSize,
 			CompareURL: v11UpgradeCompareURL,
 			BuyURL:     v11UpgradeBuyURL,

@@ -33,9 +33,12 @@ package orchestrator
 //     audit_logs). That is the substrate the security argument in
 //     read_scope.go rests on — the tenant boundary here is a SQL predicate fed
 //     from an agent-stamped header, with no database-side backstop, which is
-//     exactly why the grant requires the validated proxy-auth channel. If
-//     someone later enables RLS on audit_logs this assertion fires and forces
-//     a re-read of that comment rather than letting it silently go stale.
+//     exactly why the grant requires the validated proxy-auth channel. This
+//     fixture applies the CORE chain only, where that holds. Hosted's
+//     community-saas/192 (#4492) forces RLS on audit_logs; that substrate,
+//     and why it does not replace the channel gate, is asserted on a real
+//     Hosted stack in runtime-e2e/3060_community_saas_reads. If the core
+//     chain enables RLS here, this assertion fires and forces a re-read.
 //
 // Gating: TEST_PG_INTEGRATION=1 + docker (approletest.SkipUnlessEnabled).
 
@@ -193,10 +196,10 @@ func TestCommunitySaasReads_CrossTenantIsolation(t *testing.T) {
 			t.Fatalf("read pg_class.relrowsecurity for audit_logs: %v", err)
 		}
 		if rowSecurity {
-			t.Fatalf("audit_logs is now RLS-enabled. The #3060 grant in read_scope.go is " +
-				"documented as resting on a SQL tenant predicate with NO database-side " +
-				"backstop — re-read that comment and re-derive whether the proxy-auth " +
-				"gate is still the right boundary before relaxing this assertion.")
+			t.Fatalf("audit_logs is now RLS-enabled on the CORE migration chain. The #3060 " +
+				"grant in read_scope.go documents a SQL tenant predicate with no database-side " +
+				"backstop outside Hosted — re-read that comment and re-derive whether the " +
+				"proxy-auth gate is still the right boundary before relaxing this assertion.")
 		}
 	})
 

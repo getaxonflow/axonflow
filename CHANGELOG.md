@@ -10,6 +10,583 @@ community mirror, **Enterprise** changes are EE-only.
 
 ---
 
+## [11.6.0] - 2026-11-30: Reviewer groups, masked records and the Hosted Starter paid tier
+
+> **Minor release with migrations and operator steps.** Approvals that name a
+> reviewer group now require a member of that directory group, on every plane.
+> Proxy Mode redacts a prompt in line instead of refusing it, and audit and
+> approval records are stored masked. Community SaaS retires Plugin Pro,
+> meters every route that runs work, and names its paid tier `HostedStarter`
+> on the wire. A self-hosted Enterprise deployment must bind its policy-pack
+> approver pools after upgrading (see Migration). A Community SaaS deployment
+> must set `AXONFLOW_HOSTED_METER_KEY` before this release reaches it.
+
+### Security
+
+- **(Community SaaS and Enterprise) Every request on an MCP server session
+  re-checks its credential.** A request on `POST /api/v1/mcp-server` with an
+  `Mcp-Session-Id` must carry the credential that opened the session, and it
+  is validated each time.
+  - A request with only the session id is refused `401`. So is one with
+    another credential, or with the right username and another secret.
+  - A valid credential that belongs to another identity than the session's is
+    refused `401` with `credential does not match this session; re-initialize`.
+  - Revoking a credential, disabling or ending a registration, or the end of a
+    paid entitlement now ends every session it opened at the next request,
+    instead of after up to 24 hours.
+  - `tools/list` and `ping` on a session now count toward the tenant's
+    per-minute request budget, as `tools/call` already did.
+  - MCP clients that send their Basic credential on every request see no
+    change. The AxonFlow Claude Code, Cursor and Codex plugins configure
+    `Authorization` on the MCP connection itself, which the host sends with
+    every request. The Community SaaS credential check remembers its bcrypt
+    comparison for 15 minutes, keyed on the full credential.
+  - Self-hosted Community: no change.
+- **(Community and Enterprise) Audit records of a refused or redacted model
+  request no longer store the raw prompt, and the agent and orchestrator no
+  longer log prompt text** (they log its length). A redacted request stores
+  the masked prompt. A refused one stores the prompt with every detected value
+  masked, credentials and validator-found identifiers included, while the
+  statements a refusal is about stay readable. `query_hash` is the hash of the
+  stored text. This applies to the portal's Audit Logs, its exports,
+  `POST /api/v1/evidence/export` and the gateway pre-check's
+  `gateway_contexts.query_hash`.
+- **(Enterprise) Approval records no longer store request text raw.**
+  `original_query`, `trigger_reason` and the values of a caller's
+  `request_context` are stored masked: every value one of the organization's
+  detectors matches is masked, and a text that cannot be masked is stored as a
+  fixed withheld marker. The reviewer terms in `request_context`
+  (`approval_clauses`, `requester`, `requirements`) are stored as sent. Every
+  route that returns approval text (the queue API, the portal's Approvals
+  page, the approval webhook, the create answer, the default evidence export
+  and the four compliance exports) returns the masked text, including for
+  approvals recorded by earlier releases.
+
+### Community
+
+#### Added
+
+- **Proxy Mode redacts a prompt in line.** Under an organization's
+  `pii=redact` posture, `POST /api/request` masks the detected values in a
+  prompt and forwards the masked text to the model, instead of refusing the
+  request with `unsupported_obligation`.
+  - This applies to the prompt request types `chat`, `llm_chat`, `completion`,
+    `multi-agent-plan` and `generate-plan`, and to an identifier in
+    `context.system_prompt` under a recorded PII posture.
+  - The response says what was masked: `redacted` and `redacted_fields`.
+  - Every other request type is run or looked up as sent, so it keeps the
+    refusal. Its reason now says that a redaction was required and that
+    `POST /api/v1/mcp/check-input` performs it.
+  - Clients can discover the behaviour as `proxy_inline_redaction` in the
+    agent's `/health` capabilities.
+- **`agent mask-audit-prompts`** masks the audit rows earlier releases wrote
+  (query and error text). It runs as a dry run by default; pass
+  `--apply --operator <name>` to write. It is idempotent. Pass
+  `--without-admin-audit-log` on a core-only schema. It exits non-zero when
+  it cannot write its output, says on stderr whether the run applied its
+  changes before the result line, stops before any change when the line
+  naming its policy packs cannot be written, and, without `admin_audit_log`,
+  does not apply a run whose record it could not print.
+- **New MCP tool `axonflow_list_hosted_starter_features`**, which reports what
+  Hosted Starter adds, from the deployment's own plan. On a self-hosted
+  deployment it reports that no Hosted Starter plan is configured.
+  `axonflow_list_pro_features` still answers, as a deprecated alias that is no
+  longer listed, and is removed in a later minor.
+
+#### Changed
+
+- **Organization- and tenant-authored detectors now match and act.** This
+  covers an authored static policy in a `pii-*` category (`pii-global`,
+  `pii-us`, `pii-india`, `pii-eu`, `pii-singapore`, `pii-indonesia`), or one
+  whose policy id contains a PII word (`ssn`, `bank`, `email`, `phone`,
+  `passport` and the other validator tokens).
+  - Before, such a row was silently gated by a checksum or context validator
+    meant for another value (a card's Luhn check for `pii-global`), so it
+    almost never matched.
+  - Now it matches what its pattern matches: `block` blocks, `redact`
+    redacts, `warn` warns, and records mask its values.
+  - Shipped rows (`tenant_id = 'global'`) are unchanged.
+  - **Review authored `pii-*` policies before upgrading**, especially those
+    with `block`.
+- **Matched credentials are masked wherever redacted content is handed back
+  or forwarded.** This applies when `POST /api/v1/mcp/check-input` or the MCP
+  `check_policy` tool answers `redacted: true`, and when Proxy Mode redacts a
+  prompt in line.
+  - Every value a matched detector found in a value category is masked,
+    including a credential matched under its own action.
+  - An assigned secret is masked from its label to the end of its line. So a
+    statement can come back with its closing quote masked, and then it does
+    not run as is. It fails closed.
+  - A matched secret whose extent cannot be determined (for example a YAML
+    block scalar) is refused `unsupported_obligation`.
+  - Known limit: the shipped password detector also matches words such as
+    `compass:` and `bypass:`. Such text is now masked in handed-back
+    statements and forwarded prompts too.
+- A workflow or multi-agent step whose approval requirement carries a
+  reviewer clause cannot be approved on a Community build: there is no
+  directory to satisfy it. Steps without a clause are unchanged.
+- `GET /api/v1/llm-providers/{name}/health` and `/status` reuse a check run in
+  the last 60 seconds for the same tenant and provider, so polling no longer
+  runs a provider's health completion each time.
+- Audit-log cleanup no longer looks for Plugin Pro licences. It applies the
+  deployment retention, as it already did when none existed.
+
+#### Fixed
+
+- On a Postgres deployment, `GET /api/v1/workflows/{id}/checkpoints` listed no
+  checkpoint, and `POST /api/v1/workflows/{id}/checkpoints/resume` answered
+  404 `workflow not found` for every workflow. Both now find the workflow. A
+  hold-less workflow resumes from its last checkpoint, and one with a decided
+  hold is refused 409 `APPROVAL_HOLD`.
+- Workflow and multi-agent step approve and reject responses now carry the
+  `approval_id` of the approval they decided (it was empty on Postgres).
+- Rate limits backed by Redis now admit exactly the configured number of
+  requests a minute. One more was admitted before.
+
+#### Community SaaS (AxonFlow Hosted)
+
+- **Plugin Pro is retired. Hosted Starter is the only paid Hosted plan.**
+  - A Plugin Pro licence no longer grants anything: not paid access, not the
+    billing status, not client linking.
+  - A request that still sends `X-License-Token` is served exactly as without
+    it, and the response carries `X-Axonflow-Notice: license_token_retired`.
+    Remove `AXONFLOW_LICENSE_TOKEN` from your configuration.
+  - `GET /api/v1/billing/status` no longer returns `prepaid_active`.
+  - A one-time payment on the retired Plugin Pro payment link is acknowledged
+    and raises an operator alarm for a refund. It is no longer answered with a
+    licence.
+- **The paid plan is named Hosted Starter on the wire.**
+  - Upgrade envelopes now say `upgrade.tier: "HostedStarter"` where they said
+    `"Pro"`.
+  - A subscriber's tier, in envelopes and in `axonflow_get_tenant_id`, is
+    `HostedStarter`. Clients that display `upgrade.tier` show the new name; no
+    first-party client branches on it.
+  - The feature-gate `limit_type` is still `feature_pro_only`, which changes
+    in a later minor.
+  - The daily-limit message no longer promises 2,000 events a day on the paid
+    plan. Hosted Starter has a monthly allowance instead.
+  - The decision list no longer applies the deployment's own limits when it
+    receives an unrecognised Hosted tier; it applies Free's.
+- **Every Hosted route that runs work is metered against the monthly
+  allowance**, like `/api/request`. These are `POST /api/v1/process`; plan
+  generate, execute and resume; `POST /api/v1/workflows/execute`;
+  `POST /v1/chat/completions`; and `POST /api/v1/llm-providers/{name}/test`.
+  An exact replay of an event id on them answers `409
+  hosted_event_already_processed` and is not run again. Send a new event id to
+  make a new request. `/mcp/resources/query` and `/mcp/tools/execute` now
+  release an event whose connector call failed to connect, as `/api/request`
+  does.
+- **AuthZEN and the remaining evaluation routes use the monthly allowance.**
+  - `POST /api/v1/access/evaluation` uses one event per evaluation. A batch of
+    N uses N events, reserved all or none before anything is evaluated. Entry
+    `i` of a batch is recorded under your event id with the suffix `#<i>`.
+  - The policy test and simulation routes, the WCP step gate and the
+    checkpoint resumes now use the monthly allowance and the per-minute window
+    too.
+  - An exact replay of an evaluation is answered again and uses nothing.
+  - The Hosted Customer Portal no longer forwards the WCP step gate. Send it
+    to the AxonFlow agent with your Hosted credential.
+- **Billing fix: a replayed event id never runs a model call free.**
+  - Before, an exact replay of an event id (`X-Axonflow-Event-ID`, else
+    `X-Request-ID`) on `POST /api/request`, `/mcp/resources/query` or
+    `/mcp/tools/execute` ran a new model or connector call that was not
+    metered, at any usage level and past the per-minute limit. It now answers
+    `409 hosted_event_already_processed` and is not run again.
+  - A replay on a policy-evaluation route is still answered again without
+    using the allowance, but only within the per-minute limit and while the
+    month's allowance lasts. A replay of an earlier month's event counts in
+    the new month.
+  - An event id recorded under an earlier meter key answers `409
+    hosted_event_id_unverifiable`.
+  - Event ids longer than 255 bytes are no longer truncated.
+  - Event-id refusals answer `{"error": "<code>", "message": "..."}` on every
+    metered route.
+- **The meter fingerprint is keyed.** `hosted_governance_events.request_fingerprint`
+  is an HMAC-SHA256 under `AXONFLOW_HOSTED_METER_KEY` (`<key-id>:<base64
+  secret>`). Before, it was an unsalted hash that could be reversed by
+  enumeration for a short value.
+  - `AXONFLOW_HOSTED_METER_KEY_PREVIOUS` matches replays during a rotation, so
+    a rotation neither double-counts nor resets usage.
+  - A missing or malformed key makes the deployment not launch-ready, so the
+    paid gate answers launch-unavailable rather than metering with a plain
+    hash.
+  - Community SaaS migration 212 scrubs every earlier unkeyed fingerprint.
+- **A paid tenant's audit records are kept for the plan's retention**, the
+  `retention_days` shown in `GET /api/v1/billing/status` (30 days). Audit
+  search, export and the session summary now reach that far back. When a
+  payment fails, a subscription is canceled or a paid period ends, that
+  retention still holds for 30 days, so audit records are not deleted at once.
+  The orchestrator reads `AXONFLOW_HOSTED_RETENTION_DAYS`, which the template
+  passes to its task. Without it the orchestrator keeps paid tenants' records
+  for 30 days and warns at boot.
+- Hosted Starter checkout, and governed calls from tenants under the paid
+  gate, no longer answer `503 hosted_paid_launch_not_accepted` on a deployment
+  that offers the outcome workflow modules without FinCrime (also shipped as
+  v11.5.2).
+- `paid_until` now comes from the Hosted Starter base price's subscription
+  item and invoice lines only. An invoice whose priced lines are all add-ons
+  leaves it unchanged. An active subscription that no longer carries the base
+  price reads `past_due`. Both apply only when connector pack add-on prices
+  are configured (`AXONFLOW_CONNECTOR_PACK_PRICE_IDS`); without them every
+  invoice is read as the base plan's, as before.
+- A full refund or dispute that ends a Hosted Starter subscription now also
+  cancels it in Stripe, so no further charge is made.
+- The Community SaaS template's default refund policy id is the one the
+  outcome sidecar requires.
+- Hosted signup starts a new tenant with `sqli=block` and `pii=redact`. An
+  organization created by account recovery now gets `sqli=block` before its
+  credentials are returned.
+- Hosted payment-exception and support-refund step-ups are held for a
+  reviewer instead of refused. The organization owner adds approvers in the
+  portal (Settings → Pack Approvers). Until they do, a held request admits no
+  one.
+
+### Enterprise
+
+#### Added
+
+- **Approvals with a reviewer clause require directory group membership.**
+  When an approval requirement names a reviewer group, only a person who
+  signed in through the portal and is a member of that SCIM group
+  (`Group::axonflow-minted:<group id>`) can approve, reject or override the
+  held request.
+  - Anyone else gets 403 with a reason code, and the refusal is counted,
+    logged and signed into the audit chain.
+  - Override is checked like a rejection, and no product surface can satisfy
+    it. A held request whose reviewers are unavailable stays pending until its
+    approval window expires. Being an admin is no longer enough.
+  - Approvals whose requirement names no reviewer group behave as before.
+- **Workflow and multi-agent step approvals enforce the reviewer clause.** The
+  reviewer is taken from the portal session or a validated user token, never
+  from identity headers. A clause-bearing step approved without a verified
+  reviewer is refused 403 `reviewer_identity_unverified`. A requirement whose
+  eligible group is in the `axonflow-trusted-header` realm admits no reviewer
+  on any plane.
+- **A MAP plan step is held by the requirement that challenges it.** In
+  `confirm` and `step` mode, a plan step that a typed approval requirement
+  covers is held by that requirement. Its reviewer clause decides who may
+  approve, on the plan step routes and on `POST /api/v1/plan/{id}/resume`. The
+  approval is spent once, on that step as it was approved.
+  - A step the requirement does not cover is held for the mode's approval as
+    before.
+  - A step whose content changed between its approval and its run is refused
+    `bound_input_changed`.
+  - A step a policy blocks now fails the plan when it is gated (403 `Step
+    withheld by policy`), not when it would have run.
+- **Policy-pack approver pools are bound to a directory group.** A pack's
+  require-approval controls (FinCrime, MAS FEAT, payment exception, RBI, SEBI,
+  support refund, and any pack added later) are approved only by members of
+  the SCIM group the organization binds the pack's pool to.
+  - The owner binds a pool with
+    `PUT /api/v1/policy-packs/<pack_id>/approval-pool`, which writes an audit
+    row and a signed chain record. The shared deployment-organization login is
+    refused as a binder.
+  - A pack hold whose pool is unbound, or bound to a deleted group, names that
+    on `pending_approval.approver_pools` and admits no reviewer.
+  - A rebind applies immediately, including to approvals already pending.
+- **The signed decision chain covers MCP decisions, every human review and
+  the orchestrator's step gate.**
+  - MCP tool decisions (`/mcp/tools/execute`, `/mcp/resources/query`,
+    `/api/v1/mcp/check-input`) and held calls are covered.
+  - So is every review (approved, rejected, overridden, refused) and every
+    approval consumption.
+  - Workflow and multi-agent step-gate reviews are written too: refusals,
+    approvals and rejections, a plan step's hold and its spend.
+  - `GET /api/v1/audit/chains/{approval_id}/verify` verifies the whole
+    sequence.
+  - The orchestrator forwards these records over the internal-service hop
+    (`AXONFLOW_INTERNAL_SERVICE_SECRET`). It keeps each one in a durable
+    outbox and retries in order per approval, and it re-derives records lost
+    before they reached the outbox, tagged `reconciled:true`.
+  - New metrics:
+    - `axonflow_decision_chain_forward_failed_total`
+    - `axonflow_decision_chain_forward_backlog`
+    - `axonflow_decision_chain_forward_oldest_seconds`
+    - `axonflow_decision_chain_forward_dead_total`
+    - `axonflow_decision_chain_reconcile_enqueued_total`
+    - `axonflow_decision_chain_reconcile_enqueue_failed_total`
+    - `axonflow_decision_chain_reconcile_pass_total`
+    - `axonflow_decision_chain_reconcile_last_success_timestamp_seconds`
+  - Records that cannot be delivered within 7 days are logged and counted.
+  - Signed review records carry the reviewer's and the requester's email
+    address. They are immutable, so plan retention accordingly.
+  - A refused review is signed at most once per approval, reviewer, action and
+    reason, and at most 20 times per approval per agent process. Beyond that
+    cap a refusal is still counted and logged, but not signed. Chain order is
+    write order: a reviewer's approved record can land after the retry that
+    spent it.
+- **`kr-ai-governance` policy pack (v1)** for South Korean AI governance on
+  the Decision API. Typed facts under `context.kr_ai_governance` and an
+  operator-reviewed profile do three things:
+  - hold unknown or unassessed decisions for review;
+  - refuse missing AI-use notices, unavailable human review, and raw
+    identifier or biometric data;
+  - record every covered decision with the pack digest and control.
+
+  Install with `AXONFLOW_POLICY_PACKS=kr-ai-governance`,
+  `AXONFLOW_KR_AI_GOVERNANCE_EXPECTED_VERSION=1` and
+  `AXONFLOW_KR_AI_GOVERNANCE_PROFILE_FILE`. The evidence export is
+  `kr-ai-evidence`. This is implementation evidence only, not legal advice;
+  production use needs the customer's own classification and Korean counsel or
+  compliance sign-off.
+- **`prepaid-payment-risk` policy pack (v1).** It decides typed prepaid-wallet
+  payment events on the Decision API, on the `prepaid-payments` tool server:
+  top-ups, card authorizations, refund requests, balance corrections and
+  payment outcomes.
+  - Explainable first-pass rules over caller-supplied facts produce allow,
+    step-up (a deny carrying `prepaid_risk_step_up_required`), hold for review
+    and refuse.
+  - A step-up is released only by a verifier outcome bound to the step-up
+    decision, its challenge and the same action, unexpired, used once.
+  - A second refund or correction of one original payment is held.
+  - A duplicate request returns the same decision while it stands.
+  - The pack decides and records, and never moves money.
+  - Install with `AXONFLOW_POLICY_PACKS=prepaid-payment-risk`,
+    `AXONFLOW_PREPAID_PAYMENT_RISK_EXPECTED_VERSION=1` and
+    `AXONFLOW_PREPAID_PAYMENT_RISK_PROFILE_FILE`, then bind its approver pool
+    `prepaid-payment-risk-reviewers` to a directory group.
+  - Decision API only, self-hosted only. See
+    `technical-docs/PREPAID_PAYMENT_RISK_PACK_OPERATOR_GUIDE.md`.
+  - The rules are not a trained model, and the pack makes no legal-compliance
+    or detection-accuracy claim.
+  - A step-up and a refusal are denies, so they count toward a client's
+    circuit breaker (by default 20 in 5 minutes). Size
+    `AXONFLOW_CB_POLICY_VIOLATION_THRESHOLD` for the expected step-up rate.
+- **Voice risk signal policy pack (add-on).** The Decision API can gate
+  operator-named payment tools on a partner detector's signed voice risk
+  signal.
+  - The signal is verified for authenticity (Ed25519 keys the operator
+    registers), action binding, freshness and reviewed models, and is single
+    use.
+  - Missing or degraded evidence asks for a step-up, untrusted evidence holds,
+    and suspected spoofing refuses. A clean signal never authorizes a payment
+    by itself.
+  - The one replay a granted approval admits after the signal expires is
+    refused when the caller approved it, when the request carries no admitted
+    principal, or on any claim outcome the agent does not recognise. An outage
+    at the claim is reported as unavailable.
+  - AxonFlow runs no audio model and stores no audio.
+  - It ships a reference adapter and an evaluation harness for assessing a
+    partner detector. The fixtures are synthetic and make no accuracy claim.
+  - See `technical-docs/VOICE_RISK_SIGNAL_PACK_OPERATOR_GUIDE.md`.
+- **Hosted pack approvers are managed in the portal**, on Settings → Pack
+  Approvers (`/settings/approvers`). An organization owner sees every
+  installed pack's pool with its approvers, and adds or removes the people who
+  may approve payment-exception and support-refund holds. The first approver
+  added binds the pool. The owner is an approver only if they add themselves.
+  Every change is audited and signed.
+- `AXONFLOW_POLICY_PACK_DIR` sets the directory the agent reads its policy
+  packs from, for an agent that does not run from the image (development and
+  test). Packs are verified exactly as from the image, and a production agent
+  (`ENVIRONMENT=production`) refuses any other directory at boot.
+- Customer portal: the optional `AXONFLOW_PORTAL_REDIS_URL` makes the portal's
+  sign-in, sign-up, password and OAuth rate limits count in Redis, shared
+  across replicas. Without it, behaviour is unchanged. While a configured
+  Redis is unreachable, OAuth dynamic client registration answers 503
+  `temporarily_unavailable` with `Retry-After`, and the other limits count per
+  replica.
+- **The public MCP connector for AxonFlow Hosted.** It stays off until a
+  deployment configures it. The pieces:
+  - the Portal acts as its OAuth 2.1 authorization server (CIMD and DCR
+    clients, PKCE, RFC 8707, RFC 9207, rotating refresh tokens, RFC 7009
+    revocation);
+  - the agent accepts its access tokens on `/mcp`, only on the connector's own
+    host;
+  - four tools;
+  - a per-tenant trial with its own monthly allowance
+    (`AXONFLOW_CONNECTOR_TRIAL_MONTHLY_CALLS`, default 200);
+  - rule-set add-ons for MAS FEAT, RBI FREE-AI and SEBI AI/ML-referenced rules
+    on Hosted Starter, admitted per operation and bought as Stripe
+    subscription items on `/hosted/connector-packs`, sold only when a
+    deployment configures their prices. A refund, dispute or credit of an
+    add-on's invoice ends only that add-on.
+  - Token and revocation rate limits count per presented credential.
+  - The sign-in pages' email, code and consent form POSTs accept a
+    browser's same-origin submission (`Sec-Fetch-Site: same-origin`, whatever
+    its `Origin`) and refuse `cross-site`, `same-site` and `none`. A client
+    that sends no Fetch Metadata must send no `Origin` or the issuer. The
+    sign-in pages send `Referrer-Policy: same-origin`; the redirect that
+    carries the authorization code keeps `no-referrer`.
+  - When a rule-set check reaches a limit, the answer names the rule set,
+    which limit it was, how many checks remain, when a monthly limit resets
+    (UTC), and that heavier use is an AxonFlow Enterprise deployment.
+  - Connector users are not stopped by the general daily request limit while
+    the connector's own trial and plan allowances apply. Tool calls count
+    toward a per-minute limit for the organization across all its
+    connections (25 on the trial, 200 on Hosted Starter, by default),
+    answered as `connector_rate`.
+  - The template adds the connector host, edge rate limits, shared rate-limit
+    storage and its secrets.
+
+#### Changed
+
+- **New organizations start with a safe detection posture.** An organization
+  created through the portal's admin API (`POST /api/v1/admin/organizations`,
+  `POST /api/v1/admin/onboard-customer`) starts with SQL Injection: Block and
+  PII: Redact, recorded as the organization's own. Existing organizations are
+  not changed. Under that default:
+  - prompts sent to a model are masked before they are forwarded;
+  - a request that runs a statement or a tool through the model route is
+    refused when it contains a detected identifier;
+  - `POST /api/v1/decide` and the gateway pre-check refuse such a request
+    unless the caller's `X-Axonflow-PEP-Handshake` declares `field_redact`;
+  - the OpenAI-compatible route, whose plane discharges no `field_redact`,
+    refuses it `unsupported_obligation`.
+
+  An owner who wants the earlier behaviour sets PII to Warn.
+- A tool call held for a person's approval is recorded in the audit trail as
+  `needs_approval` instead of `blocked`, on the MCP routes and the
+  `check_policy` tool, as `POST /api/v1/decide` already did. The HTTP answer
+  (`403`, `approval_pending`) is unchanged. A retry whose approval was
+  rejected, expired, already used or granted for a different call is recorded
+  `blocked`.
+- `agent mask-audit-prompts --apply` records the run in `admin_audit_log` in
+  the same transaction. It masks with the installed policy packs' detectors as
+  well, and it also rewrites approval records written by earlier releases. It
+  refuses to run under a role that row-level security narrows.
+- An enterprise pack or organization document that composes a mandatory
+  redaction on Proxy Mode is now discharged in line rather than refused.
+- When the orchestrator refuses or fails a request the agent forwarded, its
+  record is masked with the agent's detector set, installed policy packs
+  included. The error text is bounded after masking, so no value a record
+  masked is stored in part.
+- The agent refuses, at boot, any policy pack that is not exactly the one the
+  release ships, wherever it is read from, the image's pack directory
+  included. It names the pack and both digests.
+- An organization document whose obligation `source_policy` names another
+  policy is refused at activation until it is republished with its own id.
+- The connector marketplace install refuses, with 409, a `tenant_id` in the
+  request body that is not a registered organization.
+
+#### Fixed
+
+- Customer portal:
+  - **Approvals** shows a held call's published policy name, its identifier
+    and who asked.
+  - **Policy Authoring** states which published version is in force and lists
+    its policies.
+  - **Connectors** reads "Not checked", with the reason, for a connector no
+    check has measured. The Test button no longer reports a simulated success:
+    `POST /api/v1/connectors/{connectorName}/test` answers `tested: false`.
+  - **Export Data** offers the evidence export beside the usage export.
+  - **Executions** says what it lists.
+- Customer portal: creating a connector or an LLM provider failed with HTTP
+  500 for an organization that had no row in the legacy `customers` table,
+  which is every organization onboarded through the product. Core migration
+  197 removes that dependency, and no manual SQL is needed, including for
+  organizations onboarded earlier. A missing dependency now answers 409 with a
+  reason.
+- The acceptance-authority operator tool signs and renders module grants for
+  a Hosted install target as well as a self-hosted one.
+
+### CI / Testing (this repository only)
+
+- Runtime suites claim their compose project, so two worktrees cannot run the
+  same suite against each other's stack.
+- Workflows no longer upload Docker build records, and every artifact upload
+  is kept for at most 7 days, under a new guard.
+
+### Migration
+
+- **Additive, with one row rewrite on Community SaaS.** The agent applies, at
+  startup:
+  - core 197, in every edition. It drops three foreign keys to `customers` and
+    changes no data;
+  - Enterprise 171-175, on self-hosted Enterprise: pack pool bindings, prepaid
+    payment decisions, voice risk signal claims, the chain forward outbox, and
+    one index built concurrently. If that index is left invalid, drop it with
+    `DROP INDEX CONCURRENTLY` and restart;
+  - Community SaaS 209-213, on Community SaaS: the approver directory, the
+    connector's OAuth tables, its trial, the fingerprint scrub and the pack
+    add-ons.
+- **Community SaaS 212 rewrites rows and cannot be reversed.** Every unkeyed
+  meter fingerprint becomes `scrubbed:pre-hmac`, and its down migration
+  restores nothing. Roll back past it with the pre-deploy snapshot.
+- **Community SaaS: set `AXONFLOW_HOSTED_METER_KEY` before deploying.**
+  Without it the deployment is not launch-ready, and every checkout and every
+  paid-gated governed call answers 503. Pass `AXONFLOW_HOSTED_RETENTION_DAYS`
+  to the orchestrator through the template.
+- **Enterprise: bind every policy-pack approver pool after upgrading, before
+  the first hold.** Every pool starts unbound, and pack holds cannot be
+  approved until it is bound.
+  1. List the pools with `GET /api/v1/policy-packs`.
+  2. Create a SCIM token with `POST /api/v1/scim/tokens`.
+  3. Provision approvers and a group through `/scim/v2/Users` and
+     `/scim/v2/Groups`, or use an IdP-synced group.
+  4. Bind each pool with `PUT /api/v1/policy-packs/<pack_id>/approval-pool`.
+
+  Known limit: in a multi-tenant organization a portal owner session mints
+  SCIM tokens for the organization's oldest tenant when no tenant has the
+  organization's id, and groups provisioned that way are refused at bind with
+  `found_under_tenant`. Workaround: authenticate once to the agent as the
+  organization's own tenant (for example Basic `<org_id>:<licence>`) so that
+  tenant is registered, then sign in to the portal again and mint the SCIM
+  token from that session.
+- **Enterprise: re-author approval requirements that a trusted-header pool or
+  a pack's local group name satisfies.** Both admit no one now; name a SCIM
+  group by id.
+- **Recommended once:** run `agent mask-audit-prompts`, then
+  `agent mask-audit-prompts --apply --operator <name>`, with a connection that
+  row-level security does not narrow. Until then, records from earlier
+  releases are masked on every read.
+- **Enterprise: set `AXONFLOW_INTERNAL_SERVICE_SECRET` on the orchestrator.**
+  Workflow and multi-agent step-gate reviews reach the signed decision chain
+  only through it. Without it they are not written, and the only sign is one
+  boot line.
+- **Enterprise, under the app-role posture, with that secret set:** the
+  orchestrator also needs `AXONFLOW_DB_PLATFORM_ADMIN_URL` for the outbox
+  worker and refuses to boot without it. Without the secret the outbox is not
+  started and this check does not run.
+- A `confirm` or `step` plan executed before the upgrade records no requester.
+  A step of it that a typed requirement challenges is withheld; re-execute the
+  plan.
+- A plan step held before the upgrade by the mode's own approval is released
+  as before, and an allow runs it. If a typed requirement now challenges such
+  a step, its run is refused `approval_not_found` (before the upgrade it was
+  refused `approval_required`). Run the plan again to hold the step by the
+  requirement.
+
+### Compatibility
+
+- No SDK floor or SDK recommendation changes: recommended SDK 9.5.1
+  (Go/Python/TypeScript/Java) and Rust 0.12.1.
+- The platform recommends OpenClaw 2.11.0, Claude Code 1.15.0, Cursor 1.11.0
+  and Codex 1.11.0, which stop sending the retired Plugin Pro licence token.
+  They are published BEFORE this release is deployed (they also work against
+  v11.5.x, which ignores or never needed the token), so no installed plugin is
+  told to upgrade to a version it cannot install. Earlier versions keep
+  working. Plugin minimums are unchanged.
+- `axonflow_list_pro_features` answers for one more minor.
+
+## [11.5.2] - 2026-11-29: Hosted Starter checkout without FinCrime
+
+> **Patch over v11.5.1.** One fix: the Hosted Starter launch gate no longer
+> requires FinCrime, a module Hosted Starter is not sold with. Only the agent
+> changes.
+
+### Community
+
+#### Fixed / hardened
+
+- **Hosted Starter (Community SaaS) is launch-ready without FinCrime.** Before
+  this release, a deployment offering the outcome workflow modules
+  (`payment_exception`, `support_refund`) without FinCrime answered every
+  `POST /api/v1/billing/checkout`, and every governed call from a tenant under
+  the paid gate, with `503 hosted_paid_launch_not_accepted`. The launch now
+  requires the two outcome workflow modules and the security and outcome
+  workflow acceptances. A deployment that also configures FinCrime is
+  launch-ready only when FinCrime's own acceptance holds. Self-hosted
+  deployments are unaffected (#4846).
+
+### Enterprise
+
+- No Enterprise-only changes. Released in lockstep at v11.5.2.
+
+### Migration
+
+- None. No schema or configuration change; upgrading from v11.5.1 moves the
+  agent image and the version string.
+
 ## [11.5.1] - 2026-11-14: Deployable RDS engine versions for fresh stacks
 
 > **Patch over v11.5.0.** Same source and behaviour as v11.5.0; the binaries

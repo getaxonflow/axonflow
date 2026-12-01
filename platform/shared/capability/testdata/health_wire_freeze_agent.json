@@ -92,7 +92,7 @@
   {
     "name": "plugin_claim_license",
     "since": "7.7.0",
-    "description": "Stripe-driven Pro v1 plugin license issuance (POST /api/v1/billing/stripe-webhook) + per-request X-License-Token validation (Community SaaS only)"
+    "description": "Stripe-driven Hosted Starter subscription billing (POST /api/v1/billing/stripe-webhook, Community SaaS only); the Plugin Pro licence it once issued and validated is retired (#4821)"
   },
   {
     "name": "v1_pro_upgrade_envelope",
@@ -102,12 +102,12 @@
   {
     "name": "v1_pro_mcp_tools",
     "since": "7.8.0",
-    "description": "Five new MCP tools on /api/v1/mcp-server (axonflow_get_tenant_id, axonflow_request_approval, axonflow_create_tenant_policy, axonflow_get_cost_estimate, axonflow_list_pro_features) with tier-aware tools/list filtering and graduated FreeUsageLimit gates"
+    "description": "Five new MCP tools on /api/v1/mcp-server (axonflow_get_tenant_id, axonflow_request_approval, axonflow_create_tenant_policy, axonflow_get_cost_estimate, axonflow_list_hosted_starter_features; axonflow_list_pro_features answers as a deprecated, unlisted alias until a later minor) with tier-aware tools/list filtering and graduated FreeUsageLimit gates"
   },
   {
     "name": "v1_pro_graduated_freemium",
     "since": "7.8.0",
-    "description": "Free tier exposes a taste of Pro capabilities — a HITL approval cap per rolling 7d — with structured 403 envelope on cap-hit; Pro tier raises the cap (Community SaaS only)"
+    "description": "Free tier exposes a taste of Hosted Starter capabilities — a HITL approval cap per rolling 7d — with structured 403 envelope on cap-hit; Hosted Starter raises the cap (Community SaaS only)"
   },
   {
     "name": "decision_obligations",
@@ -158,5 +158,10 @@
     "name": "field_redact_parameters",
     "since": "11.1.0",
     "description": "Hand back the redaction's masked request parameters. Under an organization's pii=redact posture, a check-input (POST /api/v1/mcp/check-input) or check_policy tool call whose PII sits in the request parameters is answered with redacted_parameters: one entry per masked parameter, carrying the masked text the request pass scanned it as (a string or number as its text, a map or list as its JSON serialisation masked as one text), beside redacted_statement whenever the statement itself was masked. The caller MUST run the tool on the masked parameters instead of the originals; a caller that reads neither member runs the tool on raw PII while the audit row records a redaction. So the hand-back is asked of a DECLARATION: only an enforcement point that declared field_redact at schema version 2 in X-Axonflow-PEP-Handshake receives it. Version 1 stays the statement-only wire, matching is exact, an absent handshake is not admitted, and every other caller keeps the refusal - 403 unsupported_obligation on check-input, and on the check_policy tool the same refusal arrives in the JSON-RPC result as allowed false with a block_reason and no HTTP status, so a tool caller must branch on the result, not on a status - whose block_reason names the obligation, the policy that attached it, the masked parameter's KEY and the missing field_redact@2, never a value or its masked text. A client that substitutes both declares field_redact@1 and @2. The audit row names what was masked, statement and parameters.<key>. EDITION SPLIT: deciding on the declaration is Enterprise; a Community build never hands parameters back and answers the same 403 whatever is declared (ADR-066 decision 5), so a client must branch on the response, not on this name alone"
+  },
+  {
+    "name": "proxy_inline_redaction",
+    "since": "11.6.0",
+    "description": "Proxy Mode discharges a required redaction itself. Under an organization's pii=redact posture, a prompt request (request types chat, llm_chat, completion, multi-agent-plan, generate-plan) on POST /api/request has its detected values masked in line, and the masked text is what the model receives; the response carries redacted: true and redacted_fields naming what was masked (query, context.<key>). Before 11.6.0 the same request was refused with unsupported_obligation. Every other request type (sql, mcp-query, execute-plan and the rest) is run or looked up as sent, so it keeps the refusal, whose reason now names POST /api/v1/mcp/check-input as the route that performs the redaction."
   }
 ]

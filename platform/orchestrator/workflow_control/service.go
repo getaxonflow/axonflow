@@ -51,6 +51,9 @@ type StepGateContext struct {
 	Email       string
 	ClientID    string
 	ToolContext *ToolContext
+	// Requester is the party a hold of this gate is raised for
+	// (StepGateRequest.Requester).
+	Requester string
 
 	// Retry-aware policy fields (Issue #1673 Phase 1).
 	// Populated by the service layer from the existing workflow_steps row
@@ -106,6 +109,18 @@ type StepGateEvaluation struct {
 	SubjectType      string
 	PolicyBundle     string
 	EngineDecisionID string
+}
+
+// OverrideEvaluation is the evaluation a gate override records: the execution
+// mode's own hold, which asks no policy. MAP confirm/step modes hold a step the
+// multi-agent plane allows with it (their floor, #4779), so the floor a
+// GateEvaluator writes is this one, byte for byte.
+func OverrideEvaluation(d GateDecision) *StepGateEvaluation {
+	return &StepGateEvaluation{
+		Decision:  d,
+		Reason:    "Gate override: execution mode requires " + string(d),
+		PolicyIDs: []string{"execution-mode-override"},
+	}
 }
 
 // unwiredPolicyEvaluator is the evaluator a Service gets when none is wired.
@@ -944,7 +959,10 @@ func (s *Service) StepGate(ctx context.Context, workflowID string, stepID string
 	// step that has a pending approval returns the cached require_approval decision
 	// instead of an error. GateOverride (MAP confirm/step modes) bypasses the cache
 	// because those modes have their own evaluator-level caching via sync.Map.
-	if retryPolicy == RetryPolicyIdempotent && req.GateOverride == nil && existing != nil {
+	if req.GateOverride != nil && req.GateEvaluator != nil {
+		return nil, fmt.Errorf("a step gate takes a gate override or a gate evaluator, not both")
+	}
+	if retryPolicy == RetryPolicyIdempotent && req.GateOverride == nil && req.GateEvaluator == nil && existing != nil {
 		// The cached decision was made over the step input it was gated with.
 		// A retry presenting other input is refused, never served that decision
 		// (#4249 row 5666236540), and neither is a retry with another tool
@@ -1019,6 +1037,7 @@ func (s *Service) StepGate(ctx context.Context, workflowID string, stepID string
 		Email:       req.Email,
 		ClientID:    clientID,
 		ToolContext: req.ToolContext,
+		Requester:   req.Requester,
 	}
 	// Issue #1673 Phase 1: populate retry-context fields on the gate context
 	// so policy conditions like step.gate_count > 1 work correctly on the
@@ -1028,13 +1047,16 @@ func (s *Service) StepGate(ctx context.Context, workflowID string, stepID string
 	// Evaluate policies (or use override for MAP confirm/step modes)
 	var evaluation *StepGateEvaluation
 	if req.GateOverride != nil {
-		evaluation = &StepGateEvaluation{
-			Decision:  *req.GateOverride,
-			Reason:    "Gate override: execution mode requires " + string(*req.GateOverride),
-			PolicyIDs: []string{"execution-mode-override"},
-		}
+		evaluation = OverrideEvaluation(*req.GateOverride)
+	} else if req.GateEvaluator != nil {
+		// The calling plane decides this gate (#4779): MAP confirm/step holds.
+		evaluation = req.GateEvaluator.EvaluateStepGate(ctx, gateCtx)
 	} else {
 		evaluation = s.policyEvaluator.EvaluateStepGate(ctx, gateCtx)
+	}
+	if evaluation == nil {
+		// An evaluator that answers nothing decided nothing: withheld.
+		evaluation = unwiredPolicyEvaluator{}.EvaluateStepGate(ctx, gateCtx)
 	}
 
 	// Convert step input to JSON for storage
@@ -1374,6 +1396,15 @@ func (s *Service) ApproveStep(ctx context.Context, workflowID, stepID, tenantID,
 		return err
 	}
 
+	// #4724: a step whose approval names a reviewer clause is approved only by
+	// a verified reviewer the clause admits, and is recorded under that
+	// reviewer's email, never a caller-chosen id or "system".
+	if gated, err := s.checkStepReviewer(ctx, workflow, stepID, "approve"); err != nil {
+		return err
+	} else if gated {
+		approvedBy = stepReviewerFrom(ctx).Email
+	}
+
 	if err := s.repo.UpdateStepApproval(ctx, workflowID, stepID, ApprovalStatusApproved, approvedBy, comment); err != nil {
 		return fmt.Errorf("failed to approve step: %w", err)
 	}
@@ -1465,6 +1496,13 @@ func (s *Service) RejectStep(ctx context.Context, workflowID, stepID, tenantID, 
 
 	if step.ApprovalStatus == nil || *step.ApprovalStatus != ApprovalStatusPending {
 		return fmt.Errorf("step is not pending approval")
+	}
+
+	// #4724: a reject is a review too; the same clause decides who may give it.
+	if gated, err := s.checkStepReviewer(ctx, workflow, stepID, "reject"); err != nil {
+		return err
+	} else if gated {
+		rejectedBy = stepReviewerFrom(ctx).Email
 	}
 
 	if err := s.repo.UpdateStepApproval(ctx, workflowID, stepID, ApprovalStatusRejected, rejectedBy, reason); err != nil {
@@ -1972,6 +2010,12 @@ func (s *Service) CleanupStaleWorkflows(ctx context.Context, inactiveDuration ti
 // GetCheckpoints returns all checkpoints for a workflow, ordered by step_index.
 // Available to all tiers (Community can see checkpoints but not resume from them).
 func (s *Service) GetCheckpoints(ctx context.Context, workflowID, tenantID, orgID string) (*CheckpointListResponse, error) {
+	// #4773: every repository read is org-scoped from the context; without the
+	// bound scope the read answered "workflow not found" for every workflow.
+	ctx, scopeErr := bindWorkflowScope(ctx, tenantID, orgID)
+	if scopeErr != nil {
+		return nil, fmt.Errorf("%s: %w", workflowID, ErrWorkflowNotFound)
+	}
 	workflow, err := s.repo.GetByID(ctx, workflowID)
 	if err != nil {
 		return nil, err
@@ -2000,6 +2044,11 @@ func (s *Service) GetCheckpoints(ctx context.Context, workflowID, tenantID, orgI
 // resumeFromCheckpointInternal for why it is the live header and not the
 // checkpoint's stored actor).
 func (s *Service) ResumeFromLastCheckpoint(ctx context.Context, workflowID, tenantID, orgID, email string) (*ResumeFromCheckpointResponse, error) {
+	// #4773: bound as ResumeFromCheckpoint binds it (see GetCheckpoints).
+	ctx, scopeErr := bindWorkflowScope(ctx, tenantID, orgID)
+	if scopeErr != nil {
+		return nil, fmt.Errorf("%s: %w", workflowID, ErrWorkflowNotFound)
+	}
 	workflow, err := s.repo.GetByID(ctx, workflowID)
 	if err != nil {
 		return nil, err
@@ -2272,6 +2321,12 @@ func (s *Service) CurrentApprovalID(ctx context.Context, workflowID, stepID, ten
 	// The queue's RLS scope comes from the workflow row, as the mirror's
 	// resolve does (resolveHITLMirror), never from the caller's headers: a
 	// header that authorizes after trimming would scope the lookup to no row.
+	// The workflow row itself is read under the caller's bound scope (#4773:
+	// unbound, every read failed and no approval id was ever projected).
+	ctx, scopeErr := bindWorkflowScope(ctx, tenantID, orgID)
+	if scopeErr != nil {
+		return ""
+	}
 	workflow, err := s.repo.GetByID(ctx, workflowID)
 	if err != nil || !workflowBelongsTo(workflow, tenantID, orgID) {
 		s.logger.Printf("[WorkflowControl] approval id for workflow=%s step=%s not projected: the workflow could not be read for its scope",
