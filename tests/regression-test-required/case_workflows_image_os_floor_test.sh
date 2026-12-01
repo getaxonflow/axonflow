@@ -26,7 +26,7 @@ test -f "$DOCKERFILE" || fail "the case-workflows Dockerfile is missing"
 # another frontend, or any directive at all, is a difference here.
 test "$(head -c 3 "$DOCKERFILE" | od -An -tx1 | tr -d ' \n')" != "efbbbf" \
   || fail "the file starts with a byte-order mark, which BuildKit strips and the checks below do not"
-test "$(head -n 1 "$DOCKERFILE")" = 'FROM python:3.12-alpine3.23@sha256:e0e17c55a255d32e515d3ae66577578f2a439ebe92cd4a8b69fc29421bbdba7d' \
+test "$(head -n 1 "$DOCKERFILE")" = 'FROM public.ecr.aws/docker/library/python:3.12-alpine3.23@sha256:e0e17c55a255d32e515d3ae66577578f2a439ebe92cd4a8b69fc29421bbdba7d' \
   || fail "line 1 must be the digest-pinned FROM (no parser directive is used here), got: $(head -n 1 "$DOCKERFILE")"
 # BuildKit parses INSTRUCTIONS, not lines: it accepts leading whitespace and
 # lowercase keywords, joins a `\`+newline continuation by appending the next
@@ -57,7 +57,7 @@ fi
 if grep -Eq '^(RUN|COPY|ADD) .*<<' <<<"$joined"; then
   fail "a heredoc instruction would run text the keyword gate cannot classify; this Dockerfile uses none (BuildKit accepts spellings such as <<\\CMD, so << is refused outright)"
 fi
-grep -Eq '^FROM python:3\.12-alpine3\.23@sha256:[0-9a-f]{64}$' <<<"$joined" \
+grep -Eq '^FROM public\.ecr\.aws/docker/library/python:3\.12-alpine3\.23@sha256:[0-9a-f]{64}$' <<<"$joined" \
   || fail "the base image is not the digest-pinned python:3.12-alpine3.23"
 # Exact line, not a substring: a trailing `|| true` or `;` would ride along.
 # Every occurrence of the floor is derived from FLOOR, so a bump is one edit.
@@ -75,7 +75,7 @@ test -n "$upgrade_line" && test -n "$user_line" && test "$upgrade_line" -lt "$us
 # so the durable guard is equality, and a path the shell spells or an extra
 # instruction anywhere is a difference here. Re-pin deliberately with a change.
 expected_canon="$(cat <<'GOLDEN'
-FROM python:3.12-alpine3.23@sha256:e0e17c55a255d32e515d3ae66577578f2a439ebe92cd4a8b69fc29421bbdba7d
+FROM public.ecr.aws/docker/library/python:3.12-alpine3.23@sha256:e0e17c55a255d32e515d3ae66577578f2a439ebe92cd4a8b69fc29421bbdba7d
 RUN apk add --no-cache --upgrade 'krb5-libs>=1.22.3-r0' && v="$(apk list -I krb5-libs | sed -n 's/^krb5-libs-\([^ ]*\) .*/\1/p')" && c="$(apk version -t "$v" 1.22.3-r0 2>/dev/null || true)" && echo "krb5-libs installed=${v:-none} floor=1.22.3-r0 compare=${c:-unparseable}" && case "$c" in '='|'>') true ;; *) false ;; esac
 ARG AXONFLOW_VERSION=unreleased
 LABEL org.opencontainers.image.version=$AXONFLOW_VERSION
@@ -127,7 +127,7 @@ if [ -z "${CASE_WORKFLOWS_CONTRACT_NO_MUTATE:-}" ]; then
   awk '{ print } /^FROM / && !d { print "shell [\"/bin/sh\", \"-c\", \"true\"]"; d = 1 }' "$DOCKERFILE" > "$work/shell-override.Dockerfile"
   expect_mutant_fails shell-override "SHELL instruction would neuter"
   # 6. the base moved to a floating tag
-  sed 's/^FROM python:3.12-alpine3.23@sha256:[0-9a-f]*$/FROM python:3.12-alpine3.23/' "$DOCKERFILE" > "$work/floating-base.Dockerfile"
+  sed 's|^FROM public.ecr.aws/docker/library/python:3.12-alpine3.23@sha256:[0-9a-f]*$|FROM public.ecr.aws/docker/library/python:3.12-alpine3.23|' "$DOCKERFILE" > "$work/floating-base.Dockerfile"
   expect_mutant_fails floating-base "digest-pinned"
   # 7. the upgrade moved below USER
   python3 - "$DOCKERFILE" "$work/after-user.Dockerfile" <<'PY'

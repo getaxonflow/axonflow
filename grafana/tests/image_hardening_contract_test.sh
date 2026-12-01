@@ -65,11 +65,11 @@ test -z "$(awk '/^FROM / { exit } NF' <<<"${canon}")" \
   || fail "instructions precede the first FROM: $(awk '/^FROM / { exit } NF' <<<"${canon}" | head -1)"
 
 # --- base image -----------------------------------------------------------------
-grep -Fxq 'FROM grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream' "${DOCKERFILE}" \
+grep -Fxq 'FROM mirror.gcr.io/grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream' "${DOCKERFILE}" \
   || fail "Grafana slim base must be 13.3.1 (first 13.3 with x/net v0.62.0 in the server), pinned by manifest digest, as the grafana-upstream stage"
 grep -Fxq 'FROM grafana-upstream AS runtime-base' "${DOCKERFILE}" \
   || fail "runtime-base must build on the grafana-upstream stage"
-if grep -Eq '^FROM[[:space:]]+grafana/grafana:(latest|10\.|11\.|12\.|13\.3\.0([^@-]|$)|13\.3\.0-slim)' "${DOCKERFILE}"; then
+if grep -Eq '^FROM[[:space:]]+([^[:space:]]*/)?grafana/grafana:(latest|10\.|11\.|12\.|13\.3\.0([^@-]|$)|13\.3\.0-slim)' "${DOCKERFILE}"; then
   fail "Grafana base is floating, non-slim, or from the vulnerable-era release line"
 fi
 # The whole ordered stage list, exactly. BuildKit resolves a DUPLICATED stage
@@ -77,8 +77,8 @@ fi
 # `AS release`) inserted anywhere would replace the proof or the shipped stage
 # while every presence check in this file still passed.
 expected_froms="$(printf '%s\n' \
-  'FROM grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream' \
-  'FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder' \
+  'FROM mirror.gcr.io/grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream' \
+  'FROM public.ecr.aws/docker/library/golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder' \
   'FROM grafana-upstream AS runtime-base' \
   'FROM runtime-base AS otel' \
   'FROM runtime-base AS release')"
@@ -113,7 +113,7 @@ for checksum in \
 done
 
 # --- the from-source backends ---------------------------------------------------
-grep -Fxq 'FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder' "${DOCKERFILE}" \
+grep -Fxq 'FROM public.ecr.aws/docker/library/golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder' "${DOCKERFILE}" \
   || fail "plugin builder must be patched and digest-pinned"
 grep -Fxq 'ARG POSTGRES_PLUGIN_SOURCE_COMMIT=975580aadf51fa075e0181026abd0dcfb9f366dd' "${DOCKERFILE}" \
   || fail "PostgreSQL backend source commit is not pinned"
@@ -243,7 +243,7 @@ stage_text() {
   ' <<<"${canon}"
 }
 expected_plugin_builder="$(cat <<'GOLDEN'
-FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder
+FROM public.ecr.aws/docker/library/golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG XNET_VERSION=v0.62.0
@@ -276,6 +276,7 @@ ARG PROMETHEUS_PLUGIN_VERSION=13.2.6
 ARG POSTGRES_PLUGIN_VERSION=13.0.5
 ENV GF_PLUGINS_PREINSTALL_DISABLED=true GF_PLUGINS_PREINSTALL_AUTO_UPDATE=false GF_PLUGINS_PLUGIN_ADMIN_ENABLED=false GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS=grafana-postgresql-datasource,prometheus GF_PLUGIN_CANVAS_AS_EXTERNAL=false
 USER root
+RUN apk upgrade --no-cache libssl3 libcrypto3
 RUN set -eux; case "${TARGETARCH}" in amd64) prometheus_sha="1384e582886998c505be71e33a7e6ab05eebb45aae5dd997a4bcfab478e6f503"; postgres_sha="094c42befc67a484381b78d385bf759b9166f27d27cdcc620503c0964b3ba270" ;; arm64) prometheus_sha="524b5825594ab292f09ea55bc005ad59ce9c51847725d5fdbc5ad3e23fb6c06c"; postgres_sha="7c1569c906d99b2ad49ef6ab8abe8b0bb3b679577c6f8a72bbc8b06b1460d4f0" ;; *) echo "unsupported release architecture: ${TARGETARCH}" >&2; exit 1 ;; esac; prometheus_archive="/tmp/prometheus.zip"; postgres_archive="/tmp/postgres.zip"; wget -q -O "${prometheus_archive}" "https://github.com/grafana/grafana-prometheus-datasource/releases/download/v${PROMETHEUS_PLUGIN_VERSION}/prometheus-${PROMETHEUS_PLUGIN_VERSION}.linux_${TARGETARCH}.zip"; wget -q -O "${postgres_archive}" "https://github.com/grafana/grafana-postgresql-datasource/releases/download/v${POSTGRES_PLUGIN_VERSION}/grafana-postgresql-datasource-${POSTGRES_PLUGIN_VERSION}.linux_${TARGETARCH}.zip"; echo "${prometheus_sha} ${prometheus_archive}" | sha256sum -c -; echo "${postgres_sha} ${postgres_archive}" | sha256sum -c -; unzip -q "${prometheus_archive}" -d /usr/share/grafana/data/plugins-bundled; unzip -q "${postgres_archive}" -d /usr/share/grafana/data/plugins-bundled; test -x "/usr/share/grafana/data/plugins-bundled/prometheus/gpx_grafana-prometheus-datasource_linux_${TARGETARCH}"; test -x "/usr/share/grafana/data/plugins-bundled/grafana-postgresql-datasource/gpx_grafana_postgresql_datasource_linux_${TARGETARCH}"; rm -f /usr/share/grafana/data/plugins-bundled/grafana-postgresql-datasource/MANIFEST.txt; rm -f /usr/share/grafana/data/plugins-bundled/grafana-postgresql-datasource/go_plugin_build_manifest; rm -f /usr/share/grafana/data/plugins-bundled/prometheus/MANIFEST.txt; rm -f /usr/share/grafana/data/plugins-bundled/prometheus/go_plugin_build_manifest; chown -R root:root /usr/share/grafana/data/plugins-bundled; chmod -R a-w /usr/share/grafana/data/plugins-bundled; rm -f "${prometheus_archive}" "${postgres_archive}"
 COPY --from=plugin-builder --chown=root:root --chmod=0555 /out/postgres/ /usr/share/grafana/data/plugins-bundled/grafana-postgresql-datasource/
 COPY --from=plugin-builder --chown=root:root --chmod=0555 /out/prometheus/ /usr/share/grafana/data/plugins-bundled/prometheus/
@@ -300,7 +301,7 @@ test "$(stage_text release)" = "${expected_release}" \
   || fail "the normalised release stage differs from its pin (every instruction in a shipped stage is pinned; re-pin deliberately with the change): $(diff <(printf '%s\n' "${expected_release}") <(stage_text release) | head -5 | tr '\n' '|')"
 
 expected_grafana_upstream="$(cat <<'GOLDEN'
-FROM grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream
+FROM mirror.gcr.io/grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream
 GOLDEN
 )"
 test "$(stage_text grafana-upstream)" = "${expected_grafana_upstream}" \

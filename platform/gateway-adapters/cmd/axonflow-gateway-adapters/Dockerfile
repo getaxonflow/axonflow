@@ -13,7 +13,7 @@
 
 # Cross-compile on the build platform (CGO_ENABLED=0 → no emulation needed for
 # the compile step; TARGETOS/TARGETARCH are provided by buildx per platform leg).
-FROM --platform=$BUILDPLATFORM golang:1.26.10-alpine AS builder
+FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.26.10-alpine AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -31,7 +31,7 @@ ARG TARGETARCH
 # emitter contract is to swallow a non-2xx. The adapter's startup ping would
 # therefore have been dropped with HTTP 400, silently, forever — the exact
 # invisibility this train is closing.
-ARG AXONFLOW_VERSION=11.6.1
+ARG AXONFLOW_VERSION=11.7.0
 
 RUN apk add --no-cache git ca-certificates
 
@@ -97,9 +97,14 @@ RUN go mod init axonflow.local/grpc-health-probe-build && \
 WORKDIR /go/src/axonflow
 
 # Final stage - minimal runtime image
-FROM alpine:3.24
+FROM public.ecr.aws/docker/library/alpine:3.24
 
-ARG AXONFLOW_VERSION=11.6.1
+# CVE-2026-124709: the alpine 3.24 image ships libssl3/libcrypto3 3.5.9-r0/-r1; the
+# fixed 3.5.9-r2 (or later) is in alpine v3.24/main. Upgrade only these two packages until the
+# base image carries the fix (then this line is a no-op and can go).
+RUN apk upgrade --no-cache libssl3 libcrypto3
+
+ARG AXONFLOW_VERSION=11.7.0
 ARG GIT_COMMIT=unknown
 ARG BUILD_DATE=unknown
 ENV AXONFLOW_VERSION=${AXONFLOW_VERSION}

@@ -1,5 +1,5 @@
 # Multi-stage build for AxonFlow Agent
-FROM golang:1.26.10-alpine AS builder
+FROM public.ecr.aws/docker/library/golang:1.26.10-alpine AS builder
 
 # Build argument for edition (community or enterprise)
 # Default to community - enterprise builds must explicitly set EDITION=enterprise
@@ -11,7 +11,7 @@ ARG EDITION=community
 # — the SAME source as the io.opencontainer.image.version label below, so the
 # baked binary version and the image label never drift. Re-declared here in the
 # builder stage (ARG scope is per-stage); the final stage declares it again.
-ARG AXONFLOW_VERSION=11.6.1
+ARG AXONFLOW_VERSION=11.7.0
 
 # Install git for go modules
 RUN apk add --no-cache git ca-certificates tzdata
@@ -153,7 +153,7 @@ RUN --mount=type=bind,source=.,target=/src \
 # - OSS repo: Only has migrations/core/
 # - Enterprise repo: Has migrations/core/, migrations/enterprise/, migrations/industry/
 # Just copy what exists - no conditional logic needed
-FROM alpine:3.24 AS migrations-prep
+FROM public.ecr.aws/docker/library/alpine:3.24 AS migrations-prep
 
 # Copy migrations directory as-is from the repo
 COPY migrations/ /migrations/
@@ -179,9 +179,14 @@ RUN set -e && \
     echo "Total: $total migration files"
 
 # Final stage - minimal runtime image
-FROM alpine:3.24
+FROM public.ecr.aws/docker/library/alpine:3.24
 
-ARG AXONFLOW_VERSION=11.6.1
+# CVE-2026-124709: the alpine 3.24 image ships libssl3/libcrypto3 3.5.9-r0/-r1; the
+# fixed 3.5.9-r2 (or later) is in alpine v3.24/main. Upgrade only these two packages until the
+# base image carries the fix (then this line is a no-op and can go).
+RUN apk upgrade --no-cache libssl3 libcrypto3
+
+ARG AXONFLOW_VERSION=11.7.0
 ENV AXONFLOW_VERSION=${AXONFLOW_VERSION}
 
 # AWS Marketplace metadata

@@ -10,6 +10,62 @@ community mirror, **Enterprise** changes are EE-only.
 
 ---
 
+## [11.7.0] - 2026-12-01: Public MCP connector sign-in for Claude Code and Cursor
+
+> **Minor release over v11.6.1.** The public MCP connector for AxonFlow
+> Hosted accepts Claude Code and Cursor sign-ins, and a connector setting
+> that is not valid stops the Portal at boot instead of turning sign-in off.
+> The connector stays off until a deployment configures it. No schema change.
+
+### Security
+
+- **The images carry the fixed OpenSSL package (CVE-2026-124709).** The Alpine 3.24 base images shipped `libssl3` and `libcrypto3` 3.5.9-r0 or -r1. The agent, orchestrator, customer portal, customer portal UI, gateway adapters, Prometheus and Grafana images now install the fixed version, 3.5.9-r2 or later (the v11.7.0 builds get 3.5.10-r0). The AxonFlow Go services (agent, orchestrator, customer portal and gateway adapters) are built without cgo and do not load the system OpenSSL library.
+- **Grafana: CVE-2026-137181 in the upstream Grafana binary is not yet fixed upstream.** It is in the OpenFGA library (v1.18.3) that Grafana 13.3 embeds. Grafana runs that engine only when its experimental `zanzana` feature flag is on. The flag is off by default, and the AxonFlow deployments do not set it. The release builder records this as a reviewed exception, which expires on 2026-12-31. Grafana is upgraded when a release carries OpenFGA 1.23.0 or later.
+
+### Enterprise
+
+#### Added
+
+- **Claude Code can sign in to the public MCP connector.** Claude Code's
+  client metadata document (`https://claude.ai/oauth/claude-code-client-metadata`)
+  is in the default `ConnectorOAuthCIMDClientIDs`. A client's registered
+  loopback redirect (`http://127.0.0.1`, `http://localhost` or `http://[::1]`)
+  now matches a requested redirect on any port, as RFC 8252 section 7.3
+  requires. The scheme, host, path and query must still match exactly, and
+  `localhost` and `127.0.0.1` stay distinct. Every other redirect is still
+  compared exactly. The token endpoint still compares the exact redirect the
+  authorization used.
+- **Native-app redirects for Cursor.** The new setting
+  `AXONFLOW_OAUTH_NATIVE_REDIRECT_URIS` (template parameter
+  `ConnectorOAuthNativeRedirectURIs`, empty by default) holds exact
+  private-use-scheme redirects such as
+  `cursor://anysphere.cursor-mcp/oauth/callback` (RFC 8252 section 7.1). An
+  entry must have a non-web scheme, a path, and no userinfo or fragment. No
+  default admits Cursor: a deployment that admits it sets this parameter and
+  adds `https://www.cursor.com/agents/mcp/oauth/callback` to
+  `ConnectorOAuthRedirectURIs`.
+- **Approving a sign-in for a native app.** When the redirect is a native-app
+  redirect, the consent page lets the browser follow it (CSP `form-action`
+  carries the redirect's scheme, from the deployment's own allowlist only).
+  Allow answers a page with a link that opens the app with the code, and Deny
+  still redirects to the app with `access_denied`. A grant whose code was
+  never redeemed is removed an hour after the code expired.
+- The sign-in pages name a native-app redirect as "an app on this computer",
+  and say so when a verified client is sent back to a loopback redirect.
+
+#### Fixed
+
+- **An invalid connector OAuth setting no longer turns sign-in off for every
+  client.** Before, one entry in `AXONFLOW_OAUTH_REDIRECT_URIS` or
+  `AXONFLOW_OAUTH_CIMD_CLIENT_IDS` that was not an absolute https URL emptied
+  the whole connector OAuth configuration, while the Portal stayed healthy.
+  Now, once any connector OAuth variable is set, every value must be valid,
+  and the Portal refuses to start, naming the variable and the entry. With no
+  connector variable set, the Portal starts as before. The template's
+  `ConnectorOAuthRedirectURIs` and `ConnectorOAuthCIMDClientIDs` admit only
+  comma-separated https URLs, so a bad value fails when the change set is
+  created.
+
 ## [11.6.1] - 2026-12-01: Orchestrator audit records stored on Hosted
 
 > **Patch over v11.6.0.** One fix: on Hosted (Community SaaS), audit
