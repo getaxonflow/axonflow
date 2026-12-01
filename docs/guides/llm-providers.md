@@ -30,7 +30,7 @@
 
 **Last Updated:** February 2026
 
-**Platform Version:** 11.6.1 | **SDK Version:** 9.5.1
+**Platform Version:** 11.7.0 | **SDK Version:** 9.5.1
 
 ## Overview
 

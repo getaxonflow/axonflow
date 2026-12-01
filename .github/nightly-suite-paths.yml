@@ -313,6 +313,8 @@ suites:
   - ee/platform/customer-portal/middleware/ratelimit.go
   - ee/platform/customer-portal-ui/app/oauth/**
   - ee/platform/customer-portal-ui/app/.well-known/**
+  - ee/platform/customer-portal-ui/e2e/wt4766/**
+  - ee/platform/customer-portal-ui/playwright.wt4766.config.ts
   - ee/platform/customer-portal-ui/lib/proxy.ts
   - migrations/community-saas/**
   - platform/agent/hosted_rls_boot.go

@@ -23,9 +23,9 @@
 
 # Upstream Grafana, digest-pinned. 13.3.1 is the first 13.3 release whose own
 # server binary embeds x/net v0.62.0 (13.3.0 embedded v0.61.0).
-FROM grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream
+FROM mirror.gcr.io/grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream
 
-FROM golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder
+FROM public.ecr.aws/docker/library/golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -126,6 +126,11 @@ ENV GF_PLUGINS_PREINSTALL_DISABLED=true \
     GF_PLUGIN_CANVAS_AS_EXTERNAL=false
 
 USER root
+
+# CVE-2026-124709: the alpine 3.24 base of the upstream grafana image ships
+# libssl3/libcrypto3 3.5.9-r0; the fixed 3.5.9-r2 (or later) is in alpine v3.24/main. Upgrade
+# only these two packages until the base image carries the fix.
+RUN apk upgrade --no-cache libssl3 libcrypto3
 
 RUN set -eux; \
     case "${TARGETARCH}" in \

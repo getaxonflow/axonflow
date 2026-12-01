@@ -1,6 +1,6 @@
 # AxonFlow Documentation
 
-**Last Updated: November 2026** | **Platform Version:** v11.6.1 | **SDK Version:** v9.5.1 (Python / Go / TypeScript / Java) | **Rust SDK Version:** v0.12.1 (preview)
+**Last Updated: November 2026** | **Platform Version:** v11.7.0 | **SDK Version:** v9.5.1 (Python / Go / TypeScript / Java) | **Rust SDK Version:** v0.12.1 (preview)
 
 Public documentation for AxonFlow - synced to the Community Edition repository.
 
