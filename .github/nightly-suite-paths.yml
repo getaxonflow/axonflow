@@ -324,6 +324,16 @@ suites:
   - docker-compose.enterprise.yml
   - docker-compose.community-saas.yml
   - .github/workflows/connector-oauth-e2e.yml
+  hosted-orchestrator-audit-rls-e2e.yml:
+  - runtime-e2e/4932_hosted_orchestrator_audit_rls/**
+  - platform/orchestrator/audit_logger.go
+  - platform/agent/rls/**
+  - migrations/community-saas/192_hosted_customer_data_rls.sql
+  - scripts/operators/provision-app-role.sh
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - docker-compose.community-saas.yml
+  - .github/workflows/hosted-orchestrator-audit-rls-e2e.yml
   portal-shared-limits-e2e.yml:
   - runtime-e2e/4820_portal_shared_rate_limits/**
   - runtime-e2e/2330_forgot_password_email/fake_resend.py

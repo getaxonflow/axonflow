@@ -3901,16 +3901,36 @@ func auditToolCallHandler(w http.ResponseWriter, r *http.Request) {
 	// original audit_id byte-for-byte — no double-counted metrics, no
 	// duplicate audit row (#2420).
 	idempotency.Wrap(w, r, orchIdempStore, idempOrgID, tenantID, "audit.tool-call", func(w http.ResponseWriter, r *http.Request) {
-		auditEntry := auditLogger.LogToolCallAudit(r.Context(), &req)
-
-		auditID := ""
+		// #4932: the row is written before the answer. A 201 with an
+		// audit_id means the row is stored; when it is not, the answer is
+		// 503 with no audit_id (5xx is not cached, so a retry with the same
+		// Idempotency-Key writes again), or 422 when the record's own
+		// content is what Postgres refused. Until #4932 this acknowledged a
+		// queued row that Hosted's RLS then refused.
+		var auditID string
 		var ts time.Time
-		if auditEntry != nil {
-			auditID = auditEntry.ID
-			ts = auditEntry.Timestamp
+		if auditLogger == nil {
+			// Not reached in a running orchestrator: NewAuditLogger never
+			// returns nil (with no database it returns a logger with no
+			// writer, and RecordToolCallAudit then answers 503 below). Only a
+			// test that sets no logger takes this branch; it keeps the answer
+			// those tests have always had.
+			auditID, ts = generateAuditID(), time.Now().UTC()
 		} else {
-			auditID = generateAuditID()
-			ts = time.Now().UTC()
+			auditEntry, recErr := auditLogger.RecordToolCallAudit(r.Context(), &req)
+			if errors.Is(recErr, errAuditRowRejected) {
+				// The record's own content cannot be stored: the same request
+				// fails the same way, so this is not a 503 and carries no
+				// Retry-After.
+				sendErrorResponse(w, "The tool-call audit record was not stored: its content cannot be stored as sent", http.StatusUnprocessableEntity)
+				return
+			}
+			if recErr != nil {
+				w.Header().Set("Retry-After", "5")
+				sendErrorResponse(w, "The tool-call audit record could not be stored; retry", http.StatusServiceUnavailable)
+				return
+			}
+			auditID, ts = auditEntry.ID, auditEntry.Timestamp
 		}
 
 		w.Header().Set("Content-Type", "application/json")

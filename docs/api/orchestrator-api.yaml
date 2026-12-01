@@ -51,7 +51,7 @@ info:
   # 1.1.0 through 139 commits between them. Kept true by
   # tests/regression-test-required/api_spec_coverage_test.sh, and WRITTEN by
   # scripts/docs/stamp-docs-versions.py.
-  version: 11.6.0
+  version: 11.6.1
   contact:
     name: AxonFlow Support
     url: https://getaxonflow.com/support
@@ -4141,6 +4141,34 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '403':
           description: Client ID does not match tenant scope, or request not routed through Agent gateway
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: >-
+            The record was not stored because its own content cannot be stored
+            (for example a value longer than its column). The same request
+            fails the same way; do not retry it unchanged. No `audit_id` is
+            returned.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '503':
+          description: >-
+            The record was not stored (the audit database is unavailable, or
+            the write did not finish within 3 seconds). No `audit_id` is
+            returned. Retry after the `Retry-After` interval. Since v11.6.1 a
+            201 means the row is stored; earlier versions answered 201 once
+            the row was queued. If the connection is lost after the database
+            commits, this answer can be given for a row that exists, and a
+            retry then stores a second row.
+          headers:
+            Retry-After:
+              description: Seconds to wait before retrying.
+              schema:
+                type: integer
           content:
             application/json:
               schema:

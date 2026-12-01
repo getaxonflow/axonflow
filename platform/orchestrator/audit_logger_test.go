@@ -4,8 +4,10 @@
 package orchestrator
 
 import (
+	"axonflow/platform/agent"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -416,190 +418,119 @@ func TestDetectComplianceFlags(t *testing.T) {
 
 // TestBatchWriter_Write verifies batch writing to database
 func TestBatchWriter_Write(t *testing.T) {
+	// #4932: one transaction per organization, scoped with set_config, and a
+	// savepoint per row, so one failing row rolls back alone.
+	args := make([]driver.Value, 30)
+	for i := range args {
+		args[i] = sqlmock.AnyArg()
+	}
+	scoped := func(mock sqlmock.Sqlmock, org string) {
+		mock.ExpectBegin()
+		mock.ExpectExec(`SELECT set_config\('app.current_org_id', \$1, true\)`).WithArgs(org).WillReturnResult(sqlmock.NewResult(0, 0))
+	}
+	row := func(mock sqlmock.Sqlmock, err error) {
+		mock.ExpectExec("SAVEPOINT audit_row").WillReturnResult(sqlmock.NewResult(0, 0))
+		e := mock.ExpectExec("INSERT INTO audit_logs").WithArgs(args...)
+		if err != nil {
+			e.WillReturnError(err)
+			mock.ExpectExec("ROLLBACK TO SAVEPOINT audit_row").WillReturnResult(sqlmock.NewResult(0, 0))
+			return
+		}
+		e.WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectExec("RELEASE SAVEPOINT audit_row").WillReturnResult(sqlmock.NewResult(0, 0))
+	}
+	rowSecurity := func(mock sqlmock.Sqlmock, active bool) {
+		mock.ExpectQuery(`SELECT row_security_active\('audit_logs'::regclass\)`).
+			WillReturnRows(sqlmock.NewRows([]string{"row_security_active"}).AddRow(active))
+	}
+	// rowStoredAs is row for a stored row, asserting the org_id it binds ($9).
+	rowStoredAs := func(mock sqlmock.Sqlmock, org string) {
+		withOrg := append([]driver.Value(nil), args...)
+		withOrg[8] = org
+		mock.ExpectExec("SAVEPOINT audit_row").WillReturnResult(sqlmock.NewResult(0, 0))
+		mock.ExpectExec("INSERT INTO audit_logs").WithArgs(withOrg...).WillReturnResult(sqlmock.NewResult(1, 1))
+		mock.ExpectExec("RELEASE SAVEPOINT audit_row").WillReturnResult(sqlmock.NewResult(0, 0))
+	}
+	entry := func(id, org string) *AuditEntry {
+		return &AuditEntry{ID: id, RequestID: "req_" + id, Timestamp: time.Now(), OrgID: org}
+	}
 	tests := []struct {
 		name        string
 		entries     []*AuditEntry
-		setupMock   func(sqlmock.Sqlmock)
+		setupMock   func(mock sqlmock.Sqlmock)
 		expectError bool
 	}{
+		{name: "Empty entries - no database operations", entries: nil, setupMock: func(sqlmock.Sqlmock) {}},
 		{
-			name:    "Empty entries - no database operations",
-			entries: []*AuditEntry{},
+			name:    "Single entry - successful insert",
+			entries: []*AuditEntry{entry("audit_001", "org-a")},
 			setupMock: func(mock sqlmock.Sqlmock) {
-				// Empty batch still begins and commits transaction
-				mock.ExpectBegin()
-				mock.ExpectPrepare("INSERT INTO audit_logs")
+				scoped(mock, "org-a")
+				row(mock, nil)
 				mock.ExpectCommit()
 			},
-			expectError: false,
 		},
 		{
-			name: "Single entry - successful insert",
-			entries: []*AuditEntry{
-				{
-					ID:              "audit_001",
-					RequestID:       "req_001",
-					Timestamp:       time.Now(),
-					UserID:          1,
-					UserEmail:       "test@example.com",
-					UserRole:        "user",
-					ClientID:        "client_001",
-					TenantID:        "tenant_001",
-					RequestType:     "query",
-					Query:           "What is the weather?",
-					QueryHash:       "abc123",
-					PolicyDecision:  "allowed",
-					PolicyDetails:   map[string]interface{}{"risk_score": 0.1},
-					Provider:        "openai",
-					Model:           "gpt-4",
-					ResponseTime:    ptrInt64(150), // #3424: measured provider round trip
-					TokensUsed:      ptrTokens(100),
-					Cost:            ptrCost(0.005),
-					RedactedFields:  []string{},
-					ErrorMessage:    "",
-					ResponseSample:  "The weather is sunny",
-					ComplianceFlags: []string{"gdpr_applicable"},
-					SecurityMetrics: map[string]interface{}{"risk_score": 0.1},
-				},
-			},
+			name:    "Multiple entries - one transaction per organization",
+			entries: []*AuditEntry{entry("audit_002", "org-a"), entry("audit_003", "org-b"), entry("audit_004", "org-a")},
 			setupMock: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin()
-				mock.ExpectPrepare("INSERT INTO audit_logs")
-				mock.ExpectExec("INSERT INTO audit_logs").
-					WithArgs(
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						// #2626: decision_id, plane, correlation_id
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						// #2718: transfer_basis, data_residency
-						sqlmock.AnyArg(), sqlmock.AnyArg(),
-						// #2753: session_id
-						sqlmock.AnyArg(),
-					).
-					WillReturnResult(sqlmock.NewResult(1, 1))
+				scoped(mock, "org-a")
+				row(mock, nil)
+				row(mock, nil)
+				mock.ExpectCommit()
+				scoped(mock, "org-b")
+				row(mock, nil)
 				mock.ExpectCommit()
 			},
-			expectError: false,
 		},
 		{
-			name: "Multiple entries - batch insert",
-			entries: []*AuditEntry{
-				{
-					ID:              "audit_002",
-					RequestID:       "req_002",
-					Timestamp:       time.Now(),
-					UserID:          2,
-					UserEmail:       "user2@example.com",
-					UserRole:        "admin",
-					ClientID:        "client_002",
-					TenantID:        "tenant_002",
-					RequestType:     "mutation",
-					Query:           "Update user profile",
-					QueryHash:       "def456",
-					PolicyDecision:  "allowed",
-					PolicyDetails:   map[string]interface{}{"risk_score": 0.3},
-					Provider:        "anthropic",
-					Model:           "claude-sonnet-4",
-					ResponseTime:    ptrInt64(200), // #3424: measured provider round trip
-					TokensUsed:      ptrTokens(150),
-					Cost:            ptrCost(0.008),
-					RedactedFields:  []string{"email"},
-					ErrorMessage:    "",
-					ResponseSample:  "Profile updated",
-					ComplianceFlags: []string{},
-					SecurityMetrics: map[string]interface{}{"risk_score": 0.3},
-				},
-				{
-					ID:              "audit_003",
-					RequestID:       "req_003",
-					Timestamp:       time.Now(),
-					UserID:          3,
-					UserEmail:       "user3@example.com",
-					UserRole:        "user",
-					ClientID:        "client_003",
-					TenantID:        "tenant_003",
-					RequestType:     "query",
-					Query:           "Get account balance",
-					QueryHash:       "ghi789",
-					PolicyDecision:  "redacted",
-					PolicyDetails:   map[string]interface{}{"risk_score": 0.6},
-					Provider:        "openai",
-					Model:           "gpt-4",
-					ResponseTime:    ptrInt64(180), // #3424: measured provider round trip
-					TokensUsed:      ptrTokens(120),
-					Cost:            ptrCost(0.006),
-					RedactedFields:  []string{"account_number"},
-					ErrorMessage:    "",
-					ResponseSample:  "Balance: [REDACTED]",
-					ComplianceFlags: []string{"sox_relevant", "pii_access"},
-					SecurityMetrics: map[string]interface{}{"risk_score": 0.6},
-				},
-			},
+			name:    "No organization, row security active: stored in the unattributed partition",
+			entries: []*AuditEntry{entry("audit_005", "")},
 			setupMock: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin()
-				mock.ExpectPrepare("INSERT INTO audit_logs")
-				// First entry (30 args: +transfer_basis, data_residency #2718; +session_id #2753)
-				mock.ExpectExec("INSERT INTO audit_logs").
-					WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
-					WillReturnResult(sqlmock.NewResult(1, 1))
-				// Second entry (30 args: +transfer_basis, data_residency #2718; +session_id #2753)
-				mock.ExpectExec("INSERT INTO audit_logs").
-					WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(),
-						sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
-					WillReturnResult(sqlmock.NewResult(2, 1))
+				scoped(mock, agent.UnattributedAuditOrg)
+				rowSecurity(mock, true)
+				rowStoredAs(mock, agent.UnattributedAuditOrg)
 				mock.ExpectCommit()
 			},
-			expectError: false,
 		},
 		{
-			name: "Transaction begin fails",
-			entries: []*AuditEntry{
-				{
-					ID:        "audit_004",
-					RequestID: "req_004",
-					Timestamp: time.Now(),
-				},
-			},
+			// What every deployment without row security stored before #4932,
+			// and what its compliance exports match by tenant.
+			name:    "No organization, row security not active: stored with its empty org_id",
+			entries: []*AuditEntry{entry("audit_005b", "")},
 			setupMock: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin().WillReturnError(fmt.Errorf("connection failed"))
+				scoped(mock, agent.UnattributedAuditOrg)
+				rowSecurity(mock, false)
+				rowStoredAs(mock, "")
+				mock.ExpectCommit()
+			},
+		},
+		{
+			name:    "The row security question fails: the row is reported, not stored blind",
+			entries: []*AuditEntry{entry("audit_005c", "")},
+			setupMock: func(mock sqlmock.Sqlmock) {
+				scoped(mock, agent.UnattributedAuditOrg)
+				mock.ExpectQuery(`SELECT row_security_active\('audit_logs'::regclass\)`).WillReturnError(fmt.Errorf("connection reset"))
+				mock.ExpectRollback()
 			},
 			expectError: true,
 		},
 		{
-			name: "Prepare statement fails",
-			entries: []*AuditEntry{
-				{
-					ID:        "audit_005",
-					RequestID: "req_005",
-					Timestamp: time.Now(),
-				},
-			},
+			name:    "A failing row rolls back alone and is reported",
+			entries: []*AuditEntry{entry("audit_006", "org-a"), entry("audit_007", "org-a")},
 			setupMock: func(mock sqlmock.Sqlmock) {
-				mock.ExpectBegin()
-				mock.ExpectPrepare("INSERT INTO audit_logs").
-					WillReturnError(fmt.Errorf("prepare failed"))
-				mock.ExpectRollback()
+				scoped(mock, "org-a")
+				row(mock, fmt.Errorf("duplicate key"))
+				row(mock, nil)
+				mock.ExpectCommit()
+			},
+			expectError: true,
+		},
+		{
+			name:    "Transaction begin fails",
+			entries: []*AuditEntry{entry("audit_008", "org-a")},
+			setupMock: func(mock sqlmock.Sqlmock) {
+				mock.ExpectBegin().WillReturnError(fmt.Errorf("connection failed"))
 			},
 			expectError: true,
 		},
@@ -607,35 +538,20 @@ func TestBatchWriter_Write(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// Create fresh db and mock for each test
 			db, mock, err := sqlmock.New()
 			if err != nil {
 				t.Fatalf("Failed to create mock DB: %v", err)
 			}
 			defer func() { _ = db.Close() }()
-
-			// Setup mock expectations
 			tt.setupMock(mock)
-
-			// Create batch writer
-			writer := &BatchWriter{
-				db:        db,
-				batchSize: 100,
-				entries:   make([]*AuditEntry, 0),
-			}
-
-			// Execute write
+			writer := &BatchWriter{db: db, batchSize: 100, entries: make([]*AuditEntry, 0)}
 			err = writer.Write(tt.entries)
-
-			// Verify error expectation
 			if tt.expectError && err == nil {
 				t.Error("Expected error but got nil")
 			}
 			if !tt.expectError && err != nil {
 				t.Errorf("Expected no error but got: %v", err)
 			}
-
-			// Verify all mock expectations were met
 			if err := mock.ExpectationsWereMet(); err != nil {
 				t.Errorf("Unfulfilled mock expectations: %v", err)
 			}

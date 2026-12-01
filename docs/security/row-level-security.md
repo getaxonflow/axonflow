@@ -2,7 +2,7 @@
 
 **Last Updated:** February 2026
 
-**Platform Version:** 11.6.0
+**Platform Version:** 11.6.1
 
 **Status:** Active in Production
 

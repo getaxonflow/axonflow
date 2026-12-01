@@ -8,10 +8,16 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"github.com/DATA-DOG/go-sqlmock"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"axonflow/platform/shared/serviceauth"
 )
@@ -26,10 +32,7 @@ func setBasicAuth(req *http.Request) {
 func TestAuditToolCallHandler_AllFields(t *testing.T) {
 	// Save and restore global auditLogger
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -85,10 +88,7 @@ func TestAuditToolCallHandler_AllFields(t *testing.T) {
 // written from the (empty) UserID → the portal User column showed NULL/N/A.
 func TestAuditToolCallHandler_UserEmailFromHeader(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -129,10 +129,7 @@ func TestAuditToolCallHandler_UserEmailFromHeader(t *testing.T) {
 // an empty user_email — never a spoofed or copy-paste value.
 func TestAuditToolCallHandler_NoUserEmailHeader(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{"tool_name": "Bash", "tool_type": "claude_code"}
@@ -163,10 +160,7 @@ func TestAuditToolCallHandler_NoUserEmailHeader(t *testing.T) {
 // (UserEmail has json:"-"), so a caller cannot forge the attributed developer.
 func TestAuditToolCallHandler_UserEmailNotSpoofableViaBody(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	// Attacker puts a forged user_email in the body but sends no header.
@@ -201,10 +195,7 @@ func TestAuditToolCallHandler_UserEmailNotSpoofableViaBody(t *testing.T) {
 
 func TestAuditToolCallHandler_RequiredFieldsOnly(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -235,10 +226,7 @@ func TestAuditToolCallHandler_RequiredFieldsOnly(t *testing.T) {
 
 func TestAuditToolCallHandler_MissingToolName(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -260,10 +248,7 @@ func TestAuditToolCallHandler_MissingToolName(t *testing.T) {
 
 func TestAuditToolCallHandler_EmptyToolName(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -285,10 +270,7 @@ func TestAuditToolCallHandler_EmptyToolName(t *testing.T) {
 
 func TestAuditToolCallHandler_WhitespaceToolName(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -310,10 +292,7 @@ func TestAuditToolCallHandler_WhitespaceToolName(t *testing.T) {
 
 func TestAuditToolCallHandler_InvalidJSON(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	req := httptest.NewRequest("POST", "/api/v1/audit/tool-call", bytes.NewReader([]byte("not json")))
@@ -330,10 +309,7 @@ func TestAuditToolCallHandler_InvalidJSON(t *testing.T) {
 
 func TestAuditToolCallHandler_FailedToolCall(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -366,10 +342,7 @@ func TestAuditToolCallHandler_FailedToolCall(t *testing.T) {
 
 func TestAuditToolCallHandler_MissingAuth(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -399,10 +372,7 @@ func TestAuditToolCallHandler_MissingAuth(t *testing.T) {
 
 func TestAuditToolCallHandler_TenantDerivedFromBasicAuth(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -426,10 +396,7 @@ func TestAuditToolCallHandler_TenantDerivedFromBasicAuth(t *testing.T) {
 
 func TestAuditToolCallHandler_TenantMismatch(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 
 	body := map[string]interface{}{
@@ -455,10 +422,7 @@ func TestAuditToolCallHandler_TenantMismatch(t *testing.T) {
 func TestAuditToolCallHandler_ProxyAuthRequired(t *testing.T) {
 	// When proxyTokenValidator is set, requests without X-Axonflow-Proxy-Auth are rejected
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	origValidator := proxyTokenValidator
 	proxyTokenValidator = serviceauth.NewTokenValidator("test-secret-32-chars-minimum-ok!", nil, serviceauth.DefaultClockSkew)
 	defer func() {
@@ -487,10 +451,7 @@ func TestAuditToolCallHandler_ProxyAuthRequired(t *testing.T) {
 func TestAuditToolCallHandler_ProxyAuthValid(t *testing.T) {
 	// When proxyTokenValidator is set, requests with valid HMAC token pass
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	secret := "test-secret-32-chars-minimum-ok!"
 	origValidator := proxyTokenValidator
 	proxyTokenValidator = serviceauth.NewTokenValidator(secret, nil, serviceauth.DefaultClockSkew)
@@ -524,10 +485,7 @@ func TestAuditToolCallHandler_ProxyAuthTenantDiffers(t *testing.T) {
 	// the Agent set X-Tenant-ID from the authenticated client's tenant config
 	// (e.g., clientID="healthcare-demo", tenantID="healthcare_tenant").
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	secret := "test-secret-32-chars-minimum-ok!"
 	origValidator := proxyTokenValidator
 	proxyTokenValidator = serviceauth.NewTokenValidator(secret, nil, serviceauth.DefaultClockSkew)
@@ -564,10 +522,7 @@ func TestAuditToolCallHandler_NoProxyAuthNeededWithoutSecret(t *testing.T) {
 	// This is the community/dev mode where orchestrator is accessed directly.
 	t.Setenv("DEPLOYMENT_MODE", "community")
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	origValidator := proxyTokenValidator
 	proxyTokenValidator = nil // Explicitly nil — community mode
 	defer func() {
@@ -603,10 +558,7 @@ func TestAuditToolCallHandler_FailsClosedWhenSecretMissingInEnterpriseMode(t *te
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("DEPLOYMENT_MODE", mode)
 			origLogger := auditLogger
-			auditLogger = &AuditLogger{
-				auditQueue:   make(chan *AuditEntry, 100),
-				shutdownChan: make(chan struct{}),
-			}
+			auditLogger = newCapturingAuditLogger()
 			origValidator := proxyTokenValidator
 			proxyTokenValidator = nil // simulate missing secret
 			defer func() {
@@ -633,10 +585,7 @@ func TestAuditToolCallHandler_FailsClosedWhenSecretMissingInEnterpriseMode(t *te
 func TestAuditToolCallHandler_ProxyAuthFallbackRejected(t *testing.T) {
 	// When proxyTokenValidator is set, the static fallback token must be rejected
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	origValidator := proxyTokenValidator
 	proxyTokenValidator = serviceauth.NewTokenValidator("test-secret-32-chars-minimum-ok!", nil, serviceauth.DefaultClockSkew)
 	defer func() {
@@ -830,5 +779,123 @@ func TestLogToolCallAudit_NilLogger(t *testing.T) {
 	result := logger.LogToolCallAudit(context.Background(), entry)
 	if result != nil {
 		t.Error("Expected nil result from nil logger")
+	}
+}
+
+// newCapturingAuditLogger is an AuditLogger whose synchronous tool-call
+// record lands on its queue, where these tests read it.
+func newCapturingAuditLogger() *AuditLogger {
+	l := &AuditLogger{
+		auditQueue:   make(chan *AuditEntry, 100),
+		shutdownChan: make(chan struct{}),
+	}
+	l.recordWriter = func(entries []*AuditEntry) error {
+		for _, e := range entries {
+			l.auditQueue <- e
+		}
+		return nil
+	}
+	return l
+}
+
+// #4932: a tool-call record that is not stored is answered 503 with no
+// audit_id, never 201 "recorded".
+func TestAuditToolCallHandler_RowNotStoredIsNot201(t *testing.T) {
+	origLogger := auditLogger
+	auditLogger = &AuditLogger{
+		auditQueue:   make(chan *AuditEntry, 1),
+		shutdownChan: make(chan struct{}),
+		recordWriter: func([]*AuditEntry) error { return errors.New("new row violates row-level security policy") },
+	}
+	defer func() { auditLogger = origLogger }()
+	b, _ := json.Marshal(map[string]interface{}{"tool_name": "getUserInfo", "tool_type": "mcp"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/audit/tool-call", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	setBasicAuth(req)
+	w := httptest.NewRecorder()
+	auditToolCallHandler(w, req)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d; want 503: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "audit_id") || strings.Contains(w.Body.String(), "recorded") {
+		t.Fatalf("a row that was not stored must not be acknowledged: %s", w.Body.String())
+	}
+}
+
+// #4932: the synchronous record is bounded. A database that does not answer
+// within toolCallRecordTimeout yields 503 and no audit_id, and the row is
+// reported as not stored.
+func TestRecordToolCallAuditIsBoundedByItsTimeout(t *testing.T) {
+	db, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mock.ExpectBegin().WillDelayFor(2 * time.Second)
+	prev := toolCallRecordTimeout
+	toolCallRecordTimeout = 100 * time.Millisecond
+	defer func() { toolCallRecordTimeout = prev }()
+	l := &AuditLogger{batchWriter: &BatchWriter{db: db}}
+	start := time.Now()
+	_, err = l.RecordToolCallAudit(context.Background(), &ToolCallAuditEntry{ToolName: "t", OrgID: "org-a", TenantID: "org-a"})
+	if err == nil {
+		t.Fatal("a write past its deadline was reported stored")
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("the record waited %v; it must give up at its own deadline", d)
+	}
+}
+
+// Master R3 F2: a record whose own content cannot be stored is answered 422
+// with no Retry-After and no audit_id: the same request would fail again.
+func TestAuditToolCallHandler_RowRejectedForItsContentIs422(t *testing.T) {
+	origLogger := auditLogger
+	auditLogger = &AuditLogger{
+		auditQueue:   make(chan *AuditEntry, 1),
+		shutdownChan: make(chan struct{}),
+		recordWriter: func([]*AuditEntry) error { return &auditRowsNotStoredError{failed: 1, rejected: 1, total: 1} },
+	}
+	defer func() { auditLogger = origLogger }()
+	b, _ := json.Marshal(map[string]interface{}{"tool_name": "getUserInfo", "tool_type": "mcp"})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/audit/tool-call", bytes.NewReader(b))
+	req.Header.Set("Content-Type", "application/json")
+	setBasicAuth(req)
+	w := httptest.NewRecorder()
+	auditToolCallHandler(w, req)
+	if w.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status %d; want 422: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Retry-After") != "" || strings.Contains(w.Body.String(), "audit_id") {
+		t.Fatalf("a rejected record must not invite a retry or carry an audit_id: %v %s", w.Header(), w.Body.String())
+	}
+}
+
+// Master R3 F4: an orchestrator whose audit pool could not be opened at boot
+// has a logger with no writer. Each record there is not stored, and says so
+// with the paging marker and the counter; it was silent.
+func TestRecordToolCallAuditWithNoWriterIsLoud(t *testing.T) {
+	before := promtestutil.ToFloat64(auditWriteFailures.WithLabelValues("no_writer"))
+	var buf bytes.Buffer
+	log.SetOutput(&buf)
+	l := &AuditLogger{auditQueue: make(chan *AuditEntry, 1), shutdownChan: make(chan struct{})}
+	_, err := l.RecordToolCallAudit(context.Background(), &ToolCallAuditEntry{ToolName: "t", OrgID: "org-a", TenantID: "org-a"})
+	log.SetOutput(os.Stderr)
+	if !errors.Is(err, errAuditNotStored) {
+		t.Fatalf("got %v; want errAuditNotStored", err)
+	}
+	if !strings.Contains(buf.String(), auditWriteFailedMarker+" reason=no_writer") {
+		t.Errorf("the failure line must carry the marker and reason=no_writer: %s", buf.String())
+	}
+	if d := promtestutil.ToFloat64(auditWriteFailures.WithLabelValues("no_writer")) - before; d != 1 {
+		t.Errorf("no_writer grew by %v; want 1", d)
+	}
+}
+
+// Master R3 F3: the tightest clients of this call wait 5 seconds (the Google
+// ADK plugin on the tool path; the Claude, Codex and Cursor hooks). The
+// server's bound must leave them margin.
+func TestToolCallRecordTimeoutLeavesMarginUnderFiveSecondClients(t *testing.T) {
+	if toolCallRecordTimeout > 3*time.Second {
+		t.Fatalf("toolCallRecordTimeout is %v; it must be at most 3s, under the 5s clients", toolCallRecordTimeout)
 	}
 }
