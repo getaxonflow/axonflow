@@ -268,6 +268,10 @@ const mcpUnauthenticatedTenant = "unauthenticated"
 // feed. Only the platform-admin pool can read this partition.
 const unattributedAuditOrg = "__axonflow_unattributed__"
 
+// UnattributedAuditOrg is unattributedAuditOrg for the orchestrator's audit
+// writer, which uses the same partition for a row with no organization (#4932).
+const UnattributedAuditOrg = unattributedAuditOrg
+
 func auditRLSOrgID(orgID string) string {
 	if strings.TrimSpace(orgID) == "" {
 		return unattributedAuditOrg

@@ -29,10 +29,7 @@ import (
 func TestAuditToolCallHandler_IdempotencyKey_HitReplaysCachedResponse(t *testing.T) {
 	// Save + restore globals
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 	origStore := orchIdempStore
 	defer func() { orchIdempStore = origStore }()
@@ -97,10 +94,7 @@ func TestAuditToolCallHandler_IdempotencyKey_HitReplaysCachedResponse(t *testing
 // against regression of the gate logic.)
 func TestAuditToolCallHandler_IdempotencyKey_NoHeaderPassesThrough(t *testing.T) {
 	origLogger := auditLogger
-	auditLogger = &AuditLogger{
-		auditQueue:   make(chan *AuditEntry, 100),
-		shutdownChan: make(chan struct{}),
-	}
+	auditLogger = newCapturingAuditLogger()
 	defer func() { auditLogger = origLogger }()
 	origStore := orchIdempStore
 	defer func() { orchIdempStore = origStore }()

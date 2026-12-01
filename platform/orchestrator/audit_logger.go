@@ -4,9 +4,11 @@
 package orchestrator
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -16,9 +18,12 @@ import (
 	"time"
 
 	"github.com/lib/pq"
+	"github.com/prometheus/client_golang/prometheus"
 
 	"axonflow/platform/agent"
+	"axonflow/platform/agent/rls"
 	sharedaudit "axonflow/platform/shared/audit"
+	logutil "axonflow/platform/shared/logger"
 	sharedpolicy "axonflow/platform/shared/policy"
 )
 
@@ -140,6 +145,10 @@ func asAuditSearchCriteria(criteria interface{}) (auditSearchCriteria, bool) {
 
 // AuditLogger handles comprehensive audit logging for all orchestrator activities
 type AuditLogger struct {
+	// recordWriter, when set, replaces batchWriter.Write for the synchronous
+	// tool-call record (RecordToolCallAudit). Tests set it; production leaves
+	// it nil.
+	recordWriter func([]*AuditEntry) error
 	db           *sql.DB
 	batchWriter  *BatchWriter
 	auditQueue   chan *AuditEntry
@@ -270,6 +279,28 @@ type BatchWriter struct {
 	mu          sync.Mutex
 }
 
+// The audit pool's bounds. Since #4932 the tool-call record is written on the
+// request path, one transaction per request, so without a bound a burst of
+// requests dials one connection each and can exhaust the server's
+// max_connections for every other pool on the same database. With the bound a
+// burst waits for a connection inside toolCallRecordTimeout instead.
+//
+// For scale, the orchestrator's other pools on this database: the main
+// application pool is 25 open / 5 idle, the metrics pool 5 / 2, and each
+// platform-admin pool 2 to 4 (db_dynamic_policies.go, run.go). One of these
+// connections is the batch writer's while it flushes.
+const (
+	auditPoolMaxOpen     = 10
+	auditPoolMaxIdle     = 5
+	auditPoolMaxLifetime = 5 * time.Minute
+)
+
+func configureAuditPool(db *sql.DB) {
+	db.SetMaxOpenConns(auditPoolMaxOpen)
+	db.SetMaxIdleConns(auditPoolMaxIdle)
+	db.SetConnMaxLifetime(auditPoolMaxLifetime)
+}
+
 // NewAuditLogger creates a new audit logger.
 //
 // v9 Brief 11.5 / Session 20: routes through agent.OpenAppRoleConnection so the
@@ -288,6 +319,7 @@ func NewAuditLogger(databaseURL string) *AuditLogger {
 			shutdownChan: make(chan struct{}),
 		}
 	}
+	configureAuditPool(db)
 	var connectedRole string
 	if err := db.QueryRowContext(bootCtx, "SELECT current_user").Scan(&connectedRole); err != nil {
 		log.Printf("[orchestrator-audit] WARNING: failed to query current_user on audit DB: %v (continuing)", err)
@@ -960,6 +992,73 @@ func (l *AuditLogger) LogToolCallAudit(ctx context.Context, entry *ToolCallAudit
 	if l == nil {
 		return nil
 	}
+	auditEntry := toolCallAuditRow(entry)
+	l.enqueueEntry(auditEntry)
+	return auditEntry
+}
+
+// toolCallRecordTimeout bounds the synchronous tool-call record. It must sit
+// well below every client's own budget for this call, so that a slow database
+// is answered 503 here rather than timing the client out. The tightest
+// clients wait 5 seconds: the Google ADK plugin awaits audit_tool_call on the
+// tool path with call_timeout_seconds = 5.0 (a timeout there counts toward its
+// circuit breaker), and the Claude, Codex and Cursor hooks send it with
+// --max-time 5. The agent's orchestrator client waits 10 seconds.
+//
+// It is a variable only so a test can shrink it.
+var toolCallRecordTimeout = 3 * time.Second
+
+// errAuditNotStored means a synchronous audit write did not store its row and
+// a retry may succeed (the handler answers 503).
+var errAuditNotStored = errors.New("the audit record could not be stored")
+
+// errAuditRowRejected means the row's own content cannot be stored (a
+// PostgreSQL data exception, SQLSTATE class 22). A retry of the same request
+// fails the same way, so the handler answers 422, not 503.
+var errAuditRowRejected = errors.New("the audit record's content cannot be stored")
+
+// RecordToolCallAudit is LogToolCallAudit written synchronously (#4932):
+// POST /api/v1/audit/tool-call answers with the row's audit_id only once the
+// row is stored, instead of acknowledging a queued row that could still be
+// refused. It returns errAuditNotStored when the row was not stored and may be
+// retried, and errAuditRowRejected when its content cannot be stored at all.
+func (l *AuditLogger) RecordToolCallAudit(ctx context.Context, entry *ToolCallAuditEntry) (*AuditEntry, error) {
+	if l == nil {
+		return nil, errAuditNotStored
+	}
+	auditEntry := toolCallAuditRow(entry)
+	prepareEntryForRecord(auditEntry)
+	write := l.recordWriter
+	if write == nil {
+		if l.batchWriter == nil {
+			// The audit pool could not be opened when the orchestrator
+			// started (NewAuditLogger), and nothing reopens it. Every record
+			// fails until the task is replaced, so each one is reported like
+			// any other row that was not stored: the alarm must see it.
+			reportAuditWriteFailure(auditEntry, auditRowOrg(auditEntry), errNoAuditWriter)
+			return nil, errAuditNotStored
+		}
+		// Detached from the caller's cancellation, so a caller that hangs up
+		// mid-write cannot abort a row being stored, and bounded on its own.
+		bounded, cancel := context.WithTimeout(context.WithoutCancel(ctx), toolCallRecordTimeout)
+		defer cancel()
+		write = func(entries []*AuditEntry) error { return l.batchWriter.WriteContext(bounded, entries) }
+	}
+	if err := write([]*AuditEntry{auditEntry}); err != nil {
+		var notStored *auditRowsNotStoredError
+		if errors.As(err, &notStored) && notStored.rejected == notStored.failed {
+			return nil, errAuditRowRejected
+		}
+		return nil, errAuditNotStored
+	}
+	return auditEntry, nil
+}
+
+// errNoAuditWriter is the cause reported for a record made while the
+// orchestrator has no audit database connection.
+var errNoAuditWriter = errors.New("no audit database connection: the audit pool could not be opened when the orchestrator started")
+
+func toolCallAuditRow(entry *ToolCallAuditEntry) *AuditEntry {
 
 	policyDetails := map[string]interface{}{
 		"tool_name": entry.ToolName,
@@ -1027,8 +1126,6 @@ func (l *AuditLogger) LogToolCallAudit(ctx context.Context, entry *ToolCallAudit
 		PolicyDetails:  policyDetails,
 		ErrorMessage:   entry.ErrorMessage,
 	}
-
-	l.enqueueEntry(auditEntry)
 	return auditEntry
 }
 
@@ -1271,6 +1368,22 @@ func (l *AuditLogger) IsHealthy() bool {
 
 // enqueueEntry adds an entry to the processing queue
 func (l *AuditLogger) enqueueEntry(entry *AuditEntry) {
+	prepareEntryForRecord(entry)
+	select {
+	case l.auditQueue <- entry:
+		// Entry queued successfully
+	default:
+		// Queue is full, log directly (blocking)
+		log.Printf("Audit queue full, writing directly")
+		if l.batchWriter != nil {
+			_ = l.batchWriter.Write([]*AuditEntry{entry})
+		}
+	}
+}
+
+// prepareEntryForRecord applies what every stored row gets before it is
+// written: the error text bounded and cleaned, and a refused query masked.
+func prepareEntryForRecord(entry *AuditEntry) {
 	// What the record keeps of an error text is bounded AFTER it is masked and
 	// cleaned, so the bound never cuts a value the cleaning has not seen whole
 	// (master R3 round 4); before, only the cleaning's own budget caps what is
@@ -1282,16 +1395,6 @@ func (l *AuditLogger) enqueueEntry(entry *AuditEntry) {
 	maskRefusedQueryForRecord(entry)
 	if entry != nil {
 		entry.ErrorMessage = boundedStoredErrorText(entry.ErrorMessage, preCut)
-	}
-	select {
-	case l.auditQueue <- entry:
-		// Entry queued successfully
-	default:
-		// Queue is full, log directly (blocking)
-		log.Printf("Audit queue full, writing directly")
-		if l.batchWriter != nil {
-			_ = l.batchWriter.Write([]*AuditEntry{entry})
-		}
 	}
 }
 
@@ -1576,18 +1679,8 @@ func (b *BatchWriter) flush() {
 	b.entries = b.entries[:0]
 }
 
-func (b *BatchWriter) Write(entries []*AuditEntry) error {
-	if b.db == nil {
-		return nil
-	}
-
-	tx, err := b.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	stmt, err := tx.Prepare(`
+// auditInsertSQL is the orchestrator's audit_logs row.
+const auditInsertSQL = `
 		INSERT INTO audit_logs (
 			id, request_id, timestamp, user_id, user_email, user_role,
 			client_id, tenant_id, org_id, request_type, query, query_hash,
@@ -1597,80 +1690,321 @@ func (b *BatchWriter) Write(entries []*AuditEntry) error {
 			decision_id, plane, correlation_id,
 			transfer_basis, data_residency, session_id
 		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
-	`)
-	if err != nil {
-		return err
+	`
+
+// auditWriteFailures counts audit rows the orchestrator could not store, by
+// reason: rls_refused (SQLSTATE 42501 from a row-level security policy: the
+// row did not match the transaction's organization), permission_denied (any
+// other 42501), data_rejected (SQLSTATE class 22: the row's own content cannot
+// be stored), no_writer (no audit database connection since boot) or error. Every failure is also logged with
+// auditWriteFailedMarker, so an alarm can be put on either (#4932: refusals
+// were logged for a month and nobody saw them).
+var auditWriteFailures = prometheus.NewCounterVec(prometheus.CounterOpts{
+	Name: "axonflow_orchestrator_audit_write_failures_total",
+	Help: "Orchestrator audit_logs rows that could not be stored, by reason (rls_refused|permission_denied|data_rejected|no_writer|error)",
+}, []string{"reason"})
+
+var auditRowsWritten = prometheus.NewCounter(prometheus.CounterOpts{
+	Name: "axonflow_orchestrator_audit_rows_written_total",
+	Help: "Orchestrator audit_logs rows stored",
+})
+
+func init() {
+	_ = prometheus.Register(auditWriteFailures)
+	_ = prometheus.Register(auditRowsWritten)
+}
+
+// auditWriteFailedMarker starts every audit write failure line that means the
+// orchestrator cannot store rows it should be able to store. It is stable: the
+// CloudWatch metric filter and alarm on the orchestrator log match it, and the
+// alarm pages on the first one.
+const auditWriteFailedMarker = "[AUDIT-WRITE-FAILED]"
+
+// auditRowRejectedMarker starts the line for a row whose own content Postgres
+// refused (SQLSTATE class 22, for example a value too long for its column).
+// One caller's content decides this, not the health of the writer, so it is
+// counted and logged but deliberately does NOT carry auditWriteFailedMarker:
+// otherwise any caller could page the on-call at will.
+const auditRowRejectedMarker = "[AUDIT-ROW-REJECTED]"
+
+// auditRowsNotStoredError is WriteContext's error: how many rows were not
+// stored, and how many of those were rejected for their own content.
+type auditRowsNotStoredError struct {
+	failed, rejected, total int
+}
+
+func (e *auditRowsNotStoredError) Error() string {
+	return fmt.Sprintf("%d of %d audit rows not stored", e.failed, e.total)
+}
+
+// auditRowOrg is the organization whose scope a row is written in: its own, or
+// the agent's internal unattributed partition when it has none, as the agent's
+// own audit writes do.
+func auditRowOrg(entry *AuditEntry) string {
+	if strings.TrimSpace(entry.OrgID) == "" {
+		return agent.UnattributedAuditOrg
 	}
-	defer func() { _ = stmt.Close() }()
+	return entry.OrgID
+}
 
+// auditStoredOrg is the org_id a row is stored with. A row with an
+// organization keeps it. A row with none keeps its empty org_id wherever row
+// security does not apply to this writer (every deployment but Hosted today),
+// so what is stored there is what was stored before #4932: the compliance
+// exports match those rows by tenant on an empty org_id (ojkOrgPredicate,
+// usInsuranceOrgPredicate, sebiAuditLogsScopePredicate) and count them as
+// unattributed. Only where row security is active, and an empty org_id could
+// not be stored at all, does the row take the scope's unattributed partition.
+func auditStoredOrg(entry *AuditEntry, scopeOrg string, rowSecurityActive bool) string {
+	if strings.TrimSpace(entry.OrgID) == "" && !rowSecurityActive {
+		return entry.OrgID
+	}
+	return scopeOrg
+}
+
+// auditRowSecurityActiveSQL asks Postgres whether row security applies to
+// this role on audit_logs in this transaction. It reads the live database
+// rather than the deployment mode, which the orchestrator task does not
+// always carry.
+const auditRowSecurityActiveSQL = `SELECT row_security_active('audit_logs'::regclass)`
+
+// Write stores entries. #4932: on Hosted, audit_logs is FORCE RLS on
+// org_id = app.current_org_id (community-saas/192) and this pool is the
+// application role, so every row is written inside its organization's scope:
+// one transaction per organization (rls.WithOrgScope, the helper the agent's
+// audit writes use), and a savepoint per row, so a row that fails rolls back
+// alone and never takes the rest of the batch with it. What is stored in
+// org_id is unchanged except for a row with no organization under active row
+// security (auditStoredOrg). Every failure is
+// counted and logged with auditWriteFailedMarker; Write returns an error when
+// any row was not stored.
+func (b *BatchWriter) Write(entries []*AuditEntry) error {
+	return b.WriteContext(context.Background(), entries)
+}
+
+// WriteContext is Write bounded by ctx: a deadline that passes mid-batch fails
+// the organizations not yet committed, and their rows are reported as not
+// stored.
+func (b *BatchWriter) WriteContext(ctx context.Context, entries []*AuditEntry) error {
+	if b.db == nil {
+		return nil
+	}
+	byOrg := map[string][]*AuditEntry{}
+	var orgs []string
 	for _, entry := range entries {
-		policyDetailsJSON, _ := json.Marshal(entry.PolicyDetails)
-		redactedFieldsJSON, _ := json.Marshal(entry.RedactedFields)
-		complianceFlagsJSON, _ := json.Marshal(entry.ComplianceFlags)
-		securityMetricsJSON, _ := json.Marshal(entry.SecurityMetrics)
-
-		_, err = stmt.Exec(
-			entry.ID,
-			entry.RequestID,
-			entry.Timestamp,
-			entry.UserID,
-			entry.UserEmail,
-			entry.UserRole,
-			entry.ClientID,
-			entry.TenantID,
-			entry.OrgID,
-			entry.RequestType,
-			entry.Query,
-			entry.QueryHash,
-			entry.PolicyDecision,
-			policyDetailsJSON,
-			entry.Provider,
-			entry.Model,
-			// #3424: NULL when this writer had nothing to measure. Only
-			// LogSuccessfulRequest populates ResponseTime (from the provider
-			// round trip); the seven other AuditEntry producers here -- blocked
-			// request / response / media, failed request, workflow, plan and
-			// tool-call rows -- leave it nil. Before this change the field was a
-			// plain int64 and their zero VALUE was written as a literal 0, which
-			// is a claim of a measured zero-millisecond operation and only stayed
-			// out of the portal's average by the grace of the reader's `> 0`
-			// filter -- a filter #3424 then had to relax so sub-millisecond
-			// enforcement decisions stop vanishing. Migration core/161 clears the
-			// zeros those writers already stored.
-			sharedaudit.LatencyValue(entry.ResponseTime),
-			// #3427 M19: nil -> NULL. Bound as pointers so a writer with no
-			// provider round trip stores "not applicable" rather than a
-			// literal 0 that every reader below is then obliged to believe.
-			entry.TokensUsed,
-			entry.Cost,
-			redactedFieldsJSON,
-			entry.ErrorMessage,
-			entry.ResponseSample,
-			complianceFlagsJSON,
-			securityMetricsJSON,
-			// Canonical decision-row columns (#2626). Nullable: legacy/other-plane
-			// writers leave these empty → NULL, so the partial indexes
-			// (decision_id/correlation_id) and the lineage exporters only pick up
-			// rows that genuinely carry a canonical decision.
-			nullIfEmpty(entry.DecisionID),
-			nullIfEmpty(entry.Plane),
-			nullIfEmpty(entry.CorrelationID),
-			// UU PDP Pasal 56 cross-border fields (#2718). Only the LLM-forward
-			// path populates these; every other writer leaves them empty → NULL,
-			// so the partial index + the OJK export only pick up declared transfers.
-			nullIfEmpty(entry.TransferBasis),
-			nullIfEmpty(entry.DataResidency),
-			// Per-session identity (#2753, core migration 129). Nullable: writers
-			// that don't forward X-Session-Id leave it empty → NULL, so the
-			// partial index only picks up rows that carry a session.
-			nullIfEmpty(entry.SessionID),
-		)
+		org := auditRowOrg(entry)
+		if _, seen := byOrg[org]; !seen {
+			orgs = append(orgs, org)
+		}
+		byOrg[org] = append(byOrg[org], entry)
+	}
+	failed, rejected := 0, 0
+	for _, org := range orgs {
+		group := byOrg[org]
+		var stored []*AuditEntry
+		rowFailed := map[*AuditEntry]bool{}
+		err := rls.WithOrgScope(ctx, b.db, org, func(tx *sql.Tx) error {
+			// Asked only for the rows with no organization; see auditStoredOrg.
+			rowSecurityActive := true
+			if org == agent.UnattributedAuditOrg {
+				if err := tx.QueryRowContext(ctx, auditRowSecurityActiveSQL).Scan(&rowSecurityActive); err != nil {
+					return err
+				}
+			}
+			for _, entry := range group {
+				if _, err := tx.ExecContext(ctx, "SAVEPOINT audit_row"); err != nil {
+					return err
+				}
+				if err := insertAuditRow(ctx, tx, entry, auditStoredOrg(entry, org, rowSecurityActive)); err != nil {
+					failed++
+					rowFailed[entry] = true
+					if reportAuditWriteFailure(entry, org, err) == auditReasonDataRejected {
+						rejected++
+					}
+					if _, rbErr := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT audit_row"); rbErr != nil {
+						return rbErr
+					}
+					continue
+				}
+				stored = append(stored, entry)
+				if _, err := tx.ExecContext(ctx, "RELEASE SAVEPOINT audit_row"); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 		if err != nil {
-			log.Printf("Failed to insert audit entry: %v", err)
+			// The organization's transaction failed (begin, scope, savepoint
+			// or commit): no row of the group is stored, whether it was
+			// written and rolled back or never reached. The rows that failed
+			// on their own were reported already; report every other one now.
+			for _, entry := range group {
+				if !rowFailed[entry] {
+					failed++
+					reportAuditWriteFailure(entry, org, err)
+				}
+			}
+			continue
+		}
+		auditRowsWritten.Add(float64(len(stored)))
+	}
+	if failed > 0 {
+		return &auditRowsNotStoredError{failed: failed, rejected: rejected, total: len(entries)}
+	}
+	return nil
+}
+
+const auditReasonDataRejected = "data_rejected"
+
+// reportAuditWriteFailure counts and logs one row that was not stored, and
+// returns the reason it was classed under.
+func reportAuditWriteFailure(entry *AuditEntry, org string, err error) string {
+	reason := "error"
+	code := ""
+	marker := auditWriteFailedMarker
+	var pqErr *pq.Error
+	switch {
+	case errors.Is(err, errNoAuditWriter):
+		reason = "no_writer"
+	case errors.As(err, &pqErr):
+		code = string(pqErr.Code)
+		switch {
+		// 42501 is insufficient_privilege: an RLS refusal, or a missing
+		// table privilege. The message tells them apart.
+		case pqErr.Code == "42501" && strings.Contains(pqErr.Message, "row-level security"):
+			reason = "rls_refused"
+		case pqErr.Code == "42501":
+			reason = "permission_denied"
+		// Class 22, data exception: this row's content, not the writer.
+		case pqErr.Code.Class() == "22":
+			reason = auditReasonDataRejected
+			marker = auditRowRejectedMarker
 		}
 	}
+	auditWriteFailures.WithLabelValues(reason).Inc()
+	// Identifiers and the error only; never the query, the response or the
+	// policy details.
+	// org and request_type can carry a caller's header value (X-Org-ID), so
+	// they are cleaned: a line break in one must not forge or split this line.
+	log.Printf("%s reason=%s sqlstate=%s org=%s request_type=%s audit_id=%s: %v",
+		marker, reason, code, logutil.Sanitize(org), logutil.Sanitize(entry.RequestType), entry.ID, err)
+	return reason
+}
 
-	return tx.Commit()
+// withoutNUL removes NUL characters. PostgreSQL stores no NUL in text
+// (SQLSTATE 22021) and none in jsonb (22P05), and a caller's content can hold
+// one (binary tool output, for example); without this such a row was refused
+// every time it was written.
+func withoutNUL(s string) string {
+	if strings.IndexByte(s, 0) < 0 {
+		return s
+	}
+	return strings.ReplaceAll(s, "\x00", "")
+}
+
+// jsonWithoutNUL marshals v for a jsonb column with every NUL removed from its
+// strings and keys. Marshalled JSON spells a NUL as the escape \u0000, so the
+// value is re-read and cleaned only when that escape may be present.
+func jsonWithoutNUL(v interface{}) []byte {
+	b, _ := json.Marshal(v)
+	if !bytes.Contains(b, []byte(`\u0000`)) {
+		return b
+	}
+	var decoded interface{}
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		return b
+	}
+	cleaned, err := json.Marshal(stripNULValue(decoded))
+	if err != nil {
+		return b
+	}
+	return cleaned
+}
+
+func stripNULValue(v interface{}) interface{} {
+	switch t := v.(type) {
+	case string:
+		return withoutNUL(t)
+	case []interface{}:
+		for i := range t {
+			t[i] = stripNULValue(t[i])
+		}
+		return t
+	case map[string]interface{}:
+		out := make(map[string]interface{}, len(t))
+		for k, val := range t {
+			out[withoutNUL(k)] = stripNULValue(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func insertAuditRow(ctx context.Context, tx *sql.Tx, entry *AuditEntry, org string) error {
+	// Every text and jsonb value is bound with NUL removed (withoutNUL), on the
+	// synchronous and the queued path alike: this is the one place both reach.
+	policyDetailsJSON := jsonWithoutNUL(entry.PolicyDetails)
+	redactedFieldsJSON := jsonWithoutNUL(entry.RedactedFields)
+	complianceFlagsJSON := jsonWithoutNUL(entry.ComplianceFlags)
+	securityMetricsJSON := jsonWithoutNUL(entry.SecurityMetrics)
+	_, err := tx.ExecContext(ctx, auditInsertSQL,
+		withoutNUL(entry.ID),
+		withoutNUL(entry.RequestID),
+		entry.Timestamp,
+		entry.UserID,
+		withoutNUL(entry.UserEmail),
+		withoutNUL(entry.UserRole),
+		withoutNUL(entry.ClientID),
+		withoutNUL(entry.TenantID),
+		withoutNUL(org),
+		withoutNUL(entry.RequestType),
+		withoutNUL(entry.Query),
+		withoutNUL(entry.QueryHash),
+		withoutNUL(entry.PolicyDecision),
+		policyDetailsJSON,
+		withoutNUL(entry.Provider),
+		withoutNUL(entry.Model),
+		// #3424: NULL when this writer had nothing to measure. Only
+		// LogSuccessfulRequest populates ResponseTime (from the provider
+		// round trip); the seven other AuditEntry producers here -- blocked
+		// request / response / media, failed request, workflow, plan and
+		// tool-call rows -- leave it nil. Before this change the field was a
+		// plain int64 and their zero VALUE was written as a literal 0, which
+		// is a claim of a measured zero-millisecond operation and only stayed
+		// out of the portal's average by the grace of the reader's `> 0`
+		// filter -- a filter #3424 then had to relax so sub-millisecond
+		// enforcement decisions stop vanishing. Migration core/161 clears the
+		// zeros those writers already stored.
+		sharedaudit.LatencyValue(entry.ResponseTime),
+		// #3427 M19: nil -> NULL. Bound as pointers so a writer with no
+		// provider round trip stores "not applicable" rather than a
+		// literal 0 that every reader below is then obliged to believe.
+		entry.TokensUsed,
+		entry.Cost,
+		redactedFieldsJSON,
+		withoutNUL(entry.ErrorMessage),
+		withoutNUL(entry.ResponseSample),
+		complianceFlagsJSON,
+		securityMetricsJSON,
+		// Canonical decision-row columns (#2626). Nullable: legacy/other-plane
+		// writers leave these empty → NULL, so the partial indexes
+		// (decision_id/correlation_id) and the lineage exporters only pick up
+		// rows that genuinely carry a canonical decision.
+		nullIfEmpty(withoutNUL(entry.DecisionID)),
+		nullIfEmpty(withoutNUL(entry.Plane)),
+		nullIfEmpty(withoutNUL(entry.CorrelationID)),
+		// UU PDP Pasal 56 cross-border fields (#2718). Only the LLM-forward
+		// path populates these; every other writer leaves them empty → NULL,
+		// so the partial index + the OJK export only pick up declared transfers.
+		nullIfEmpty(withoutNUL(entry.TransferBasis)),
+		nullIfEmpty(withoutNUL(entry.DataResidency)),
+		// Per-session identity (#2753, core migration 129). Nullable: writers
+		// that don't forward X-Session-Id leave it empty → NULL, so the
+		// partial index only picks up rows that carry a session.
+		nullIfEmpty(withoutNUL(entry.SessionID)),
+	)
+	return err
 }
 
 func (b *BatchWriter) periodicFlush() {
