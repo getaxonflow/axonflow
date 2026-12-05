@@ -12,6 +12,8 @@ import (
 	"time"
 
 	sharedidentity "axonflow/platform/shared/identity"
+	"axonflow/platform/shared/licence/awsmp"
+	"axonflow/platform/shared/licence/processlicence"
 	logutil "axonflow/platform/shared/logger"
 	serviceauth "axonflow/platform/shared/serviceauth"
 )
@@ -306,6 +308,18 @@ func authenticateLegacy(r *http.Request, hints *AuthHints) (*AuthResult, *AuthEr
 
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
+
+	// ADR-076 §1b: an AWS Marketplace deployment has no licence to use as a
+	// client password; its clients present Portal-issued agent:client keys.
+	// A lapse never reaches here: the lapse gate answers 402 before any
+	// handler authenticates.
+	if pl, ok := processlicence.Get(); ok && pl.Source == awsmp.SourceAWSMarketplace {
+		mpClient, mpErr := authenticateMarketplaceClient(ctx, clientID, clientSecret)
+		if mpErr != nil {
+			return nil, mpErr
+		}
+		return buildAuthResult(AuthKindEnterprise, mpClient), nil
+	}
 
 	var client *Client
 	var err error

@@ -83,6 +83,7 @@ var Templates = []string{
 	"/api/v1/connectors/refresh/{tenant_id}",
 	"/api/v1/connectors/refresh/{tenant_id}/{connector_name}",
 	"/api/v1/decide",
+	"/api/v1/decide/voice",
 	"/api/v1/emergency-stop",
 	"/api/v1/emergency-stop/release",
 	"/api/v1/euaiact/accuracy",

@@ -1,0 +1,26 @@
+# The AWS Regions the AxonFlow AWS Marketplace in-VPC listing offers.
+#
+# ONE source of truth (ADR-076 §4, R3 NEW-1): the Region allowlist the licence
+# client builds hosts from is exactly this list, and the listing's
+# RegionAvailability must equal it. A Region here that the listing does not
+# offer is harmless; a Region the listing offers that is missing here refuses a
+# paying buyer at boot. Read from the live product entity on 2026-12-01
+# (aws marketplace-catalog describe-entity, prod-ievugvj3gmmas).
+ap-east-1
+ap-northeast-1
+ap-northeast-2
+ap-south-1
+ap-southeast-1
+ap-southeast-2
+ca-central-1
+eu-central-1
+eu-north-1
+eu-west-1
+eu-west-2
+eu-west-3
+me-south-1
+sa-east-1
+us-east-1
+us-east-2
+us-west-1
+us-west-2

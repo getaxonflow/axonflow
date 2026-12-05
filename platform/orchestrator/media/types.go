@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"axonflow/platform/connectors/base"
+	"axonflow/platform/shared/audio"
 	"axonflow/platform/shared/egress"
 
 	_ "golang.org/x/image/webp"
@@ -81,6 +82,10 @@ type MediaContent struct {
 
 	// rawData caches downloaded bytes for URL sources (not serialized).
 	rawData []byte `json:"-"`
+
+	// pcm caches an audio item's canonical samples after Validate (not
+	// serialized); WipeAudio overwrites it.
+	pcm *audio.PCM `json:"-"`
 }
 
 // MediaMetadata contains optional metadata about a media item.
@@ -105,6 +110,9 @@ type MediaMetadata struct {
 func (m *MediaContent) Validate() error {
 	if m.Source == "" {
 		return &MediaError{Code: ErrMediaInvalidContent, Message: "source is required"}
+	}
+	if m.Modality() == ModalityAudio {
+		return m.validateAudio()
 	}
 
 	if !SupportedMIMETypes[m.MIMEType] {
@@ -374,6 +382,8 @@ const (
 	AnalyzerTypeGoogleVision   MediaAnalyzerType = "google-vision"
 	AnalyzerTypeAzureVision    MediaAnalyzerType = "azure-vision"
 	AnalyzerTypeCustom         MediaAnalyzerType = "custom"
+	// AnalyzerTypeTranscription transcribes audio (ADR-077), Enterprise only.
+	AnalyzerTypeTranscription MediaAnalyzerType = "transcription"
 )
 
 // MediaAnalyzerCapability represents a specific analysis capability.
@@ -386,7 +396,23 @@ const (
 	CapabilityDocumentClassification MediaAnalyzerCapability = "document_classification"
 	CapabilityLabelDetection         MediaAnalyzerCapability = "label_detection"
 	CapabilityPIIDetection           MediaAnalyzerCapability = "pii_detection"
+	CapabilityTranscription          MediaAnalyzerCapability = "transcription"
 )
+
+// TranscriptInfo describes one transcription without its text.
+type TranscriptInfo struct {
+	TranscriberID string `json:"transcriber_id"`
+	Language      string `json:"language"`
+	ModelID       string `json:"model_id"`
+	ModelVersion  string `json:"model_version"`
+	DurationMs    int64  `json:"duration_ms"`
+	// Normalized reports whether spoken numbers or addresses were rewritten
+	// for detection (ADR-077 section 5).
+	Normalized bool `json:"normalized"`
+	// Length is the written transcript's length in characters (ADR-077
+	// section 7, transcript_length); the text itself is never returned.
+	Length int `json:"transcript_length"`
+}
 
 // MediaAnalysisResult contains the result of analyzing a single media item
 // with a single analyzer.
@@ -432,6 +458,10 @@ type MediaAnalysisResult struct {
 
 	// EstimatedCostUSD is the estimated cost of this analysis.
 	EstimatedCostUSD float64 `json:"estimated_cost_usd,omitempty"`
+
+	// Transcript describes a transcription (audio items only): never the text
+	// itself, which is in ExtractedText and only in redacted form.
+	Transcript *TranscriptInfo `json:"transcript,omitempty"`
 
 	// Error contains any error that occurred during analysis.
 	Error string `json:"error,omitempty"`
@@ -516,6 +546,16 @@ type AggregatedMediaResult struct {
 	// MediaIndex is the index of the media item in the request.
 	MediaIndex int `json:"media_index"`
 
+	// Modality is the item's modality ("image" or "audio").
+	Modality Modality `json:"modality,omitempty"`
+
+	// AudioRef is an audio item's keyed reference; an audio item never
+	// carries SHA256Hash (ADR-077 section 8).
+	AudioRef string `json:"audio_ref,omitempty"`
+
+	// Transcript describes the item's transcription (audio items only).
+	Transcript *TranscriptInfo `json:"transcript,omitempty"`
+
 	// SHA256Hash is the hex-encoded SHA-256 hash of the image data.
 	SHA256Hash string `json:"sha256_hash"`
 
@@ -568,6 +608,7 @@ type MediaAuditRecord struct {
 	MediaIndex     int       `json:"media_index"`
 	SHA256Hash     string    `json:"sha256_hash"`
 	MIMEType       string    `json:"mime_type"`
+	AudioRef       string    `json:"audio_ref,omitempty"`
 	FileSizeBytes  int64     `json:"file_size_bytes"`
 	AnalyzerCount  int       `json:"analyzer_count"`
 	HasPII         bool      `json:"has_pii"`
@@ -682,6 +723,19 @@ func ValidateMediaList(media []MediaContent) error {
 		return &MediaError{
 			Code:    ErrMediaTooLarge,
 			Message: fmt.Sprintf("too many media items: %d (max %d)", len(media), MaxMediaPerRequest),
+		}
+	}
+
+	audioItems := 0
+	for i := range media {
+		if media[i].Modality() == ModalityAudio {
+			audioItems++
+		}
+	}
+	if audioItems > MaxAudioPerRequest {
+		return &MediaError{
+			Code:    ErrMediaTooLarge,
+			Message: fmt.Sprintf("too many audio items: %d (max %d)", audioItems, MaxAudioPerRequest),
 		}
 	}
 

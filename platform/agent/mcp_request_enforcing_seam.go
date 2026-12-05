@@ -62,6 +62,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"slices"
 	"sort"
@@ -117,7 +118,19 @@ func enforceMCPRequest(ctx context.Context, in requestPassInput, handshake pepHa
 func enforceMCPRequestHolding(ctx context.Context, in requestPassInput, handshake pepHandshakeResolution, hold *approvalHoldCall) (requestPassEnforcement, approvalHoldResult) {
 	in.stage = DecisionStageTool
 	in.pep = handshake.requestProfile()
+	// #4786: a voice-gated target cannot be decided on this plane without the
+	// voice pack; the pack's hold goes into the pass (voiceGateMCPRequest).
+	voiceGated, voiceErr := voiceGateMCPRequest(&in, hold)
+	if voiceErr != nil {
+		log.Printf("❌ [VOICE-RISK-SIGNAL] the voice gate could not add its pack: %v", voiceErr)
+		enforced := requestPassEnforcement{engine: decisionEngineAnchored, unavailable: enforceCauseActivation}
+		mcpRequestSeamFrom(ctx).record(enforced.engine, "", "", "")
+		return enforced, approvalHoldResult{enforced: enforced}
+	}
 	enforced := enforceRequestPass(ctx, mcpRequestSeamScope, in)
+	if voiceGated && enforced.verdict != VerdictAllow {
+		enforced.reasons = append(enforced.reasons, voiceGatePlaneUnsupported)
+	}
 	// An invariant-8 refusal names the admitted enforcement point's capability
 	// gap and counts it (applyAnchoredCapabilityRefusal).
 	enforced.reasons = applyAnchoredCapabilityRefusal(PlaneMCP, handshake, enforced.undischarged, enforced.reasons)

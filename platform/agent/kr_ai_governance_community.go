@@ -22,6 +22,6 @@ func installKRAIGovernance([]*policypack.Pack) error { return nil }
 
 func instantiateKRAIGovernanceAtBoot() error { return nil }
 
-func resolveKRAIGovernancePolicy(_ context.Context, _, _, _ string, _ DecisionTarget, _ map[string]interface{}, observation *sharedpolicy.Observation) ([]activation.InstalledPack, bool, *sharedpolicy.Observation, error) {
+func resolveKRAIGovernancePolicy(_ context.Context, _, _, _ string, _ DecisionTarget, _ map[string]interface{}, observation *sharedpolicy.Observation, _ *decisionPackRecord) ([]activation.InstalledPack, bool, *sharedpolicy.Observation, error) {
 	return nil, false, observation, nil
 }

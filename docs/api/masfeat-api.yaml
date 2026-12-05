@@ -82,7 +82,7 @@ info:
   # 1.1.0 through 139 commits between them. Kept true by
   # tests/regression-test-required/api_spec_coverage_test.sh, and WRITTEN by
   # scripts/docs/stamp-docs-versions.py.
-  version: 11.7.0
+  version: 11.9.0
   contact:
     name: AxonFlow Support
     url: https://getaxonflow.com/support
@@ -153,7 +153,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: System already exists
+          description: |
+            System already exists (no `error_code`), or `MODULE_NOT_PROVISIONED`:
+            this deployment mode does not apply the MAS FEAT tables (see the
+            ModuleNotProvisioned response).
           content:
             application/json:
               schema:
@@ -189,6 +192,8 @@ paths:
             type: integer
             default: 0
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: List of AI systems
           content:
@@ -210,6 +215,8 @@ paths:
       tags:
         - Registry
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Registry summary
           content:
@@ -233,6 +240,8 @@ paths:
       parameters:
         - $ref: '#/components/parameters/RegistryID'
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: AI system details
           content:
@@ -276,6 +285,8 @@ paths:
               risk_rating_impact: 5
               owner_email: "new-owner@example.com"
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: System updated successfully
           content:
@@ -305,6 +316,8 @@ paths:
       parameters:
         - $ref: '#/components/parameters/RegistryID'
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: System retired successfully
           content:
@@ -349,6 +362,8 @@ paths:
                 - "assessor1@example.com"
                 - "assessor2@example.com"
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '201':
           description: Assessment created successfully
           content:
@@ -403,6 +418,8 @@ paths:
             type: integer
             default: 0
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: List of assessments
           content:
@@ -426,6 +443,8 @@ paths:
       parameters:
         - $ref: '#/components/parameters/AssessmentID'
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Assessment details
           content:
@@ -485,6 +504,8 @@ paths:
               recommendations:
                 - "Implement additional bias mitigation"
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Assessment updated successfully
           content:
@@ -518,6 +539,8 @@ paths:
       parameters:
         - $ref: '#/components/parameters/AssessmentID'
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Assessment submitted
           content:
@@ -552,6 +575,8 @@ paths:
       parameters:
         - $ref: '#/components/parameters/AssessmentID'
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Assessment approved
           content:
@@ -592,6 +617,8 @@ paths:
             example:
               reason: "Fairness evidence insufficient for high-materiality system"
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Assessment rejected
           content:
@@ -623,6 +650,8 @@ paths:
       parameters:
         - $ref: '#/components/parameters/KillSwitchSystemID'
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Kill switch status
           content:
@@ -666,6 +695,8 @@ paths:
               bias_threshold: 0.15
               error_rate_threshold: 0.05
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Kill switch configured
           content:
@@ -717,7 +748,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: Kill switch already triggered
+          description: |
+            Kill switch already triggered (no `error_code`), or
+            `MODULE_NOT_PROVISIONED`: this deployment mode does not apply the MAS
+            FEAT tables (see the ModuleNotProvisioned response).
           content:
             application/json:
               schema:
@@ -743,6 +777,8 @@ paths:
             example:
               reason: "Model retrained and revalidated"
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Kill switch restored
           content:
@@ -787,6 +823,8 @@ paths:
             type: integer
             default: 50
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Kill switch state-change history
           content:
@@ -801,6 +839,24 @@ paths:
                 $ref: '#/components/schemas/Error'
 
 components:
+  responses:
+    # #5035: the MAS FEAT tables come from industry/banking/400, which only
+    # in-vpc-banking and saas apply. On any other mode every route answers
+    # this instead of a 500 carrying the database's text.
+    ModuleNotProvisioned:
+      description: |
+        `MODULE_NOT_PROVISIONED`: this deployment mode does not apply the
+        tables the module reads (`industry/banking/400`; only `in-vpc-banking`
+        and `saas` apply it). A state, not a failure: it is not retried, and
+        the body carries a fixed sentence, never database text.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            error: "MAS FEAT evidence is not available in this deployment mode: the tables it reads are not applied here."
+            error_code: "MODULE_NOT_PROVISIONED"
+
   parameters:
     RegistryID:
       name: id
@@ -833,6 +889,14 @@ components:
         error:
           type: string
           description: Error message
+        error_code:
+          type: string
+          enum: [MODULE_NOT_PROVISIONED, INTERNAL_ERROR]
+          description: |
+            Present on two refusals only (#5035). `MODULE_NOT_PROVISIONED`: the
+            deployment mode does not apply the module's tables. `INTERNAL_ERROR`:
+            any 5xx, whose `error` is then a fixed sentence and whose cause is
+            in the orchestrator log, never in the body.
 
     CreateRegistryRequest:
       type: object

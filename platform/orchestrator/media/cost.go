@@ -30,6 +30,9 @@ var analyzerPricing = map[MediaAnalyzerType]float64{
 	AnalyzerTypeAWSRekognition: 0.001,  // ~$1 per 1000 images
 	AnalyzerTypeGoogleVision:   0.0015, // ~$1.50 per 1000 images
 	AnalyzerTypeAzureVision:    0.001,  // ~$1 per 1000 images
+	// Local transcription (builtin, endpoint) has no per-call charge; vendor
+	// pricing arrives with phase T5.
+	AnalyzerTypeTranscription: 0.0,
 }
 
 // EstimateMediaCost estimates the cost for analyzing a set of media items.

@@ -98,6 +98,18 @@ func mapPlaneSubjectFrom(ctx context.Context) func(now time.Time) (anchoredenfor
 // and every other answer is a block or a hold. Every result carries the anchored
 // decision its audit row records (PRD v11 §5.7).
 func mapStepPolicyCheck(ctx context.Context, step WorkflowStep, content StepContent, execution *WorkflowExecution) *PolicyCheckResult {
+	// #4786: a connector step on a voice-gated server is denied on this plane
+	// (voiceGateDenial); MAP names a connector and no tool. Every MAP path
+	// (the HITL checker and the confirm and step mode gates) comes here.
+	if step.Type == "connector-call" && step.Connector != "" {
+		orgID, tenantID := "", ""
+		if execution != nil {
+			orgID, tenantID = execution.UserContext.OrgID, execution.UserContext.TenantID
+		}
+		if reason := voiceGateDenial(ctx, orgID, tenantID, step.Connector, ""); reason != "" {
+			return mapStepBlocked(voiceGatePlaneUnsupported, reason)
+		}
+	}
 	result, verdict := mapStepDecide(ctx, step, content, execution)
 	if result != nil {
 		result.decided = anchoredDecisionFor(mapSeamScope, verdict)

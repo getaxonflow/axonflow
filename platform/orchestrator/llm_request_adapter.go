@@ -194,6 +194,11 @@ func OrchestratorRequestToLLMContext(req OrchestratorRequest) llm.RequestContext
 	// Convert media items to LLM media input format
 	var mediaInputs []llm.MediaInput
 	for _, m := range req.Media {
+		// Audio never reaches a model (ADR-077 section 7). The handler strips
+		// it after governance; this is the second line.
+		if isAudioItem(m) {
+			continue
+		}
 		mediaInputs = append(mediaInputs, llm.MediaInput{
 			Source:     m.Source,
 			Base64Data: m.Base64Data,

@@ -95,14 +95,18 @@ var evaluatorMethods = []string{
 // path nor a plane: they get no row in legacy_call_sites.tsv and move no planes
 // column of the detectors they run.
 //
-//   - media/pii_scan.go NewEnginePIIDetector (#4300): scans OCR-extracted text
-//     with the text PII detectors and ignores the engine's own verdict; the
-//     finding is stated as signal.media.has_pii, which the wcp route seam's
-//     anchored decision reads (sys_media_pii_block).
+//   - shared/policy/text_pii_scan.go ScanTextPII (#4300, ADR-077 section 4):
+//     scans OCR-extracted text and transcripts with the text PII detectors and
+//     ignores the engine's own verdict. On the orchestrator the finding is
+//     stated as signal.media.has_pii, which the wcp route seam's anchored
+//     decision reads (sys_media_pii_block); on the voice route it is a mode A
+//     reason code that can only tighten the voice pack's result. Both planes
+//     call this one function (media.NewEnginePIIDetector and the agent's voice
+//     intake), so neither is a call site of its own.
 //
 // Each entry must still exist in the tree: a stale exemption fails.
 var signalProducerCallSites = map[string]string{
-	"platform/orchestrator/media/pii_scan.go\tEvaluateRequest\tNewEnginePIIDetector": "media signal producer (#4300)",
+	"platform/shared/policy/text_pii_scan.go\tEvaluateRequest\tScanTextPII": "media and transcript signal producer (#4300, ADR-077)",
 }
 
 // TestLegacyCallSiteCensusIsComplete pins the ADR-065 plane model to the tree.

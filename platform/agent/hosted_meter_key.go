@@ -33,13 +33,11 @@ package agent
 
 import (
 	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"os"
-	"regexp"
 	"strings"
+
+	"axonflow/platform/shared/keyedref"
 )
 
 const (
@@ -51,27 +49,20 @@ const (
 
 var errHostedMeterKeyMissing = errors.New("hosted meter key is not configured")
 
-var hostedMeterKeyIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,7}$`)
-
-type hostedMeterKey struct {
-	id     string
-	secret []byte
-}
+// hostedMeterKey is a shared keyed-reference key (platform/shared/keyedref).
+// The bytes it writes are pinned by
+// TestHostedMeterFingerprintIsByteIdenticalToItsGolden.
+type hostedMeterKey = keyedref.Key
 
 func parseHostedMeterKey(raw string) (hostedMeterKey, error) {
-	raw = strings.TrimSpace(raw)
-	id, encoded, ok := strings.Cut(raw, ":")
-	if !ok || !hostedMeterKeyIDPattern.MatchString(id) {
+	k, err := keyedref.Parse(raw, hostedMeterKeyMinBytes)
+	switch {
+	case errors.Is(err, keyedref.ErrShape):
 		return hostedMeterKey{}, errors.New("hosted meter key must be <key-id>:<base64 secret>")
-	}
-	secret, err := base64.StdEncoding.DecodeString(encoded)
-	if err != nil {
-		secret, err = base64.RawURLEncoding.DecodeString(encoded)
-	}
-	if err != nil || len(secret) < hostedMeterKeyMinBytes {
+	case err != nil:
 		return hostedMeterKey{}, errors.New("hosted meter key secret must be base64 of at least 32 bytes")
 	}
-	return hostedMeterKey{id: id, secret: secret}, nil
+	return k, nil
 }
 
 // hostedMeterKeys returns the current key and, while rotating, the previous
@@ -94,7 +85,7 @@ func hostedMeterKeys() (hostedMeterKey, *hostedMeterKey, error) {
 	if err != nil {
 		return hostedMeterKey{}, nil, err
 	}
-	if previous.id == current.id {
+	if previous.ID() == current.ID() {
 		return hostedMeterKey{}, nil, errors.New("hosted meter previous key repeats the current key id")
 	}
 	return current, &previous, nil
@@ -106,18 +97,13 @@ func hostedMeterKeyConfigured() bool {
 	return err == nil
 }
 
-// fingerprint renders hm:<key-id>:<hex> over the parts, each followed by a
+// hostedMeterFingerprintUnder renders hm:<key-id>:<hex> over the parts, each followed by a
 // zero byte so no two part lists collide. The HMAC-SHA256 is truncated to 192
 // bits (48 hex characters) so the whole value, with a key id of at most eight
 // characters, fits hosted_governance_events.request_fingerprint VARCHAR(64).
 // 192 bits is far beyond what replay matching needs.
-func (k hostedMeterKey) fingerprint(parts ...[]byte) string {
-	mac := hmac.New(sha256.New, k.secret)
-	for _, p := range parts {
-		_, _ = mac.Write(p)
-		_, _ = mac.Write([]byte{0})
-	}
-	return hostedMeterFingerprintTag + ":" + k.id + ":" + hex.EncodeToString(mac.Sum(nil)[:24])
+func hostedMeterFingerprintUnder(k hostedMeterKey, parts ...[]byte) string {
+	return k.Ref(hostedMeterFingerprintTag, 24, parts...)
 }
 
 // hostedMeterFingerprint is the fingerprint under the current key and, while
@@ -132,9 +118,9 @@ func hostedMeterFingerprintOf(parts ...[]byte) (hostedMeterFingerprint, error) {
 	if err != nil {
 		return hostedMeterFingerprint{}, err
 	}
-	fp := hostedMeterFingerprint{current: current.fingerprint(parts...)}
+	fp := hostedMeterFingerprint{current: hostedMeterFingerprintUnder(current, parts...)}
 	if previous != nil {
-		fp.alternates = []string{previous.fingerprint(parts...)}
+		fp.alternates = []string{hostedMeterFingerprintUnder(*previous, parts...)}
 	}
 	return fp, nil
 }
@@ -170,13 +156,5 @@ func (f hostedMeterFingerprint) verifiable(stored string) bool {
 }
 
 func hostedMeterFingerprintKeyID(fp string) (string, bool) {
-	tag, rest, ok := strings.Cut(fp, ":")
-	if !ok || tag != hostedMeterFingerprintTag {
-		return "", false
-	}
-	id, _, ok := strings.Cut(rest, ":")
-	if !ok || id == "" {
-		return "", false
-	}
-	return id, true
+	return keyedref.KeyIDOf(fp, hostedMeterFingerprintTag)
 }

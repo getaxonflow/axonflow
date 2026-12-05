@@ -19,6 +19,9 @@ var analyzerTierRequirement = map[MediaAnalyzerType]string{
 	AnalyzerTypeGoogleVision:   "enterprise",
 	AnalyzerTypeAzureVision:    "enterprise",
 	AnalyzerTypeCustom:         "enterprise",
+
+	// Audio transcription is Enterprise-only in every class (ADR-077 Q1).
+	AnalyzerTypeTranscription: "enterprise",
 }
 
 // AnalyzerLicenseValidator defines the interface for license validation.

@@ -113,7 +113,11 @@ var unanchoredSchemaBudget = map[string]int{
 	// 142, not 143: #4249 row 5774060413 retires the in-memory HITL engine, so
 	// hitl-status answers no 200 and HITLExecutionStatus is reachable from no
 	// operation (its component goes with the route in v12.0.0).
-	"orchestrator-api.yaml": 142,
+	//
+	// 145, not 142: K3 (#4706) documents the three Korean AI governance
+	// evidence reads, KRAIDashboard, KRAIFlows and KRAIOversight. Same as
+	// every compliance module: specAnchors covers decision envelopes only.
+	"orchestrator-api.yaml": 145,
 }
 
 // schemasReferencedByOperations returns every components.schemas name reachable

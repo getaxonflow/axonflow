@@ -228,9 +228,12 @@ func TestEveryEstablishmentValueIsRuled(t *testing.T) {
 		// two-person rule ON for an operator whose licence has just lapsed.
 		// What a transition does not do is enforce the construct boundary -
 		// asserted per row in the resolution table, not here.
-		EstablishedByTransition:  true,
-		UnestablishedKeyRejected: false,
-		UnestablishedKeyAbsent:   false,
+		EstablishedByTransition: true,
+		// ADR-076: a Marketplace entitlement resolved at boot states the tier
+		// as a verified key does.
+		EstablishedByProcessLicence: true,
+		UnestablishedKeyRejected:    false,
+		UnestablishedKeyAbsent:      false,
 	}
 	for e, established := range want {
 		if e.Established() != established {

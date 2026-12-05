@@ -278,7 +278,11 @@ func declaredDigestReaders() []digestReader {
 		{"platform/agent/kr_ai_governance_enterprise.go", "installKRAIGovernance", "profile", classNotABundle,
 			"the operator profile's file digest in the boot activation log line", 0, true},
 		{"platform/agent/kr_ai_governance_enterprise.go", "resolveKRAIGovernancePolicy", "installedKRAIGovernanceProfile", classNotABundle,
-			"the operator profile's file digest in the per-decision log line", 0, true},
+			"the operator profile's file digest in the per-decision log line and the decide row's kr_ai_governance record (K3)", 0, true},
+		// K3: the activations an agent publishes for the portal's Korean AI
+		// governance view name the profile they came from.
+		{"platform/agent/kr_ai_governance_activations_enterprise.go", "publishKRAIGovernanceActivations", "profile", classNotABundle,
+			"profile is the kr-ai-governance operator profile; its file digest keys the published activations (enterprise/182), not a policy bundle digest", 0, true},
 		{"platform/agent/prepaid_payment_risk_enterprise.go", "installPrepaidPaymentRisk", "profile", classNotABundle,
 			"the prepaid-payment-risk operator profile's file digest in the boot activation log line", 0, true},
 		{"platform/agent/prepaid_payment_risk_enterprise.go", "resolvePrepaidPaymentRiskPolicy", "profile", classNotABundle,
@@ -301,6 +305,37 @@ func declaredDigestReaders() []digestReader {
 			"the voice-risk-signal operator profile's file digest in the boot activation log line", 0, true},
 		{"platform/agent/voice_risk_signal_enterprise.go", "applyVoiceRiskSignalOverlay", "profile", classNotABundle,
 			"profile is the voice-risk-signal operator profile; its file digest, computed by this process at boot, is recorded with the decision (profile_digest) and logged, not a policy bundle digest", 2, true},
+		// #5006 and #5024: the same operator profile digest, published with this
+		// instance's voice-gated targets (the orchestrator flags instances whose
+		// digests differ) and recorded on the mode A decision row. Neither is a
+		// policy bundle.
+		{"platform/agent/voice_gate_planes_enterprise.go", "publishVoiceGate", "profile", classNotABundle,
+			"the voice-risk-signal operator profile's file digest, published with this instance's gated targets so the orchestrator can flag mixed profiles; not a policy bundle digest", 0, true},
+		{"platform/agent/voice_intake_enterprise.go", "applyVoiceIntakeDecision", "profile", classNotABundle,
+			"the voice-risk-signal operator profile's file digest, recorded on the mode A decision row (profile_digest) for a stored and a fresh decision; not a policy bundle digest", 2, true},
+		// #5024: the mode A intake route. parsed, pcm and clip are the request's
+		// audio (audio.PCM, or the detector.Clip built from it): Digest is the
+		// sample digest this process computes from the audio bytes, used only
+		// to derive keyed references and the detector request. profile is the
+		// operator profile, as above. None is a policy bundle.
+		{"platform/agent/voice_intake_route_enterprise.go", "voiceIntakeFrontHalf", "parsed", classNotABundle,
+			"the clip's audio sample digest (audio.PCM.Digest, ADR-075 section 2), computed by this process from the request's audio; it becomes the signal's keyed audio reference and is never stored plain", 0, true},
+		{"platform/agent/voice_intake_route_enterprise.go", "voiceIntakeFrontHalf", "profile", classNotABundle,
+			"the voice-risk-signal operator profile's file digest, signed into the mode A signal; not a policy bundle digest", 0, true},
+		{"platform/agent/voice_intake_route_enterprise.go", "voiceIntakeMeasure", "pcm", classNotABundle,
+			"the clip's audio sample digest (audio.PCM.Digest, ADR-075 section 2), computed by this process from the request's audio; sent only to the organization's detector in the detector request", 0, true},
+		{"platform/agent/voice_intake_route_enterprise.go", "voiceIntakeMeasure", "clip", classNotABundle,
+			"the detector.Clip's copy of the sample digest, cleared after the detector call (custody, ADR-075 section 6); not a policy bundle digest", 0, true},
+		{"platform/agent/voicerisk/modea.go", "AudioRef", "clip", classNotABundle,
+			"the clip's audio sample digest (audio.PCM.Digest, ADR-075 section 2), computed by this process from the request's audio; only its keyed reference under the current key is returned", 0, true},
+		{"platform/agent/voicerisk/modea.go", "AudioRefCandidates", "clip", classNotABundle,
+			"the clip's audio sample digest (audio.PCM.Digest, ADR-075 section 2), computed by this process from the request's audio; only its keyed references under every configured key are returned", 0, true},
+		{"platform/agent/voicerisk/store_modea.go", "NewClaims", "clip", classNotABundle,
+			"the clip's audio sample digest (audio.PCM.Digest, ADR-075 section 2), computed by this process from the request's audio; passed to NewClaimsForDigest, which keeps only keyed references", 0, true},
+		// #5044 (ADR-077 T3a-1): the /api/v1/process audio item's keyed
+		// reference. pcm is the request's decoded audio, not a policy bundle.
+		{"platform/orchestrator/media/modality.go", "AudioRef", "pcm", classNotABundle,
+			"the audio item's sample digest (audio.PCM.Digest, ADR-075 section 2), computed by this process from the request's audio; only its keyed reference under the orchestrator's audio reference key is returned, never the plain digest", 0, true},
 		{"platform/agent/fincrime/typed.go", "ParseRegistry", "r", classNotABundle,
 			"r is the trusted FinCrime registry; ParseRegistry computes this digest from the file bytes for audit and approval binding, not from a policy bundle", 0, false},
 		{"platform/shared/requirements/approval/challenge.go", "IssueChallenge", "req", classNotABundle,

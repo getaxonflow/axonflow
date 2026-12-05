@@ -74,15 +74,20 @@ func auditCoverageAllowlist() map[string]string {
 		"platform/orchestrator/response_enforcing_seam.go::responseDetectorPass": "by-design: detector pass returning facts to decideResponse; llmProxyHandler audits the response verdict via LogBlockedResponse/LogSuccessfulRequest (#2626).",
 		"platform/orchestrator/response_enforcing_seam.go::decideResponse":       "by-design: returns the anchored response decision to ProcessResponse; llmProxyHandler audits via LogBlockedResponse/LogSuccessfulRequest (#2626).",
 
-		// ---- BY-DESIGN: media signal producer (the process handler audits) ----
-		// NewEnginePIIDetector scans OCR-extracted text with the text PII
+		// ---- BY-DESIGN: text PII signal producer (each plane audits its decision) ----
+		// ScanTextPII (behind NewEnginePIIDetector) scans OCR-extracted text with the text PII
 		// detectors and returns findings, stated as signal.media.has_pii; the
 		// engine's own verdict is ignored and nothing is decided here. The
 		// decision is /api/v1/process's route seam over that signal, and
 		// processRequestHandler audits it via LogBlockedRequest /
 		// LogSuccessfulRequest. The same ruling exempts it from the legacy
-		// call-site census (shared/policy signalProducerCallSites).
-		"platform/orchestrator/media/pii_scan.go::NewEnginePIIDetector": "by-design: media signal producer, no verdict (engine verdict ignored); processRequestHandler audits the /api/v1/process decision via LogBlockedRequest/LogSuccessfulRequest (#4300, #4249 row 5665752190).",
+		// call-site census (shared/policy signalProducerCallSites). ADR-077 T4
+		// moved the engine call into sharedpolicy.ScanTextPII, the one text PII
+		// signal producer both audio planes share: NewEnginePIIDetector wraps it
+		// for /api/v1/process, and the voice intake route's transcript scan
+		// (voiceIntakePIIScan) calls it, its decision recorded on the signed
+		// mode A row and by recordDecideDecision.
+		"platform/shared/policy/text_pii_scan.go::ScanTextPII": "by-design: text PII signal producer, no verdict (engine verdict ignored); processRequestHandler audits /api/v1/process via LogBlockedRequest/LogSuccessfulRequest (#4300, #4249 row 5665752190) and the voice intake route records its decision via recordDecideDecision (ADR-077 T4, #4976).",
 		// ProcessResponse is the public entrypoint that calls decideResponse (one
 		// hop); same response plane, same llmProxyHandler audit (#2626).
 		"platform/orchestrator/response_processor.go::ResponseProcessor.ProcessResponse": "by-design: response-plane entrypoint delegating to decideResponse; llmProxyHandler audits via LogBlockedResponse/LogSuccessfulRequest (#2626).",

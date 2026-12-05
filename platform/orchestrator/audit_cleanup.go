@@ -493,6 +493,10 @@ type retentionGovernedTable struct {
 	table     string
 	tsColumn  string
 	orgColumn string // "" when the table has no org/tenant column
+	// optional: the table exists only in some migration sets (an Enterprise
+	// migration); where it is absent the pass skips it rather than failing
+	// every table after it.
+	optional bool
 }
 
 // retentionGovernedTables is the SIX tables that #2585 / #2590 found configured
@@ -513,6 +517,10 @@ var retentionGovernedTables = []retentionGovernedTable{
 	{dataType: "gateway_contexts", table: "gateway_contexts", tsColumn: "created_at", orgColumn: ""},
 	{dataType: "decision_chain", table: "decision_chain", tsColumn: "created_at", orgColumn: "org_id"},
 	{dataType: "hitl_oversight", table: "hitl_approval_history", tsColumn: "created_at", orgColumn: "org_id"},
+	// ADR-077 section 8: a transcript record follows the organization's
+	// audit retention (the orchestrator audit data type, its default and its
+	// per-org overrides). enterprise/181 only, hence optional.
+	{dataType: "orchestrator_audit_logs", table: "media_transcripts", tsColumn: "created_at", orgColumn: "org_id", optional: true},
 }
 
 // RetentionPruneResult reports the outcome for one governed table.
@@ -569,6 +577,7 @@ func (s *AuditCleanupService) CleanupRetentionGovernedAudits(ctx context.Context
 		}
 
 		var tableRows int64
+		tableAbsent := false
 
 		// Per-org overrides — only meaningful for org-scoped tables.
 		// overrideOrgs is every override org (used to EXCLUDE them from the
@@ -607,6 +616,10 @@ func (s *AuditCleanupService) CleanupRetentionGovernedAudits(ctx context.Context
 				cutoff := now.AddDate(0, 0, -effDays)
 				whereSQL := fmt.Sprintf("%s = $1 AND %s < $2", rt.orgColumn, rt.tsColumn)
 				n, err := s.execRetention(ctx, db, rt.table, whereSQL, []interface{}{orgID, cutoff}, enforce)
+				if err != nil && rt.optional && isRelationDoesNotExist(err) {
+					tableAbsent = true
+					break
+				}
 				if err != nil {
 					return results, fmt.Errorf("%s prune (org=%s): %w", rt.table, orgID, err)
 				}
@@ -634,11 +647,21 @@ func (s *AuditCleanupService) CleanupRetentionGovernedAudits(ctx context.Context
 				whereSQL = fmt.Sprintf("%s < $1", rt.tsColumn)
 				args = []interface{}{cutoff}
 			}
-			n, err := s.execRetention(ctx, db, rt.table, whereSQL, args, enforce)
-			if err != nil {
-				return results, fmt.Errorf("%s prune (default): %w", rt.table, err)
+			if !tableAbsent {
+				n, err := s.execRetention(ctx, db, rt.table, whereSQL, args, enforce)
+				if err != nil && rt.optional && isRelationDoesNotExist(err) {
+					tableAbsent = true
+				} else if err != nil {
+					return results, fmt.Errorf("%s prune (default): %w", rt.table, err)
+				} else {
+					tableRows += n
+				}
 			}
-			tableRows += n
+		}
+		if tableAbsent {
+			// An optional table this deployment's migrations do not create:
+			// nothing to prune, and no claim that cleanup ran.
+			continue
 		}
 
 		// #2661: advance audit_retention_config.last_cleanup_at for the config

@@ -47,6 +47,8 @@ import (
 	"axonflow/platform/shared/heartbeat"
 	"axonflow/platform/shared/idempotency"
 	sharedidentity "axonflow/platform/shared/identity"
+	"axonflow/platform/shared/licence/awsmp"
+	"axonflow/platform/shared/licence/lapsegate"
 	logutil "axonflow/platform/shared/logger"
 	sharedpolicy "axonflow/platform/shared/policy"
 	"axonflow/platform/shared/retiredenv"
@@ -836,7 +838,8 @@ func initServerImmediately(port string) {
 	go func() {
 		handler := buildAgentHandler(globalCORS.Handler(globalRouter))
 		log.Printf("🚀 AxonFlow Agent starting on port %s (status: starting)", port)
-		if err := http.ListenAndServe(":"+port, handler); err != nil {
+		// ADR-075 H2: a 10 s bound on request headers, on every route.
+		if err := newAgentServer(":"+port, handler, agentReadHeaderTimeout).ListenAndServe(); err != nil {
 			log.Fatalf("Server error: %v", err)
 		}
 	}()
@@ -901,10 +904,52 @@ func readinessAwareHealthHandler(w http.ResponseWriter, r *http.Request) {
 		// this process started. Additive: `status` does not read it.
 		"upstream": upstreamHealth(),
 	}
+	// ADR-076 §7: the licence state of an AWS Marketplace deployment. New
+	// public contract surface (licence_state is what an operator and the
+	// SDKs read to see a lapse coming). Absent on every other licence source.
+	if mpRT := marketplaceRuntime.Load(); mpRT != nil {
+		snap := mpRT.Snapshot()
+		body["licence"] = map[string]interface{}{
+			"source":       "aws-marketplace",
+			"state":        string(snap.State),
+			"node_ceiling": snap.Ceiling,
+			"days_left":    snap.WarningDaysLeft(time.Now()),
+		}
+	}
 	// #3330: the Engine B scorer's health, on Enterprise only (nil on
 	// Community, whose body is unchanged). Additive: `status` does not read it.
 	if risk := riskScoreFactHealth(); risk != nil {
 		body["risk_score_fact"] = risk
+	}
+	// ADR-075 phase 1 (#4955): the voice detectors' last health probe, on
+	// Enterprise with a version 2 profile only. Additive: `status` does not
+	// read it.
+	if d := voiceRiskDetectorHealth(); d != nil {
+		body["voice_risk_detectors"] = d
+	}
+	// ADR-075 phase 2a (#4956): the voice signal signing key's standing
+	// (warns 14 days before not_after), on Enterprise in mode A only.
+	// Additive: `status` does not read it.
+	if k := voiceRiskKeyHealth(); k != nil {
+		body["voice_risk_signing_key"] = k
+	}
+	// #4786 D1: this instance's voice gate publication for the orchestrator
+	// (degraded once it has not published for over the window).
+	if g := voiceGatePublicationHealth(); g != nil {
+		body["voice_gate_publication"] = g
+	}
+	// K3: this instance's kr-ai-governance activation publication (the
+	// evidence the portal's Korean AI governance view reads), so a gap is
+	// visible here rather than only in the log. Additive: `status` does not
+	// read it.
+	if k := krAIGovernancePublicationHealth(); k != nil {
+		body["kr_ai_governance_publication"] = k
+	}
+	// ADR-075 section 2 (Q3): the voice intake route's limits, which are per
+	// process (N replicas admit N times them), on Enterprise when the route
+	// is registered. Additive: `status` does not read it.
+	if v := voiceIntakeHealth(); v != nil {
+		body["voice_intake"] = v
 	}
 	// #3957 item 1: whether the LICENSED tier verifiably reached the database,
 	// beside the in-memory `tier` above that it can now be compared against.
@@ -1038,6 +1083,23 @@ func Run() {
 		licensedExpiresAt time.Time
 	)
 
+	// AWS Marketplace licence source (ADR-076): an in-VPC deployment bought
+	// through an AWS Marketplace contract reads its entitlement from the
+	// buyer's License Manager instead of AXONFLOW_LICENSE_KEY. Boot is a no-op
+	// (nil, nil) unless the source is requested and applies; any refusal is
+	// fatal with its own remedy (not entitled, License Manager not set up, IAM,
+	// Region, account mismatch, unreachable after the retry window).
+	mpRuntime, mpErr := awsmp.Boot(context.Background(), os.Getenv)
+	if mpErr != nil {
+		log.Fatalf("❌ AWS Marketplace licence: %v", mpErr)
+	}
+	marketplaceRuntime.Store(mpRuntime)
+	if mpRuntime != nil {
+		// ADR-076 §7a: the lapse gate, before every handler and before
+		// authentication, default-deny over this router.
+		globalRouter.Use(lapsegate.Middleware(marketplaceLapseState(mpRuntime)))
+	}
+
 	if isCommunityMode() {
 		log.Println("🏠 Community mode - skipping license validation")
 		log.Println("   Perfect for Community contributors and local development")
@@ -1046,6 +1108,14 @@ func Run() {
 		log.Println("   Tenants self-register at POST /api/v1/register")
 		log.Println("   LLM: Ollama only. Rate limits: enforced. No license required.")
 		log.Println("   No SLA, no security guarantee, 30-day data retention.")
+	} else if mpRuntime != nil {
+		log.Printf("✅ AWS Marketplace licence: tier=Enterprise agent-node ceiling=%d org=%s", mpRuntime.Licence.MaxNodes, mpRuntime.OrgID)
+		licenseTier.Store("Enterprise")
+		licensedTier = "Enterprise"
+		licensedMaxNodes = mpRuntime.Licence.MaxNodes
+		licensedExpiresAt = time.Time{} // contract end is tracked by the lapse state, not a key expiry
+		licenseValidated = true
+		go mpRuntime.Run(context.Background())
 	} else if licenseKey == "" {
 		log.Println("⚠️  AXONFLOW_LICENSE_KEY not set - running in central agent mode")
 		log.Println("   Central agents validate client license keys during request processing")
@@ -1248,6 +1318,13 @@ func Run() {
 			// community / central-agent modes (licenseValidated == false).
 			if licenseValidated {
 				promoteDeploymentOrgTier(migrationDB, getDeploymentOrgID(), licensedTier, licensedMaxNodes, licensedExpiresAt)
+			}
+			// AWS Marketplace (ADR-076 §1a, §1b): pin the organization (a
+			// changed ORG_ID refuses rather than hiding every row under RLS)
+			// and insert the stack's bootstrap client key once. Both after the
+			// organization row exists (the promotion above writes it).
+			if mpRuntime != nil {
+				marketplaceDeploymentDB(migrationDB, mpRuntime.OrgID)
 			}
 		}
 	}
@@ -1727,6 +1804,11 @@ func Run() {
 	//       "*" is a prefix match. Default:
 	//       "x-ai-agent,x-session-id,x-leader-identity,x-tenant-*" (#2509).
 	RegisterDecisionHandlers(globalRouter)
+	// ADR-075 section 2: POST /api/v1/decide/voice, the mode A voice intake.
+	// Registered only on a self-hosted Enterprise mode with a mode A
+	// organization in the reviewed profile; never on Hosted or Community.
+	// After the packs are installed (installPolicyPacks above).
+	RegisterVoiceIntakeHandlers(globalRouter)
 	RegisterPolicyPackSummaryHandler(globalRouter)
 	// #4771: the orchestrator's step-gate review events, signed here
 	// (Enterprise; nothing is registered on Community).
@@ -1844,6 +1926,28 @@ func Run() {
 	// future caller that does need one cannot silently get the wrong answer
 	// through this construction.
 	StartRequirementsReaper(context.Background(), usageDB, reqReapAdminDB, nil)
+	// ADR-075 / #4995: in voice mode A, every live claim's reference key must
+	// still be configured; a key dropped too early would reopen its clips.
+	// Checked on the same admin pool, once the database is up.
+	if err := checkVoiceRiskClaimKeys(context.Background(), reqReapAdminDB); err != nil {
+		log.Fatalf("❌ %v", err)
+	}
+	// #4786: publish this instance's voice-gated targets for the orchestrator
+	// at boot, an empty set included (a failure refuses startup), then every
+	// minute, so the orchestrator's union over recent instances includes it.
+	if err := publishVoiceGate(context.Background(), usageDB); err != nil {
+		log.Fatalf("❌ %v", err)
+	}
+	startVoiceGatePublisher(context.Background(), usageDB)
+	// ADR-077 T4: a profile that transcribes needs media_transcripts
+	// (enterprise/181) for the transcript record; without it, refuse.
+	if err := checkVoiceTranscriptTable(context.Background(), usageDB); err != nil {
+		log.Fatalf("❌ %v", err)
+	}
+	// K3: publish the kr-ai-governance pack's activated flows for the portal's
+	// Korean AI governance view, at boot and then periodically. Evidence, not
+	// enforcement: a failure is logged and never refuses startup.
+	publishKRAIGovernanceAtBoot(context.Background(), usageDB)
 
 	// HITL expire ticker — open admin pool once and reuse for the process
 	// lifetime. The previous shape (open + close per tick) was wasteful
@@ -2186,6 +2290,12 @@ func Run() {
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
 	sig := <-sigCh
 	log.Printf("⏸️  Received %s — flushing decision tracer before exit", sig)
+	if mpRT := marketplaceRuntime.Load(); mpRT != nil {
+		// Hygiene: return the License Manager checkout (ADR-076 §8).
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 3*time.Second)
+		mpRT.Stop(stopCtx)
+		stopCancel()
+	}
 	if decisionTracerProvider != nil {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		if err := decisionTracerProvider.Shutdown(shutdownCtx); err != nil {

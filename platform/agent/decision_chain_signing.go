@@ -207,15 +207,24 @@ func (t *DecisionChainTracker) sealEntry(e *DecisionEntry, prevHash string, seq 
 // do not sign" mode. Returns an error only when a value is present but invalid,
 // so a typo'd key fails loudly rather than silently disabling signing.
 func LoadAuditSigningKeyFromEnv() (ed25519.PrivateKey, string, error) {
+	return loadEd25519SigningKeyFromEnv(auditSigningKeyEnvVar, auditSigningKeyIDEnvVar)
+}
+
+// loadEd25519SigningKeyFromEnv is LoadAuditSigningKeyFromEnv for any key
+// variable and its optional key-id variable: the same decoder, the same two
+// accepted lengths, the same unset-is-nil contract, the same derived id. The
+// voice signal signing key (ADR-075 section 5) is loaded through it so the
+// two keys share encodings and custody without sharing a variable.
+func loadEd25519SigningKeyFromEnv(keyVar, idVar string) (ed25519.PrivateKey, string, error) {
 	// Same decoder as the licence signing seed (#3710): trim, then any of the
 	// four base64 dialects. This used to be a third package-local copy of that
 	// logic, with its own error text.
-	decoded, err := secretenv.GetBase64Seed(auditSigningKeyEnvVar)
+	decoded, err := secretenv.GetBase64Seed(keyVar)
 	if errors.Is(err, secretenv.ErrNotSet) {
 		return nil, "", nil
 	}
 	if err != nil {
-		return nil, "", fmt.Errorf("invalid %s: %w", auditSigningKeyEnvVar, err)
+		return nil, "", fmt.Errorf("invalid %s: %w", keyVar, err)
 	}
 
 	var key ed25519.PrivateKey
@@ -226,14 +235,14 @@ func LoadAuditSigningKeyFromEnv() (ed25519.PrivateKey, string, error) {
 		key = ed25519.PrivateKey(decoded)
 	default:
 		return nil, "", fmt.Errorf("invalid %s: expected %d-byte seed or %d-byte private key, got %d bytes",
-			auditSigningKeyEnvVar, ed25519.SeedSize, ed25519.PrivateKeySize, len(decoded))
+			keyVar, ed25519.SeedSize, ed25519.PrivateKeySize, len(decoded))
 	}
 
 	pub, ok := key.Public().(ed25519.PublicKey)
 	if !ok {
-		return nil, "", fmt.Errorf("invalid %s: derived public key is not Ed25519", auditSigningKeyEnvVar)
+		return nil, "", fmt.Errorf("invalid %s: derived public key is not Ed25519", keyVar)
 	}
-	keyID := strings.TrimSpace(os.Getenv(auditSigningKeyIDEnvVar))
+	keyID := strings.TrimSpace(os.Getenv(idVar))
 	if keyID == "" {
 		keyID = deriveSigningKeyID(pub)
 	}

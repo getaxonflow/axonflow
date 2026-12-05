@@ -516,6 +516,18 @@ type DecideResponse struct {
 	// ApprovalID names the approval that admitted this call, on an allow a
 	// spent approval paid for.
 	ApprovalID string `json:"approval_id,omitempty"`
+	// VoiceIntake is set only on a decision made through the Enterprise
+	// voice intake route, POST /api/v1/decide/voice (ADR-075 mode A). It
+	// names the voice decision, never the audio.
+	VoiceIntake *VoiceIntakeAnswer `json:"voice_intake,omitempty"`
+}
+
+// VoiceIntakeAnswer is the `voice_intake` member of a decide answer.
+type VoiceIntakeAnswer struct {
+	VoiceDecisionID string `json:"voice_decision_id,omitempty"`
+	Disposition     string `json:"disposition"`
+	Replayed        bool   `json:"replayed,omitempty"`
+	ChallengeRef    string `json:"challenge_ref,omitempty"`
 }
 
 // PendingApproval is a call held for a person's approval (#4370): the

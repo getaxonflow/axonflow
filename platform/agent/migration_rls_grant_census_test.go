@@ -111,8 +111,12 @@ var (
 	// had checked things while never having looked at the one that was wrong.
 	countOverTableRe        = regexp.MustCompile(`(?is)count\s*\(\s*\*\s*\)\s+INTO\s+\w+\s+FROM\s+([A-Za-z_][A-Za-z0-9_]*)`)
 	countOverTableExecuteRe = regexp.MustCompile(`(?is)EXECUTE\s+'\s*SELECT\s+COUNT\s*\(\s*\*\s*\)\s+FROM\s+([A-Za-z_][A-Za-z0-9_]*)\s*'\s+INTO\s+\w+`)
+	// Every other read (#4956 2b) is found by readTables below: the two
+	// count forms above were the only reads recognised, so a down that
+	// checked a FORCE-RLS table with `EXISTS (SELECT 1 FROM t ...)` was
+	// invisible (enterprise/173's and /176's downs read that way).
 	// Row security disabled for the transaction.
-	rowSecurityOffRe = regexp.MustCompile(`(?is)SET\s+LOCAL\s+row_security\s*=\s*off`)
+	rowSecurityOffRe = regexp.MustCompile(`(?is)SET\s+LOCAL\s+row_security\s*=\s*off|set_config\s*\(\s*'row_security'\s*,\s*'off'\s*,\s*true\s*\)`)
 	// ...AND THE HANDLER AROUND IT, which is the half that makes it work.
 	//
 	// `SET LOCAL row_security = off` does not bypass RLS: for a role without
@@ -127,6 +131,110 @@ var (
 	// bare token: a reviewer reading the diff sees an argument or sees nothing.
 	censusExemptionRe = regexp.MustCompile(`(?i)axonflow:rls-census-exempt\s+because\s+\S+`)
 )
+
+// definesCodeRe matches SQL that DEFINES code rather than running it: a
+// function body between dollar quotes, a policy expression, a view. A SELECT
+// there is not executed by the migration, so it is not a read the down
+// performs (core/104's helpers, core/110's re-installed policies).
+var (
+	functionBodyRe = regexp.MustCompile(`(?is)CREATE\s+(?:OR\s+REPLACE\s+)?FUNCTION\b.*?\bAS\s+(\$[A-Za-z_]*\$)`)
+	policyOrViewRe = regexp.MustCompile(`(?is)CREATE\s+(?:OR\s+REPLACE\s+)?(?:POLICY|VIEW)\b[^;]*;`)
+)
+
+// sqlCommentRe matches a line comment or a block comment. A down's header
+// often documents the manual procedure, SELECTs included (core/146, core/178);
+// prose is not a read.
+var sqlCommentRe = regexp.MustCompile(`(?s)--[^\n]*|/\*.*?\*/`)
+
+// executedSQL is a migration's text with comments, function bodies, policy
+// expressions and view definitions removed: what the migration executes.
+func executedSQL(text string) string {
+	text = sqlCommentRe.ReplaceAllString(text, "")
+	for {
+		loc := functionBodyRe.FindStringSubmatchIndex(text)
+		if loc == nil {
+			break
+		}
+		tag := text[loc[2]:loc[3]]
+		end := strings.Index(text[loc[1]:], tag)
+		if end < 0 {
+			text = text[:loc[0]]
+			break
+		}
+		text = text[:loc[0]] + text[loc[1]+end+len(tag):]
+	}
+	return policyOrViewRe.ReplaceAllString(text, "")
+}
+
+// noForceBefore reports a down that drops FORCE ROW LEVEL SECURITY on the
+// table BEFORE the read at pos: a NO FORCE after the read leaves the read
+// seeing nothing (#4991 review, census evasion 4).
+func noForceBefore(exec, table string, pos int) bool {
+	re := regexp.MustCompile(`(?is)ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:[A-Za-z_][A-Za-z0-9_]*\.)?` + regexp.QuoteMeta(table) + `\s+NO\s+FORCE\s+ROW\s+LEVEL\s+SECURITY`)
+	loc := re.FindStringIndex(exec)
+	return loc != nil && loc[0] < pos
+}
+
+// tableRead is one table a statement reads, and where the statement starts.
+type tableRead struct {
+	table string
+	pos   int
+}
+
+var (
+	// A reading statement, from SELECT or PERFORM to its end; quotes are
+	// allowed inside (`SELECT ''x'' FROM t`, census evasion 2).
+	readStatementRe = regexp.MustCompile(`(?is)\b(?:SELECT|PERFORM)\b[^;]*`)
+	// A FROM list up to the clause that ends it; each comma-separated item
+	// is a table (comma joins, evasion 3).
+	fromListRe = regexp.MustCompile(`(?is)\bFROM\s+(.+?)(?:\b(?:WHERE|GROUP|ORDER|LIMIT|HAVING|UNION|EXCEPT|INTERSECT|JOIN|LEFT|RIGHT|INNER|FULL|CROSS|NATURAL|INTO|FOR|WINDOW)\b|[)']|$)`)
+	// A JOINed table (evasion 3).
+	joinTableRe = regexp.MustCompile(`(?is)\bJOIN\s+(?:LATERAL\s+)?(?:ONLY\s+)?((?:[A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*)`)
+	// The relation name at the head of a FROM item, schema-qualified or not
+	// (evasion 1); a subquery item starts with "(" and has no name.
+	fromItemRe = regexp.MustCompile(`(?is)^\s*(?:ONLY\s+)?((?:[A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*)`)
+)
+
+// readTables returns every table a reading statement in exec names: each
+// item of a FROM list and each JOINed table, without its schema.
+func readTables(exec string) []tableRead {
+	var out []tableRead
+	unqualified := func(name string) string {
+		if i := strings.LastIndex(name, "."); i >= 0 {
+			return name[i+1:]
+		}
+		return name
+	}
+	for _, st := range readStatementRe.FindAllStringIndex(exec, -1) {
+		stmt := exec[st[0]:st[1]]
+		for _, fl := range fromListRe.FindAllStringSubmatch(stmt, -1) {
+			for _, item := range strings.Split(fl[1], ",") {
+				if m := fromItemRe.FindStringSubmatch(item); m != nil {
+					out = append(out, tableRead{unqualified(m[1]), st[0]})
+				}
+			}
+		}
+		for _, m := range joinTableRe.FindAllStringSubmatch(stmt, -1) {
+			out = append(out, tableRead{unqualified(m[1]), st[0]})
+		}
+	}
+	return out
+}
+
+// downCensusAllow names down migrations that read a FORCE-RLS table without
+// disabling row security and predate the #4956 widening. Each entry carries
+// the issue that fixes it, and is removed by that fix.
+var downCensusAllow = map[string]string{
+	"enterprise/162_external_action_gateway_down.sql":                      "#4989: existence check under FORCE RLS with row security on",
+	"enterprise/163_external_action_dispatch_claim_replay_down.sql":        "#4989: existence check under FORCE RLS with row security on",
+	"enterprise/165_agent_capability_pending_authority_down.sql":           "#4989: existence check under FORCE RLS with row security on",
+	"enterprise/168_square_sandbox_preparations_down.sql":                  "#4989: existence check under FORCE RLS with row security on",
+	"enterprise/170_external_action_results_down.sql":                      "#4989: existence check under FORCE RLS with row security on",
+	"enterprise/171_policy_pack_pool_bindings_down.sql":                    "#4989: existence check under FORCE RLS with row security on",
+	"enterprise/172_prepaid_payment_decisions_down.sql":                    "#4989: existence check under FORCE RLS with row security on",
+	"community-saas/207_self_hosted_outcome_authority_references_down.sql": "#4989: existence check under FORCE RLS with row security on",
+	"community-saas/209_hosted_approver_directory_down.sql":                "#4989: row security off with neither the handler nor the exemption marker",
+}
 
 // TestEveryForceRLSTableHasAnApplicationGrant is the #3636 class.
 //
@@ -372,6 +480,7 @@ func TestEveryDownMigrationCountingAFORCERLSTableDisablesRowSecurity(t *testing.
 	}
 
 	checked := 0
+	allowedSeen := map[string]bool{}
 	for _, path := range down {
 		body, err := os.ReadFile(path) //nolint:gosec // walking a fixed repo subtree
 		if err != nil {
@@ -379,15 +488,30 @@ func TestEveryDownMigrationCountingAFORCERLSTableDisablesRowSecurity(t *testing.
 		}
 		text := string(body)
 		rel, _ := filepath.Rel(root, path)
-		if censusExemptionRe.MatchString(text) {
+		// The marker waives ONLY the EXCEPTION-handler arm (#4956 2b): it is
+		// how a down says "the abort is the safety property". It never waived
+		// the SET itself, but it used to skip the whole file, so a marked
+		// down could read a FORCE-RLS table with row security on (and see
+		// nothing) and still pass.
+		exempt := censusExemptionRe.MatchString(text)
+		if why, ok := downCensusAllow[filepath.ToSlash(rel)]; ok {
+			t.Logf("allowed: %s (%s)", rel, why)
+			allowedSeen[filepath.ToSlash(rel)] = true
 			continue
 		}
 		var offenders []string
 		var unhandled []string
-		counts := countOverTableRe.FindAllStringSubmatch(text, -1)
-		counts = append(counts, countOverTableExecuteRe.FindAllStringSubmatch(text, -1)...)
-		for _, m := range counts {
-			table := strings.ToLower(m[1])
+		exec := executedSQL(text)
+		var reads []tableRead
+		for _, m := range countOverTableRe.FindAllStringSubmatchIndex(exec, -1) {
+			reads = append(reads, tableRead{exec[m[2]:m[3]], m[0]})
+		}
+		for _, m := range countOverTableExecuteRe.FindAllStringSubmatchIndex(exec, -1) {
+			reads = append(reads, tableRead{exec[m[2]:m[3]], m[0]})
+		}
+		reads = append(reads, readTables(exec)...)
+		for _, rd := range reads {
+			table := strings.ToLower(rd.table)
 			declaredIn, isForced := forced[table]
 			if !isForced {
 				continue
@@ -396,7 +520,13 @@ func TestEveryDownMigrationCountingAFORCERLSTableDisablesRowSecurity(t *testing.
 			// BOTH properties, not just the first. A bare SET turns the count
 			// into a 42501 for any role without BYPASSRLS and aborts the
 			// rollback; the handler is what makes it degrade to "unavailable".
-			if rowSecurityOffRe.MatchString(text) && rowSecurityHandlerRe.MatchString(text) {
+			if rowSecurityOffRe.MatchString(text) && (rowSecurityHandlerRe.MatchString(text) || exempt) {
+				continue
+			}
+			// The table owner may instead drop FORCE on that table before
+			// reading it (core/169, enterprise/148): the owner then reads
+			// every row, and no role is left reading nothing.
+			if noForceBefore(exec, table, rd.pos) {
 				continue
 			}
 			if rowSecurityOffRe.MatchString(text) {
@@ -435,6 +565,17 @@ func TestEveryDownMigrationCountingAFORCERLSTableDisablesRowSecurity(t *testing.
 		}
 	}
 
+	for f := range downCensusAllow {
+		// The community mirror strips migrations/enterprise/ and
+		// migrations/community-saas/ (sync-community-repo.yml): an entry
+		// whose directory is absent from this checkout is not stale.
+		if _, err := os.Stat(filepath.Join(root, filepath.Dir(f))); os.IsNotExist(err) {
+			continue
+		}
+		if !allowedSeen[f] {
+			t.Errorf("downCensusAllow names %s, which is no longer a down migration in the tree; delete the entry", f)
+		}
+	}
 	if checked == 0 {
 		t.Fatal("no down migration was found to count rows on a FORCE-RLS table. Either the pattern stopped matching " +
 			"or the walk reached nothing; both report clean while checking nothing.")
@@ -486,6 +627,63 @@ END $$;`
 	}
 	if !rowSecurityOffRe.MatchString(`    SET LOCAL row_security = off;`) {
 		t.Error("the row-security pattern no longer recognises the disable statement")
+	}
+
+	// #4956 2b and the #4991 review: every executed read counts, whatever
+	// its shape.
+	has := func(src, table string) bool {
+		for _, r := range readTables(executedSQL(src)) {
+			if r.table == table {
+				return true
+			}
+		}
+		return false
+	}
+	for _, src := range []string{
+		`IF EXISTS (SELECT 1 FROM widgets LIMIT 1) THEN`,
+		`EXECUTE 'SELECT EXISTS (SELECT 1 FROM widgets LIMIT 1)' INTO x;`,
+		`PERFORM 1 FROM ONLY widgets;`,
+		`SELECT count(*) INTO n FROM widgets WHERE flag;`,
+		`EXECUTE 'SELECT COUNT(*) FROM widgets' INTO n;`,
+		`IF EXISTS (SELECT 1 FROM public.widgets LIMIT 1) THEN`,                  // evasion 1: schema-qualified
+		`EXECUTE 'SELECT ''x'' FROM widgets LIMIT 1' INTO x;`,                    // evasion 2: a quote before FROM
+		`SELECT 1 FROM pg_class c JOIN widgets w ON w.id = c.oid LIMIT 1;`,       // evasion 3: a JOIN
+		`SELECT 1 FROM pg_class c, public.widgets w WHERE w.id = c.oid LIMIT 1;`, // evasion 3: a comma join
+		`SELECT 1 FROM pg_class c LEFT JOIN ONLY widgets w ON true;`,
+	} {
+		if !has(src, "widgets") {
+			t.Errorf("%q is not recognised as a read of widgets (got %v)", src, readTables(executedSQL(src)))
+		}
+	}
+	// ...but code the migration only DEFINES, and prose, are not reads.
+	for _, src := range []string{
+		"-- SELECT 1 FROM widgets WHERE x;\n",
+		"/* SELECT org_id FROM widgets */",
+		"CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $fn$ BEGIN PERFORM 1 FROM widgets; RETURN 1; END $fn$;",
+		"CREATE POLICY p ON gadgets USING (org_id IN (SELECT org_id FROM widgets));",
+		"CREATE OR REPLACE VIEW v AS SELECT * FROM widgets;",
+	} {
+		if has(src, "widgets") {
+			t.Errorf("%q was taken as a read the migration executes", src)
+		}
+	}
+	if !has("CREATE FUNCTION f() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;\nDO $$ BEGIN IF EXISTS (SELECT 1 FROM widgets) THEN RAISE EXCEPTION 'x'; END IF; END $$;", "widgets") {
+		t.Error("a read after a function definition was lost")
+	}
+	// NO FORCE counts for its own table, and only BEFORE the read (evasion 4).
+	before := executedSQL("ALTER TABLE widgets NO FORCE ROW LEVEL SECURITY;\nDO $$ BEGIN IF EXISTS (SELECT 1 FROM widgets) THEN RAISE EXCEPTION 'x'; END IF; END $$;")
+	after := executedSQL("DO $$ BEGIN IF EXISTS (SELECT 1 FROM widgets) THEN RAISE EXCEPTION 'x'; END IF; END $$;\nALTER TABLE widgets NO FORCE ROW LEVEL SECURITY;")
+	if r := readTables(before); len(r) != 1 || !noForceBefore(before, "widgets", r[0].pos) {
+		t.Error("NO FORCE before the read was not accepted")
+	}
+	if r := readTables(after); len(r) != 1 || noForceBefore(after, "widgets", r[0].pos) {
+		t.Error("NO FORCE after the read was accepted")
+	}
+	if r := readTables(before); noForceBefore(strings.Replace(before, "widgets NO", "gadgets NO", 1), "widgets", r[0].pos) {
+		t.Error("NO FORCE on another table was accepted")
+	}
+	if !rowSecurityOffRe.MatchString(`PERFORM set_config('row_security', 'off', true);`) {
+		t.Error("the set_config form of disabling row security is not recognised")
 	}
 
 	// The exemption marker requires an argument. A bare token must not exempt.

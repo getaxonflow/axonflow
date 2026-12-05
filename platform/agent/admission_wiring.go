@@ -24,6 +24,8 @@ import (
 
 	"axonflow/platform/agent/license/admission"
 	sharedidentity "axonflow/platform/shared/identity"
+	"axonflow/platform/shared/licence/awsmp"
+	"axonflow/platform/shared/licence/processlicence"
 )
 
 // This file is the agent's ONE call site of admission.Admit (#3593). Every
@@ -247,7 +249,7 @@ func initTierAdmission(db *sql.DB, orgIDs ...string) *admission.Admitter {
 		admission.NewPostgresLedger(db),
 		admission.WithNodeLeases(admission.NewPostgresNodeLeases(db)),
 		admission.WithAuditSink(admission.NewDBAuditSink(db)),
-		admission.WithLicenceFingerprint(admission.LicenceFingerprint(os.Getenv("AXONFLOW_LICENSE_KEY"))),
+		admission.WithLicenceFingerprint(admission.ProcessLicenceFingerprint(os.Getenv("AXONFLOW_LICENSE_KEY"))),
 	)
 	tierAdmitter.Store(a)
 	// Resolve the node identity HERE rather than leaving it to whichever call
@@ -301,8 +303,28 @@ var (
 )
 
 // nodeIdentity resolves the node id once per process.
+//
+// On the AWS Marketplace licence source the identity is the ECS task ARN and
+// AXONFLOW_NODE_ID is ignored (ADR-076 §6): otherwise one AXONFLOW_NODE_ID set
+// on every task would hold a single lease for any number of agents. It stays a
+// guard-rail identity - task metadata is task-definition input - and falls
+// back to the usual resolution, with a log line, when there is no metadata.
 func nodeIdentity() string {
-	nodeIdentityOnce.Do(func() { nodeIdentityVal = resolveNodeIdentity(os.Getenv(envNodeID), os.Getenv(envDataDir)) })
+	nodeIdentityOnce.Do(func() {
+		if pl, ok := processlicence.Get(); ok && pl.Source == awsmp.SourceAWSMarketplace {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if id, err := awsmp.TaskIdentity(ctx, os.Getenv); err == nil {
+				nodeIdentityVal = id
+				return
+			} else {
+				log.Printf("[admission] AWS Marketplace: no ECS task identity (%v); using the data-directory node id", err)
+			}
+			nodeIdentityVal = resolveNodeIdentity("", os.Getenv(envDataDir))
+			return
+		}
+		nodeIdentityVal = resolveNodeIdentity(os.Getenv(envNodeID), os.Getenv(envDataDir))
+	})
 	return nodeIdentityVal
 }
 

@@ -65,6 +65,7 @@ var hostedCensusConstants = map[string]string{
 	"stepGateChainEventsPath":         "/api/v1/internal/decision-chain/step-gate-events",
 	"openaiCompatPath":                "/v1/chat/completions",
 	"decisionHandlerPath":             "/api/v1/decide",
+	"voiceIntakePath":                 "/api/v1/decide/voice",
 	"authzenHandlerPath":              "/api/v1/access/evaluation",
 	"connectorRoutePath":              "/mcp",
 	"coworkOTELLogsPath":              "/v1/logs",

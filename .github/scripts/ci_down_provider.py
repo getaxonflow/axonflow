@@ -236,6 +236,113 @@ def command_receipt(args: argparse.Namespace) -> None:
     write(args.out, receipt)
 
 
+GRYPE_SEVERITY_ORDER = ("Negligible", "Low", "Medium", "High", "Critical")
+MAX_GRYPE_EXCEPTION_LIFETIME = dt.timedelta(days=90)
+
+
+def _grype_severity(match: dict) -> str:
+    """The highest severity any record of the match carries: the primary
+    vulnerability or a related one (a GHSA primary can be Unknown while its
+    CVE alias is Critical). Unknown only when no record has a known one."""
+    records = [match.get("vulnerability") or {}] + list(match.get("relatedVulnerabilities") or [])
+    known = [r.get("severity") for r in records if r.get("severity") in GRYPE_SEVERITY_ORDER]
+    if not known:
+        return "Unknown"
+    return max(known, key=GRYPE_SEVERITY_ORDER.index)
+
+
+def grype_gate(
+    report: dict, exceptions: dict, architecture: str, child_digest: str, now: dt.datetime
+) -> tuple[dict, dict, dict]:
+    """The second scanner (#5016): grype must find no HIGH or CRITICAL match
+    (by the highest severity of the match and its aliases), and no match of
+    UNKNOWN severity, that has a published fix, unless a reviewed, unexpired
+    exception names that vulnerability and package version. Matches with no
+    fix are allowed and listed, so the release record says what shipped
+    unfixed."""
+    today = now.date()
+    descriptor = report.get("descriptor") or {}
+    if descriptor.get("name") != "grype" or descriptor.get("version") != admission.GRYPE_VERSION:
+        raise ValueError(f"grype runtime is not the pinned {admission.GRYPE_VERSION} scanner")
+    db_status = (descriptor.get("db") or {}).get("status") or {}
+    if db_status.get("valid") is not True or not db_status.get("built"):
+        raise ValueError("grype ran without a valid vulnerability database")
+    try:
+        built = dt.datetime.fromisoformat(str(db_status["built"]).replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("grype database build time is unparseable") from exc
+    if built.tzinfo is None or built > now + admission.MAX_FUTURE_SKEW or now - built > admission.MAX_GRYPE_DB_AGE:
+        raise ValueError("grype database is stale or future-dated")
+    source = report.get("source") or {}
+    target = source.get("target") or {}
+    if (
+        source.get("type") != "image"
+        or target.get("manifestDigest") != child_digest
+        or target.get("architecture") != architecture
+        or target.get("os") != "linux"
+    ):
+        raise ValueError("grype report is not bound to the exact child digest and platform")
+    if not target.get("layers"):
+        raise ValueError("grype report scanned no image layers")
+    matches = report.get("matches")
+    if not isinstance(matches, list):
+        raise ValueError("grype report has no match list")
+    reviewed = {}
+    for entry in exceptions.get("exceptions") or []:
+        if not entry.get("statement") or not entry.get("id") or not entry.get("purl"):
+            raise ValueError("a grype exception lacks id, purl or statement")
+        expires = dt.date.fromisoformat(entry["expires"])
+        if expires - today > MAX_GRYPE_EXCEPTION_LIFETIME:
+            raise ValueError(f"grype exception {entry['id']} expires more than 90 days ahead; review it sooner")
+        if expires >= today:
+            reviewed[(entry["id"], entry["purl"])] = entry["expires"]
+    fixable = {"Critical": 0, "High": 0, "Unknown": 0}
+    excepted, unfixed = [], []
+    for match in matches:
+        vulnerability = match.get("vulnerability") or {}
+        severity = _grype_severity(match)
+        if severity not in fixable:
+            continue
+        artifact = match.get("artifact") or {}
+        ids = {vulnerability.get("id")} | {
+            related.get("id") for related in match.get("relatedVulnerabilities") or []
+        }
+        purl = artifact.get("purl", "")
+        row = {
+            "id": vulnerability.get("id"),
+            "package": artifact.get("name"),
+            "severity": severity,
+            "version": artifact.get("version"),
+        }
+        if (vulnerability.get("fix") or {}).get("state") != "fixed":
+            unfixed.append(row)
+            continue
+        hit = next((reviewed[(i, purl)] for i in sorted(filter(None, ids)) if (i, purl) in reviewed), None)
+        if hit:
+            excepted.append({**row, "expires": hit})
+            continue
+        fixable[severity] += 1
+    if any(fixable.values()):
+        raise ValueError(
+            f"grype found {fixable['Critical']} CRITICAL, {fixable['High']} HIGH and "
+            f"{fixable['Unknown']} UNKNOWN-severity vulnerabilities with a published fix"
+        )
+    key = lambda row: (row["id"] or "", row["package"] or "", row["version"] or "")
+    grype_report = {
+        "architecture": architecture,
+        "child_digest": child_digest,
+        "critical_fixable": 0,
+        "excepted": sorted(excepted, key=key),
+        "high_fixable": 0,
+        "status": "clean",
+        "unfixed": sorted(unfixed, key=key),
+    }
+    return grype_report, {"version": admission.GRYPE_VERSION}, {
+        "built": db_status["built"],
+        "schema": db_status.get("schemaVersion") or db_status.get("schema"),
+    }
+
+
 def command_evidence(args: argparse.Namespace) -> None:
     child_digest = require_digest(args.child_digest, "child digest")
     timestamp = now()
@@ -274,6 +381,13 @@ def command_evidence(args: argparse.Namespace) -> None:
     trivy_version = json.loads(args.trivy_version.read_text(encoding="utf-8"))
     if trivy_version.get("Version") != "0.70.0":
         raise ValueError("Trivy runtime is not the pinned 0.70.0 scanner")
+    grype_report, grype_version, grype_db = grype_gate(
+        json.loads(args.grype_report.read_text(encoding="utf-8")),
+        json.loads(args.grype_exceptions.read_text(encoding="utf-8")),
+        args.architecture,
+        child_digest,
+        dt.datetime.now(dt.timezone.utc),
+    )
     bodies: dict[str, object] = {
         "provenance": {
             "architecture": args.architecture,
@@ -299,6 +413,9 @@ def command_evidence(args: argparse.Namespace) -> None:
         },
         "trivy-version": trivy_version,
         "trivy-db": json.loads(args.trivy_db.read_text(encoding="utf-8")),
+        "grype-report": grype_report,
+        "grype-version": grype_version,
+        "grype-db": grype_db,
         "quarantine-disposition": {
             "architecture": args.architecture,
             "critical": 0,
@@ -324,6 +441,10 @@ def command_evidence(args: argparse.Namespace) -> None:
             item["version"] = "0.70.0"
         if evidence_type == "trivy-db":
             item["db_updated_at"] = args.trivy_db_updated_at
+        if evidence_type == "grype-version":
+            item["version"] = admission.GRYPE_VERSION
+        if evidence_type == "grype-db":
+            item["db_built_at"] = grype_db["built"]
         items.append(item)
     write(root / "evidence-manifest.json", {"evidence": items})
 
@@ -695,6 +816,8 @@ def parser() -> argparse.ArgumentParser:
     evidence.add_argument("--trivy-version", type=pathlib.Path, required=True)
     evidence.add_argument("--trivy-db", type=pathlib.Path, required=True)
     evidence.add_argument("--trivy-db-updated-at", required=True)
+    evidence.add_argument("--grype-report", type=pathlib.Path, required=True)
+    evidence.add_argument("--grype-exceptions", type=pathlib.Path, required=True)
     evidence.add_argument("--sbom", type=pathlib.Path, required=True)
     evidence.add_argument("--out-dir", type=pathlib.Path, required=True)
     evidence.set_defaults(handler=command_evidence)

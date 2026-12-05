@@ -130,7 +130,7 @@ USER root
 # CVE-2026-124709: the alpine 3.24 base of the upstream grafana image ships
 # libssl3/libcrypto3 3.5.9-r0; the fixed 3.5.9-r2 (or later) is in alpine v3.24/main. Upgrade
 # only these two packages until the base image carries the fix.
-RUN apk upgrade --no-cache libssl3 libcrypto3
+RUN apk upgrade --no-cache libssl3 libcrypto3 zlib busybox busybox-binsh ssl_client
 
 RUN set -eux; \
     case "${TARGETARCH}" in \
@@ -228,3 +228,17 @@ USER grafana
 # carrying the proof's module listings for re-reading.
 FROM runtime-base AS release
 COPY --from=plugin-builder --chown=root:root /out/modules/ /usr/share/grafana/modules/
+
+# Release provenance (#5069). Every release image carries the OCI keys a
+# reader of the image alone needs to tie it to its source: the FULL commit,
+# the AxonFlow version and the build time, passed by the release builders
+# (build.yml and infrastructure/ci-down-release/run-native-phase.sh) for every
+# image in .github/scripts/release-build-plan.py. Kept last so the ARGs bust no
+# layer cache. Guard: tests/regression-test-required/release_image_oci_provenance_test.sh
+ARG AXONFLOW_VERSION
+ARG GIT_COMMIT=unknown
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
+      org.opencontainers.image.version="${AXONFLOW_VERSION}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.source="https://github.com/getaxonflow/axonflow-enterprise"

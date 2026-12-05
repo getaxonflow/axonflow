@@ -2,7 +2,7 @@
 
 **Last Updated:** February 2026
 
-**SDK Version:** 9.5.1 | **Platform Version:** 11.7.0
+**SDK Version:** 9.5.1 | **Platform Version:** 11.9.0
 
 **Status:** Production Ready
 

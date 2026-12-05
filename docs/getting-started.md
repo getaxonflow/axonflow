@@ -1,6 +1,6 @@
 # Getting Started with AxonFlow
 
-**Last Updated: November 2026** | **Platform Version:** v11.7.0 | **SDK Version:** v9.5.1 (Python / Go / TypeScript / Java) | **Rust SDK Version:** v0.12.1 (preview)
+**Last Updated: November 2026** | **Platform Version:** v11.9.0 | **SDK Version:** v9.5.1 (Python / Go / TypeScript / Java) | **Rust SDK Version:** v0.12.1 (preview)
 
 **Get AxonFlow running locally in about 10 minutes.**
 
@@ -161,8 +161,6 @@ All connectors can be registered in all tiers. Connectors with custom policies a
 **For most users, start with Community** - no license needed!
 
 **Ready for production?** Get a free Evaluation license at: https://getaxonflow.com/evaluation-license
-
-**Need a sponsored production path?** The paid [Design Partner Program](https://getaxonflow.com/design-partner/?utm_source=github_getting_started&utm_medium=docs) takes one governed workflow into scoped production over 60 or 75 days, with an executive sponsor and fixed decision date. Public track starts at $2,000; confidential track starts at $4,000, subject to eligibility and a signed agreement.
 
 If you have an Evaluation or Enterprise license, set it:
 
@@ -847,4 +845,4 @@ You've built your first AI agent with AxonFlow! Here's what to explore next:
 
 ---
 
-*Last Updated: November 2026 | **Platform Version:** v11.7.0 | **SDK Version:** v9.5.1 | **Rust SDK Version:** v0.12.1*
+*Last Updated: November 2026 | **Platform Version:** v11.9.0 | **SDK Version:** v9.5.1 | **Rust SDK Version:** v0.12.1*

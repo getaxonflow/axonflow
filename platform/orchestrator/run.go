@@ -17,10 +17,12 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -37,6 +39,7 @@ import (
 	"axonflow/platform/orchestrator/compliancereport" // Unified compliance report facade (#3241) - Community stub or EE impl
 	"axonflow/platform/orchestrator/cost"             // Cost controls & budget management (#764)
 	"axonflow/platform/orchestrator/euaiact"          // EU AI Act compliance - Community stub or EE impl
+	"axonflow/platform/orchestrator/krai"             // Korean AI governance evidence (K3) - Community stub or EE impl
 	"axonflow/platform/orchestrator/llm"
 	"axonflow/platform/orchestrator/masfeat"   // MAS FEAT module - Community stub or EE impl
 	"axonflow/platform/orchestrator/media"     // Media governance analysis pipeline
@@ -58,6 +61,8 @@ import (
 	"axonflow/platform/shared/heartbeat"
 	"axonflow/platform/shared/idempotency"             // HTTP Idempotency-Key dedup (#2420)
 	sharedidentity "axonflow/platform/shared/identity" // Canonical identity key + role model (#2922)
+	"axonflow/platform/shared/licence/awsmp"
+	"axonflow/platform/shared/licence/lapsegate"
 	logutil "axonflow/platform/shared/logger"
 	sharedpolicy "axonflow/platform/shared/policy"
 	"axonflow/platform/shared/policypath"
@@ -145,6 +150,12 @@ var (
 	// both editions and the community build resolves this to the package's no-op
 	// stub.
 	ussecuritiesModule *ussecurities.Module
+
+	// kraiModule is the Korean AI governance evidence module (lane K3): reads
+	// what the kr-ai-governance pack records (enterprise/182 activations, the
+	// decide rows naming the pack, its holds). Untagged here like its siblings;
+	// the community build resolves it to the package's no-op stub.
+	kraiModule *krai.Module
 
 	// Unified compliance report facade (#3241, epic #2892). Sits IN FRONT of
 	// the seven modules above as a read-only consumer: it constructs after them
@@ -351,6 +362,15 @@ type OrchestratorRequest struct {
 	// caller's claim is not a detector finding.
 	mediaAnalysis map[string]interface{}
 
+	// mediaAttached is whether the request carried media when it arrived.
+	// Governed audio is removed from Media BEFORE the anchored decision (its
+	// raw bytes go no further, ADR-077 sections 7 and 8), so len(Media) no
+	// longer says whether media was attached; the fact producer reads this
+	// instead, or a request whose only item was audio would read as carrying
+	// no media and state has_pii as a KNOWN false. Unexported for the reason
+	// mediaAnalysis is.
+	mediaAttached bool
+
 	// stepCost is what the platform needs to price the step this request will
 	// run, for signal.cost_estimate (#4249 row 5664825929, step_cost_estimate.go).
 	// Unexported for the reason mediaAnalysis is: a caller may send
@@ -443,6 +463,13 @@ type MediaAnalysisItemResponse struct {
 	EstimatedCostUSD   float64              `json:"estimated_cost_usd"`
 	Warnings           []string             `json:"warnings,omitempty"`
 	StructuredWarnings []media.MediaWarning `json:"structured_warnings,omitempty"`
+	// Modality, AudioRef and Transcript are set for an audio item, whose
+	// sha256_hash is always empty: a plain digest identifies a recording, so
+	// only the keyed reference is emitted. Transcript carries no text
+	// (ADR-077 section 7).
+	Modality   media.Modality        `json:"modality,omitempty"`
+	AudioRef   string                `json:"audio_ref,omitempty"`
+	Transcript *media.TranscriptInfo `json:"transcript,omitempty"`
 }
 
 type PolicyEvaluationResult struct {
@@ -671,6 +698,36 @@ func Run() {
 	// axonflow_ignored_posture_env_total increment per variable still set.
 	agent.ReportIgnoredPostureEnv("orchestrator")
 
+	// AWS Marketplace licence source (ADR-076): resolved before any component
+	// reads a tier. A no-op (nil, nil) on every other source; a refusal is
+	// fatal with its remedy. Until InstallResolvedTier below, the LLM and media
+	// gating hold the Community validator from init(), never an entitled one.
+	mpRuntime, mpErr := awsmp.Boot(context.Background(), os.Getenv)
+	if mpErr != nil {
+		log.Fatalf("❌ AWS Marketplace licence: %v", mpErr)
+	}
+	if mpRuntime != nil {
+		llm.InstallResolvedTier(license.TierEnterprise)
+		media.InstallResolvedTier(license.TierEnterprise)
+		go mpRuntime.Run(context.Background())
+		// Check the checkout back in on SIGTERM/SIGINT (ADR-076 §8). Run ends
+		// in log.Fatal(http.Serve(...)) and never returns, so a defer would
+		// never run. After the check-in the signal is re-raised with its
+		// default disposition, so shutdown behaves exactly as before.
+		go func() {
+			sigCh := make(chan os.Signal, 1)
+			signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+			sig := <-sigCh
+			stopCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			mpRuntime.Stop(stopCtx)
+			cancel()
+			signal.Stop(sigCh)
+			if self, err := os.FindProcess(os.Getpid()); err == nil {
+				_ = self.Signal(sig)
+			}
+		}()
+	}
+
 	// Initialize components
 	initializeComponents()
 
@@ -683,6 +740,14 @@ func Run() {
 	}
 	// Setup router
 	r := mux.NewRouter()
+	if mpRuntime != nil {
+		// ADR-076 §7a: a lapsed licence refuses WCP/MAP step execution and
+		// approval resume (and every other non-exempt route) here too.
+		r.Use(lapsegate.Middleware(func() (bool, string) {
+			snap := mpRuntime.Snapshot()
+			return !snap.GovernedWorkAllowed(), string(snap.State)
+		}))
+	}
 
 	// #2922/#2923 (R3): gate the whole-tenant audit-EXPORT endpoints
 	// (evidence / media-governance / euaiact / sebi / ojk) on tenant-wide read
@@ -927,6 +992,18 @@ func Run() {
 			// and the community build never reaches this line at all because
 			// its stub registers nothing.
 			log.Println("US Banking Compliance Module loaded but not healthy - routes answer 503 with a cause (a database connection is required)")
+		}
+	}
+
+	// Korean AI governance evidence (Enterprise, K3). On an enterprise build the
+	// routes register and answer typed refusals where the pack's tables or its
+	// activation are absent (#5035); the community stub registers nothing.
+	if kraiModule != nil {
+		kraiModule.RegisterRoutesWithMux(r)
+		if kraiModule.IsHealthy() {
+			log.Println("Korean AI governance evidence routes registered (/api/v1/krai/...)")
+		} else {
+			log.Println("Korean AI governance evidence loaded but not healthy - routes answer 503 with a cause (a database connection is required)")
 		}
 	}
 
@@ -1542,6 +1619,16 @@ func initializeComponents() {
 			media.WithPipelineRegistry(mediaResult.Registry),
 			media.WithPipelineAuditLogger(media.NewAuditLogger()),
 		)
+		// Audio governance (ADR-077): a configuration it cannot honour
+		// refuses the start; with none configured, audio stays refused.
+		if ok, audioErr := media.BootstrapAudioFromEnv(context.Background(), mediaResult.Registry, nil); audioErr != nil {
+			log.Fatalf("❌ media audio governance: %v", audioErr)
+		} else if ok {
+			if err := wireMediaTranscripts(context.Background(), usageDB); err != nil {
+				log.Fatalf("❌ media audio governance: %v", err)
+			}
+			log.Println("✅ Media audio governance initialized: audio items are transcribed and PII-scanned (ADR-077)")
+		}
 		if len(mediaResult.AnalyzersBootstrapped) > 0 {
 			log.Printf("✅ Media Governance Pipeline initialized with %d analyzer(s): %v",
 				len(mediaResult.AnalyzersBootstrapped), mediaResult.AnalyzersBootstrapped)
@@ -1942,6 +2029,9 @@ func initializeComponents() {
 		// #4771: the step-gate review events are forwarded to the agent's
 		// signed decision chain (Enterprise; a no-op on Community).
 		wireStepGateChainForward(usageDB, rls3039AdminDB)
+		// #4786: voice-gated WCP and MAP steps are denied here, read from the
+		// agent's publication (enterprise/179).
+		wireVoiceGate(usageDB)
 
 		// Wire unified execution tracking for WCP (#1075)
 		wcpExecutionTracker := NewWCPExecutionTracker(executionRepo, workflowControlService)
@@ -2145,6 +2235,21 @@ func initializeComponents() {
 			log.Println("⚠️  US Securities Module initialized but not healthy - database may be required")
 		}
 
+		// Initialize the Korean AI governance evidence module (Enterprise, K3).
+		// Owns no tables: it reads enterprise/182 through its definer function,
+		// audit_logs and hitl_approval_queue. Constructed before the facade,
+		// which takes it as a read-only data provider.
+		log.Println("Initializing Korean AI governance evidence module...")
+		var kraiErr error
+		kraiModule, kraiErr = krai.NewModule(krai.ModuleConfig{DB: usageDB})
+		if kraiErr != nil {
+			log.Printf("⚠️  Korean AI governance evidence initialization error: %v", kraiErr)
+		} else if kraiModule.IsHealthy() {
+			log.Println("Korean AI governance evidence module initialized ✅")
+		} else {
+			log.Println("⚠️  Korean AI governance evidence initialized but not healthy - database may be required")
+		}
+
 		// Initialize the unified compliance report facade (Enterprise, #3241).
 		// LAST in this block, deliberately: it takes the eight modules above as
 		// read-only data providers, so it must see their final values.
@@ -2161,6 +2266,7 @@ func initializeComponents() {
 			USInsurance:    usInsuranceModule,
 			USBanking:      usbankingModule,
 			USSecurities:   ussecuritiesModule,
+			KRAI:           kraiModule,
 		}
 		var complianceReportErr error
 		complianceReportModule, complianceReportErr = compliancereport.NewModule(complianceReportConfig)
@@ -2240,6 +2346,9 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	if ussecuritiesModule != nil {
 		components["ussecurities_compliance"] = ussecuritiesModule.IsHealthy()
 	}
+	if kraiModule != nil {
+		components["krai_compliance"] = kraiModule.IsHealthy()
+	}
 	if masfeatModule != nil {
 		components["masfeat_compliance"] = masfeatModule.IsHealthy()
 	}
@@ -2298,6 +2407,12 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 	// `platform_deployment_mode`.
 	for k, v := range heartbeat.HealthIdentityMembers(edition.Current) {
 		health[k] = v
+	}
+	// #4786: the voice gate's standing on this plane (Enterprise; additive,
+	// `status` does not read it). "unknown" means every step that could be
+	// voice-gated is being denied.
+	if vg := voiceGateHealth(); vg != nil {
+		health["voice_gate"] = vg
 	}
 	// Which scopes the anchored engine authors the verdict on in this process
 	// (PRD v11 §5.1), the member the agent's /health carries for its own.
@@ -2689,8 +2804,21 @@ func processRequestHandler(w http.ResponseWriter, r *http.Request) {
 	ctx = context.WithValue(ctx, ctxKeyUser, req.User)
 	ctx = context.WithValue(ctx, ctxKeyClient, req.Client)
 
+	// Audio is refused before media governance, whether or not it is enabled,
+	// and never dropped silently (ADR-077 section 6, phase C0, #4976).
+	if code, msg := mediaAudioRefusal(ctx, req.Media, mediaPipeline != nil && isMediaGovernanceEnabled(&req)); code != "" {
+		log.Printf("[MEDIA] Refused request %s: %s", logutil.Sanitize(req.RequestID), code)
+		if auditLogger != nil {
+			_ = auditLogger.LogBlockedMedia(ctx, req, errors.New(code+": "+msg))
+		}
+		sendErrorResponse(w, code+": "+msg, http.StatusForbidden)
+		return
+	}
+
 	// 0. Run media governance analysis (before policy evaluation so media.* fields are available)
 	var mediaAnalysisResp *MediaAnalysisResponse
+	// The governed audio items, recorded after the decision (ADR-077 section 8).
+	var governedAudio []*media.AggregatedMediaResult
 	if len(req.Media) > 0 && mediaPipeline != nil && isMediaGovernanceEnabled(&req) {
 		// Check per-tenant analyzer restrictions (enforcement pending pipeline support)
 		if allowed := getAllowedAnalyzers(&req); allowed != nil {
@@ -2705,7 +2833,15 @@ func processRequestHandler(w http.ResponseWriter, r *http.Request) {
 		results, mediaErr := mediaPipeline.AnalyzeMedia(analysisCtx, req.RequestID, mediaItems)
 		if mediaErr != nil {
 			log.Printf("[MEDIA] Analysis failed for request %s: %v", logutil.Sanitize(req.RequestID), mediaErr)
-			if mediaPipeline.GetEnforcementStrategy(ctx) == media.EnforcementFailClosed {
+			// Over the per-process transcription bound: retryable, so 503
+			// with Retry-After rather than a policy refusal (ADR-077 section 7).
+			if media.IsTranscriberBusy(mediaErr) {
+				w.Header().Set("Retry-After", "1")
+				sendErrorResponse(w, media.ReasonTranscriberBusy+": too many audio items are being transcribed; retry shortly", http.StatusServiceUnavailable)
+				return
+			}
+			// Audio is fail-closed in every tier (ADR-077 section 6).
+			if mediaPipeline.GetEnforcementStrategy(ctx) == media.EnforcementFailClosed || mediaCarriesAudio(req.Media) {
 				// #2680: this fail-closed media deny is a terminal block; record a
 				// canonical audit_logs row (plane=media, verdict=blocked) before the
 				// 403 so the auditor sees it like every other plane's deny.
@@ -2716,6 +2852,7 @@ func processRequestHandler(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		} else if len(results) > 0 {
+			governedAudio = audioResults(results)
 			mediaAnalysisResp = buildMediaAnalysisResponse(results)
 			if mediaAnalysisResp != nil {
 				mediaAnalysisResp.AnalysisTimeMs = time.Since(mediaStart).Milliseconds()
@@ -2735,6 +2872,12 @@ func processRequestHandler(w http.ResponseWriter, r *http.Request) {
 			log.Printf("[MEDIA] Analysis complete for request %s: %d item(s) analyzed", logutil.Sanitize(req.RequestID), len(results))
 		}
 	}
+
+	// The audio has been governed (or the request refused): its raw base64
+	// goes no further, not to the model, an adapter or a log of the request
+	// (ADR-077 sections 7 and 8).
+	req.mediaAttached = len(req.Media) > 0
+	req.Media = withoutAudio(req.Media)
 
 	// 1. The anchored engine decides the request, and the rows that apply
 	// carry its routing hints (route_request_enforcing_seam.go, #4254).
@@ -2778,6 +2921,24 @@ func processRequestHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("[POLICY_ROUTING] Injected routing hints: preferred=%s, allowed=%v, reason=%s",
 			logutil.Sanitize(policyResult.PreferredProvider), policyResult.AllowedProviders, logutil.Sanitize(policyResult.RoutingReason))
+	}
+
+	// The transcript record of every governed audio item, written after the
+	// decision and before the request is answered or proceeds; one that
+	// cannot be written refuses the request (ADR-077 section 8).
+	if len(governedAudio) > 0 {
+		recs, recErr := mediaTranscriptRecords(scope.OrgID, scope.TenantID, req.RequestID, decision.decisionID, governedAudio, media.AudioTranscriptOutputs())
+		if recErr == nil {
+			recErr = recordMediaTranscripts(ctx, scope.OrgID, recs)
+		}
+		if recErr != nil {
+			log.Printf("[MEDIA] Transcript record failed for request %s: %v", logutil.Sanitize(req.RequestID), recErr)
+			if auditLogger != nil {
+				_ = auditLogger.LogBlockedMedia(ctx, req, errors.New(mediaTranscriptRecordFailed))
+			}
+			sendErrorResponse(w, mediaTranscriptRecordFailed+": the audio transcript could not be recorded; this request was not processed", http.StatusServiceUnavailable)
+			return
+		}
 	}
 
 	if !policyResult.Allowed {
@@ -4077,6 +4238,12 @@ func buildMediaAnalysisResponse(results []*media.AggregatedMediaResult) *MediaAn
 			EstimatedCostUSD:    r.EstimatedCostUSD,
 			Warnings:            r.Warnings,
 			StructuredWarnings:  r.StructuredWarnings,
+			Modality:            r.Modality,
+			AudioRef:            r.AudioRef,
+		}
+		if r.Transcript != nil {
+			t := *r.Transcript
+			item.Transcript = &t
 		}
 		resp.Results = append(resp.Results, item)
 		totalCost += r.EstimatedCostUSD

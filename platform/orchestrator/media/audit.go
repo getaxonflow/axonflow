@@ -67,7 +67,7 @@ func (a *AuditLogger) LogMediaAnalysis(requestID string, result *AggregatedMedia
 	a.logger.Printf("request=%s media_index=%d hash=%s mime=%s size=%d analyzers=%d pii=%s safe=%s scanned=%s time_ms=%d",
 		logutil.Sanitize(record.RequestID),
 		record.MediaIndex,
-		record.SHA256Hash,
+		auditHash(record),
 		logutil.Sanitize(record.MIMEType),
 		record.FileSizeBytes,
 		record.AnalyzerCount,
@@ -119,6 +119,7 @@ func (a *AuditLogger) buildAuditRecord(requestID string, result *AggregatedMedia
 		RequestID:      requestID,
 		MediaIndex:     result.MediaIndex,
 		SHA256Hash:     result.SHA256Hash,
+		AudioRef:       result.AudioRef,
 		MIMEType:       mc.MIMEType,
 		AnalyzerCount:  len(result.AnalyzerResults),
 		HasPII:         result.HasPII,
@@ -170,4 +171,13 @@ func sanitizeAnalyzerDetails(results []MediaAnalysisResult) []MediaAnalysisResul
 // GetAuditRecord returns a structured audit record for external storage.
 func (a *AuditLogger) GetAuditRecord(requestID string, result *AggregatedMediaResult, mc *MediaContent) MediaAuditRecord {
 	return a.buildAuditRecord(requestID, result, mc)
+}
+
+// auditHash is what the audit line prints as hash=: an audio item's keyed
+// reference, never a plain digest of the recording (ADR-077 section 8).
+func auditHash(r MediaAuditRecord) string {
+	if r.AudioRef != "" {
+		return r.AudioRef
+	}
+	return r.SHA256Hash
 }

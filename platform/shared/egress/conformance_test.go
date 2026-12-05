@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"axonflow/platform/shared/mirrortree"
 )
 
 // repoRoot walks up from the test's working directory looking for `platform/`.
@@ -110,20 +112,26 @@ var classifierName = regexp.MustCompile(`(?i)(private|reserved|internal|loopback
 
 // walkGoFiles visits every non-test .go file under platform/ and ee/.
 //
-// A missing `ee/` is skipped with a log line, not an error: the community
-// mirror does not carry it. `platform/` missing is still fatal, and the
-// seen-count floor below still applies, so the guard cannot go vacuous.
+// ee/ is read unless mirrortree.Classify says this is the community mirror,
+// which does not carry it. A checkout missing ee/ that is not the mirror fails
+// (the mirror rule, platform/shared/mirrortree). `platform/` missing is still
+// fatal, and the seen-count floor below still applies, so the guard cannot go
+// vacuous.
 func walkGoFiles(t *testing.T, root string, fn func(rel string, file *ast.File, fset *token.FileSet)) {
 	t.Helper()
 	seen := 0
+	kind, kerr := mirrortree.Classify(root)
+	if kerr != nil {
+		t.Fatal(kerr)
+	}
 	for _, sub := range []string{"platform", "ee"} {
 		dir := filepath.Join(root, sub)
-		if st, statErr := os.Stat(dir); os.IsNotExist(statErr) || (statErr == nil && !st.IsDir()) {
-			if sub == "platform" {
-				t.Fatalf("%s is missing; this guard cannot run", dir)
-			}
-			t.Logf("%s not present in this checkout (community sync strips ee/); skipping", dir)
+		if sub == "ee" && kind == mirrortree.Mirror {
+			t.Logf("%s is not in the community mirror (the sync strips ee/); scanning platform/ only", dir)
 			continue
+		}
+		if st, statErr := os.Stat(dir); statErr != nil || !st.IsDir() {
+			t.Fatalf("%s is missing; this guard cannot run", dir)
 		}
 		err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
 			if err != nil {
@@ -173,10 +181,20 @@ func walkGoFiles(t *testing.T, root string, fn func(rel string, file *ast.File, 
 func TestNoLocalEgressClassifiers(t *testing.T) {
 	root := repoRoot(t)
 	const selfPkg = "platform/shared/egress/"
+	pkgs := map[string]*dialPackage{}
+	var hooks []pendingHook
 
 	walkGoFiles(t, root, func(rel string, f *ast.File, fset *token.FileSet) {
 		if strings.HasPrefix(rel, selfPkg) {
 			return
+		}
+		dir := pathDir(rel)
+		if pkgs[dir] == nil {
+			pkgs[dir] = &dialPackage{delegators: map[string]bool{}}
+		}
+		collectDialFacts(f, pkgs[dir])
+		for _, h := range dialControlHooks(f) {
+			hooks = append(hooks, pendingHook{dir, rel, fset.Position(h.pos).Line, h})
 		}
 
 		// (a) a table of reserved-range CIDR literals.
@@ -218,6 +236,183 @@ func TestNoLocalEgressClassifiers(t *testing.T) {
 				rel, fset.Position(fn.pos).Line, fn.name)
 		}
 	})
+
+	// (c) a dial-time Control hook (a func taking syscall.RawConn) must
+	// consult a named egress policy, directly or through a same-package
+	// single delegation. Phase 1 of #4955 shipped exactly this shape with its
+	// own netip.Prefix allowlist: (a) caught it only because its DEFAULT list
+	// happened to spell six reserved literals; without them it was invisible.
+	for _, h := range hooks {
+		if !h.hook.consultsEgress(pkgs[h.dir].delegators) {
+			t.Errorf("%s:%d is a dial-time Control hook (syscall.RawConn) that consults no egress.<Policy>. "+
+				"A dial-time address check is an egress classifier; it must call egress.<Policy>.Blocks (an "+
+				"operator allowlist may narrow it, never replace it). See egress.VoiceDetectorInNetwork.", h.rel, h.line)
+		}
+	}
+
+	// (d) a package that dials (net.Dialer) and carries its own CIDR set
+	// (netip.Prefix, net.IPNet, ParseCIDR, ParsePrefix) without importing
+	// this package. Catches a pre-dial validator that never touches a
+	// Control hook, the other way to write (c).
+	for dir, p := range pkgs {
+		if !p.dials || !p.cidrs || p.importsEgress {
+			continue
+		}
+		if why, ok := dialCIDRAllow[dir]; ok {
+			t.Logf("allowed: %s (%s)", dir, why)
+			continue
+		}
+		t.Errorf("%s dials (net.Dialer) and carries its own CIDR set without importing platform/shared/egress. "+
+			"A dial path's address check must start from an egress.Policy; a tenant or operator prefix list goes "+
+			"ON TOP of it. If this package's CIDRs are not on its dial path, add it to dialCIDRAllow with the reason.", dir)
+	}
+	// The mirror rule (platform/shared/mirrortree): the tree is classified by
+	// mirrortree.Classify, a checkout missing ee/ that is not the mirror FAILS,
+	// the mirror leaves out only what the sync strips, and a non-empty check
+	// over what remains is asserted there.
+	kind, kerr := mirrortree.Classify(root)
+	if kerr != nil {
+		t.Fatal(kerr)
+	}
+	for dir := range dialCIDRAllow {
+		if kind == mirrortree.Mirror && strings.HasPrefix(dir, "ee/") {
+			t.Logf("dialCIDRAllow entry %s is under ee/, which the community mirror does not carry; not judged here", dir)
+			continue
+		}
+		if p := pkgs[dir]; p == nil || !p.dials || !p.cidrs || p.importsEgress {
+			t.Errorf("dialCIDRAllow names %s, which no longer needs it; delete the entry (a stale allow hides the next one)", dir)
+		}
+	}
+}
+
+// dialCIDRAllow is the documented exception list for rule (d). Every entry is
+// a ratchet: it is deleted when the package consults an egress.Policy, and the
+// loop above fails on an entry that no longer matches.
+var dialCIDRAllow = map[string]string{
+	// Pre-existing at rule (d)'s introduction: the action gateway validates
+	// resolved addresses with its own netip predicate set (no CGNAT, no
+	// benchmarking, no 0.0.0.0/8 beyond the single address, no NAT64- or
+	// 6to4-wrapped forms) before dialing a pinned address. It is a dial path,
+	// so this is NOT a non-dial allow; it is tracked for migration.
+	"ee/platform/actiongateway": "pre-existing local validator, migration tracked in #4977",
+}
+
+// dialPackage is what rules (c) and (d) need to know about one directory.
+type dialPackage struct {
+	dials, cidrs, importsEgress bool
+	// delegators are the package's functions whose body is exactly
+	// `return egress.<Policy>.Blocks(x)`; a Control hook may call one.
+	delegators map[string]bool
+}
+
+type pendingHook struct {
+	dir, rel string
+	line     int
+	hook     dialHook
+}
+
+func pathDir(rel string) string {
+	if i := strings.LastIndex(rel, "/"); i >= 0 {
+		return rel[:i]
+	}
+	return "."
+}
+
+func collectDialFacts(f *ast.File, p *dialPackage) {
+	for _, imp := range f.Imports {
+		if v, err := strconv.Unquote(imp.Path.Value); err == nil && v == "axonflow/platform/shared/egress" {
+			p.importsEgress = true
+		}
+	}
+	for _, fn := range classifierShapedFuncs(f) {
+		if isSingleDelegationToEgress(fn.body) {
+			p.delegators[fn.name] = true
+		}
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		sel, ok := n.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		pkg, ok := sel.X.(*ast.Ident)
+		if !ok {
+			return true
+		}
+		switch {
+		case pkg.Name == "net" && sel.Sel.Name == "Dialer":
+			p.dials = true
+		case pkg.Name == "net" && (sel.Sel.Name == "IPNet" || sel.Sel.Name == "ParseCIDR"),
+			pkg.Name == "netip" && (sel.Sel.Name == "Prefix" || sel.Sel.Name == "ParsePrefix" || sel.Sel.Name == "MustParsePrefix"):
+			p.cidrs = true
+		}
+		return true
+	})
+}
+
+// dialHook is a function (declared or literal) with a syscall.RawConn
+// parameter: the shape of net.Dialer.Control and ControlContext.
+type dialHook struct {
+	pos  token.Pos
+	body *ast.BlockStmt
+}
+
+func dialControlHooks(f *ast.File) []dialHook {
+	var out []dialHook
+	takesRawConn := func(ft *ast.FuncType) bool {
+		if ft == nil || ft.Params == nil {
+			return false
+		}
+		for _, p := range ft.Params.List {
+			if sel, ok := p.Type.(*ast.SelectorExpr); ok {
+				if pkg, ok := sel.X.(*ast.Ident); ok && pkg.Name == "syscall" && sel.Sel.Name == "RawConn" {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch fn := n.(type) {
+		case *ast.FuncDecl:
+			if fn.Body != nil && takesRawConn(fn.Type) {
+				out = append(out, dialHook{fn.Pos(), fn.Body})
+			}
+		case *ast.FuncLit:
+			if takesRawConn(fn.Type) {
+				out = append(out, dialHook{fn.Pos(), fn.Body})
+			}
+		}
+		return true
+	})
+	return out
+}
+
+// consultsEgress reports whether the hook's body calls a policy method named
+// at the call site (`egress.<Policy>.Blocks(...)`, the same shape rule (b)
+// accepts) or a same-package single delegation to one.
+func (h dialHook) consultsEgress(delegators map[string]bool) bool {
+	found := false
+	ast.Inspect(h.body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || found {
+			return !found
+		}
+		switch fun := call.Fun.(type) {
+		case *ast.Ident:
+			found = delegators[fun.Name]
+		case *ast.SelectorExpr:
+			if fun.Sel.Name != "Blocks" {
+				return true
+			}
+			if policy, ok := fun.X.(*ast.SelectorExpr); ok {
+				if pkg, ok := policy.X.(*ast.Ident); ok && pkg.Name == "egress" {
+					found = true
+				}
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 // classifierFunc is a function this lint can inspect regardless of how it was
@@ -427,6 +622,33 @@ func TestLintCatchesKnownBypasses(t *testing.T) {
 			"the policy must be named at the call site so grep finds every surface using it",
 		},
 		{
+			"dial-time Control hook over an operator prefix list (#4955 phase 1, literals removed)",
+			`package p
+			import ("net"; "net/netip"; "syscall"; "errors")
+			func allowlistControl(allowed []netip.Prefix) func(network, address string, c syscall.RawConn) error {
+				return func(network, address string, _ syscall.RawConn) error {
+					host, _, err := net.SplitHostPort(address)
+					if err != nil { return err }
+					ip, err := netip.ParseAddr(host)
+					if err != nil { return err }
+					for _, p := range allowed { if p.Contains(ip.Unmap()) { return nil } }
+					return errors.New("refused")
+				}
+			}`,
+			"its allowlist was the whole check: no reserved-range table at all, invisible to (a) and (b)",
+		},
+		{
+			"Control hook that names egress but never asks it to block",
+			`package p
+			import ("net"; "syscall"; "axonflow/platform/shared/egress")
+			var control = func(network, address string, _ syscall.RawConn) error {
+				host, _, _ := net.SplitHostPort(address)
+				_ = egress.CallbackEgress.Reason(net.ParseIP(host))
+				return nil
+			}`,
+			"mentioning the package is not consulting the policy",
+		},
+		{
 			"two-literal table",
 			`package p
 			var decoyRanges = []string{"169.254.0.0/16", "127.0.0.0/8"}`,
@@ -455,7 +677,15 @@ func TestLintCatchesKnownBypasses(t *testing.T) {
 		import "net"
 		import "axonflow/platform/shared/egress"
 		func isPrivateIP(ip net.IP) bool { return egress.CallbackEgress.Blocks(ip) }
-		func isPrivateOrLoopback(ip net.IP) bool { return egress.ConnectorEgress.Blocks(ip) }`, 0)
+		func isPrivateOrLoopback(ip net.IP) bool { return egress.ConnectorEgress.Blocks(ip) }
+		var control = func(network, address string, _ syscall.RawConn) error {
+			if isPrivateIP(net.ParseIP(address)) { return nil }
+			return nil
+		}
+		var narrowed = func(network, address string, _ syscall.RawConn) error {
+			if egress.VoiceDetectorInNetwork.Blocks(net.ParseIP(address)) { return nil }
+			return nil
+		}`, 0)
 		if lintFlags(f) {
 			t.Error("the lint flags a correct single delegation; every surface in #3104 would fail")
 		}
@@ -480,8 +710,17 @@ func lintFlags(f *ast.File) bool {
 	if n >= reservedLiteralThreshold {
 		return true
 	}
+	delegators := map[string]bool{}
 	for _, fn := range classifierShapedFuncs(f) {
 		if classifierName.MatchString(fn.name) && takesIPArg(fn.typ) && !isSingleDelegationToEgress(fn.body) {
+			return true
+		}
+		if isSingleDelegationToEgress(fn.body) {
+			delegators[fn.name] = true
+		}
+	}
+	for _, h := range dialControlHooks(f) {
+		if !h.consultsEgress(delegators) {
 			return true
 		}
 	}

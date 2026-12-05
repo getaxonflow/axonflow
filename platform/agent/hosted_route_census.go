@@ -106,6 +106,7 @@ var hostedRouteCensus = []hostedRouteEntry{
 
 	// --- Evaluation on the agent itself (metered) ------------------------
 	{hostedPostOnly, "/api/policy/pre-check", hostedClassEvaluation, "policy evaluation, metered; it forwards nothing, so it has no forward marker and its row is kept (an evaluation reservation is never released)"},
+	{hostedPostOnly, "/api/v1/decide/voice", hostedClassExempt, "the mode A voice intake (ADR-075 section 2, voice_intake_route_enterprise.go): never registered on Hosted. RegisterVoiceIntakeHandlers registers it only on a self-hosted Enterprise mode by allowlist, and refuses the Hosted public URL and a hosted-* backend profile (TestTheVoiceIntakeRouteRegistersOnlyOnSelfHostedEnterprise); Community registers nothing"},
 	{hostedPostOnly, "/api/v1/decide", hostedClassEvaluation, "policy evaluation, metered; it forwards nothing, so it has no forward marker and its row is kept (an evaluation reservation is never released)"},
 	{hostedPostOnly, "/api/v1/mcp/check-input", hostedClassEvaluation, "policy evaluation, metered; it forwards nothing, so it has no forward marker and its row is kept (an evaluation reservation is never released)"},
 	{hostedPostOnly, "/api/v1/mcp/check-output", hostedClassEvaluation, "policy evaluation, metered; it forwards nothing, so it has no forward marker and its row is kept (an evaluation reservation is never released)"},

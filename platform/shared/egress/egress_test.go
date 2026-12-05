@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"syscall"
@@ -31,16 +32,17 @@ var representatives = map[Range]string{
 	RangeTestNet3:           "203.0.113.1",
 	// The literal SENTINEL_IP from
 	// runtime-e2e/3067_cross_tenant_cache_isolation/test.sh:92.
-	RangeBenchmarking:      "198.18.67.10",
-	RangeMulticast:         "239.255.255.255",
-	RangeReserved:          "240.0.0.1",
-	RangeBroadcast:         "255.255.255.255",
-	RangeIPv6Documentation: "2001:db8::1",
+	RangeBenchmarking:         "198.18.67.10",
+	RangeMulticast:            "239.255.255.255",
+	RangeReserved:             "240.0.0.1",
+	RangeBroadcast:            "255.255.255.255",
+	RangeIPv6Documentation:    "2001:db8::1",
+	RangeIPv6InstanceMetadata: "fd00:ec2::254",
 }
 
 // allPolicies is every posture any surface consumes. A new preset must be
 // added here or the matrix does not cover it.
-var allPolicies = []Policy{ConnectorEgress, CallbackEgress, OIDCLiteral}
+var allPolicies = []Policy{ConnectorEgress, CallbackEgress, OIDCLiteral, VoiceDetectorInNetwork, TranscriberInNetwork}
 
 func mustIP(t *testing.T, s string) net.IP {
 	t.Helper()
@@ -113,6 +115,18 @@ func TestDeclaredDivergences(t *testing.T) {
 		// OIDCLiteral permits loopback for local-dev issuers, in parity with
 		// the platform's other http-loopback exemptions.
 		"oidc-literal:loopback",
+		// VoiceDetectorInNetwork permits the in-network ranges because an
+		// endpoint detector's audio_egress is declared_in_network: a sidecar
+		// on loopback or a service on a private VPC address (ADR-075).
+		"voice-detector-in-network:ipv6-unique-local",
+		"voice-detector-in-network:loopback",
+		"voice-detector-in-network:rfc1918-private",
+		// TranscriberInNetwork permits the same in-network ranges for the same
+		// reason: a builtin or endpoint transcriber's audio_egress is
+		// declared_in_network (ADR-077 section 3).
+		"transcriber-in-network:ipv6-unique-local",
+		"transcriber-in-network:loopback",
+		"transcriber-in-network:rfc1918-private",
 	}
 	var got []string
 	for _, p := range allPolicies {
@@ -519,4 +533,64 @@ func (m *multiResolver) LookupIPAddr(_ context.Context, _ string) ([]net.IPAddr,
 		out = append(out, net.IPAddr{IP: ip})
 	}
 	return out, nil
+}
+
+// TestInExemptRange pins the positive half of a policy: true exactly for an
+// address in a named range the policy exempts, false for every blocked range,
+// for a public address (in no named range) and for malformed input.
+func TestInExemptRange(t *testing.T) {
+	for _, p := range allPolicies {
+		for _, r := range AllRanges() {
+			if got := p.InExemptRange(mustIP(t, representatives[r])); got != p.Exempts(r) {
+				t.Errorf("policy %q InExemptRange(%s) [range %s] = %v, want %v", p.Name(), representatives[r], r, got, p.Exempts(r))
+			}
+		}
+		for _, ip := range []net.IP{mustIP(t, "8.8.8.8"), mustIP(t, "2606:4700:4700::1111"), nil, {1, 2, 3}} {
+			if p.InExemptRange(ip) {
+				t.Errorf("policy %q InExemptRange(%v) = true; a public or malformed address is in no exempt range", p.Name(), ip)
+			}
+		}
+	}
+	if !VoiceDetectorInNetwork.InExemptRange(mustIP(t, "::ffff:10.0.0.1")) || !VoiceDetectorInNetwork.InExemptRange(mustIP(t, "64:ff9b::7f00:1")) {
+		t.Error("an exemption must hold in every encoding the table decodes")
+	}
+}
+
+// TestPrefixWithinExempt pins the allowlist-entry check: a prefix passes only
+// when every one of its addresses is in a range the policy exempts.
+func TestPrefixWithinExempt(t *testing.T) {
+	p := VoiceDetectorInNetwork
+	for _, s := range []string{"10.0.0.0/8", "10.1.0.0/16", "10.1.2.3/32", "172.16.0.0/12", "172.20.0.0/16",
+		"192.168.0.0/16", "192.168.1.0/24", "127.0.0.0/8", "127.0.0.1/32", "::1/128", "fd12:3456::/32"} {
+		if !p.PrefixWithinExempt(netip.MustParsePrefix(s)) {
+			t.Errorf("%s: an in-network prefix was refused", s)
+		}
+	}
+	for _, s := range []string{
+		"128.0.0.0/1", "8.8.8.0/24", "52.0.0.0/8", "2000::/3", "2600:1f18::/32", // public: in no exempt range
+		"0.0.0.0/1", "10.0.0.0/7", "172.0.0.0/8", "192.0.0.0/8", "fc00::/6", // larger than an exempt range
+		"169.254.0.0/16", "100.64.0.0/10", "fe80::/10", "0.0.0.0/8", // blocked ranges
+		"::ffff:10.0.0.0/104",                                        // IPv4-mapped: refused, write it as IPv4
+		"fc00::/7", "fd00::/8", "fd00:ec2::/32", "fd00:ec2::254/128", // hold the IPv6 instance metadata address
+	} {
+		if p.PrefixWithinExempt(netip.MustParsePrefix(s)) {
+			t.Errorf("%s: a prefix with an address outside every exempt range was accepted", s)
+		}
+	}
+	if p.PrefixWithinExempt(netip.Prefix{}) {
+		t.Error("the zero prefix was accepted")
+	}
+	// A blocked range nested inside an exempt one: a prefix around it holds a
+	// blocked address and is refused; one beside it passes.
+	nested := NewPolicy("test-nested", RangeMulticast)
+	if nested.PrefixWithinExempt(netip.MustParsePrefix("224.0.0.0/4")) || nested.PrefixWithinExempt(netip.MustParsePrefix("224.0.0.0/23")) {
+		t.Error("a prefix holding link-local multicast passed a policy that exempts only multicast")
+	}
+	if !nested.PrefixWithinExempt(netip.MustParsePrefix("239.0.0.0/8")) {
+		t.Error("PREMISE: a multicast prefix clear of 224.0.0.0/24 was refused")
+	}
+	// A policy that exempts nothing accepts no prefix at all.
+	if CallbackEgress.PrefixWithinExempt(netip.MustParsePrefix("10.0.0.0/8")) {
+		t.Error("a policy exempting nothing accepted 10.0.0.0/8")
+	}
 }

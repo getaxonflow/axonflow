@@ -844,6 +844,10 @@ func handlePolicyPreCheck(w http.ResponseWriter, r *http.Request) {
 	// resource the anchored request is evaluated for, and the record the verdict
 	// is keyed on. The early refusals above mint their own.
 	contextID := uuid.New().String()
+	// #4786: a voice-gated connector cannot be decided here without the voice
+	// pack, and this plane cannot hold: the pack's hold, a challenge, is
+	// answered as a deny below.
+	voicePacks, voiceResolved, voiceObservation, voiceGated, voiceErr := voiceGatePreCheck(client.OrgID, client.TenantID, req.DataSources, observationOf(preCheckEvaluation))
 	enforced := enforceRequestPass(ctx, gatewayRequestSeamScope, requestPassInput{
 		orgID:               client.OrgID,
 		decisionID:          contextID,
@@ -852,10 +856,19 @@ func handlePolicyPreCheck(w http.ResponseWriter, r *http.Request) {
 		auth:                authResult,
 		user:                user,
 		userIdentity:        callerUserIdentity(authKind, userErr, req.UserToken),
-		observation:         observationOf(preCheckEvaluation),
+		observation:         voiceObservation,
 		pep:                 pepHandshake.requestProfile(),
 		validatorRedactions: requiredValidatorRedactions(indonesiaPIIRequiresRedaction, rbiPIIRequiresRedaction),
+		modulePacks:         voicePacks,
+		modulePacksResolved: voiceResolved,
 	})
+	if voiceErr != nil {
+		log.Printf("❌ [VOICE-RISK-SIGNAL] the voice gate could not add its pack: %v", voiceErr)
+		enforced = requestPassEnforcement{engine: decisionEngineAnchored, unavailable: enforceCauseActivation}
+	}
+	if voiceGated && enforced.verdict != VerdictAllow {
+		enforced.reasons = append(enforced.reasons, voiceGatePlaneUnsupported)
+	}
 	preCheckAudit.decisionEngine = enforced.engine
 	preCheckAudit.decisionSubjectType = enforced.subjectType
 	if len(enforced.legacyValidators) > 0 {

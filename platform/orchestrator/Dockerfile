@@ -5,13 +5,22 @@ FROM public.ecr.aws/docker/library/golang:1.26.10-alpine AS builder
 # Default to community - enterprise builds must explicitly set EDITION=enterprise
 ARG EDITION=community
 
+# EXTRA_GO_TAGS: empty for every shipped image. The one accepted value,
+# transcribe_testtranscriber, links the deterministic test transcriber
+# (cmd/orchestrator/imports_testtranscriber.go) into a runtime suite's image
+# (ADR-077 T3a-3, runtime-e2e/4976_process_audio). Any other value refuses the
+# build. No release or deploy path sets it, and the CI-down release builder
+# refuses it (tests/regression-test-required/
+# orchestrator_test_transcriber_never_ships_test.sh).
+ARG EXTRA_GO_TAGS=
+
 # Platform version, baked into the binary via -X ldflags (#2662) so /health
 # reports the true shipped version and cannot be spoofed by a runtime env var.
 # Fed by build.yml's AXONFLOW_VERSION build-arg (read from the repo VERSION file)
-# — the SAME source as the io.opencontainer.image.version label below, so the
+# — the SAME source as the org.opencontainers.image.version label below, so the
 # baked binary version and the image label never drift. Re-declared here in the
 # builder stage (ARG scope is per-stage); the final stage declares it again.
-ARG AXONFLOW_VERSION=11.7.0
+ARG AXONFLOW_VERSION=11.9.0
 
 # Install git for go modules
 RUN apk add --no-cache git ca-certificates tzdata
@@ -128,7 +137,8 @@ RUN --mount=type=bind,source=.,target=/src \
       go get github.com/aws/aws-sdk-go-v2/service/marketplacemetering@v1.40.1 && \
       go get github.com/aws/aws-sdk-go-v2/service/bedrockruntime@v1.57.3 && \
       go get github.com/snowflakedb/gosnowflake@v1.19.1 && \
-      go get github.com/apache/thrift@v0.24.0 && \
+      go get github.com/andybalholm/brotli@v1.2.7 && \
+      go get github.com/apache/thrift@v0.25.0 && \
       echo "Enterprise dependencies downloaded"; \
     elif [ "$EDITION" = "enterprise" ]; then \
       echo "ERROR: Enterprise build requested but ee/ directory not found" && exit 1; \
@@ -140,9 +150,15 @@ RUN --mount=type=bind,source=.,target=/src \
 # The orchestrator package is imported as a library by cmd/orchestrator/main.go
 # For enterprise builds, include the enterprise tag
 # For Community builds, no tag is needed (uses Community stubs)
-RUN CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo \
+RUN case "$EXTRA_GO_TAGS" in \
+      ""|transcribe_testtranscriber) ;; \
+      *) echo "EXTRA_GO_TAGS=$EXTRA_GO_TAGS: only transcribe_testtranscriber (a runtime suite's image) is accepted" >&2; exit 1 ;; \
+    esac && \
+    TAGS="$(if [ "$EDITION" = "enterprise" ]; then echo enterprise; fi)" && \
+    if [ -n "$EXTRA_GO_TAGS" ]; then TAGS="${TAGS:+$TAGS,}$EXTRA_GO_TAGS"; fi && \
+    CGO_ENABLED=0 GOOS=linux go build -a -installsuffix cgo \
     -trimpath -ldflags="-s -w -X axonflow/platform/shared/version.Version=${AXONFLOW_VERSION}" \
-    $(if [ "$EDITION" = "enterprise" ]; then echo "-tags enterprise"; fi) \
+    ${TAGS:+-tags "$TAGS"} \
     -o /app/orchestrator ./cmd/orchestrator
 
 # Migration preparation stage (ADR-011: Multi-Edition Migration Architecture)
@@ -183,9 +199,9 @@ FROM public.ecr.aws/docker/library/alpine:3.24
 # CVE-2026-124709: the alpine 3.24 image ships libssl3/libcrypto3 3.5.9-r0/-r1; the
 # fixed 3.5.9-r2 (or later) is in alpine v3.24/main. Upgrade only these two packages until the
 # base image carries the fix (then this line is a no-op and can go).
-RUN apk upgrade --no-cache libssl3 libcrypto3
+RUN apk upgrade --no-cache libssl3 libcrypto3 zlib busybox busybox-binsh ssl_client
 
-ARG AXONFLOW_VERSION=11.7.0
+ARG AXONFLOW_VERSION=11.9.0
 ENV AXONFLOW_VERSION=${AXONFLOW_VERSION}
 
 # AWS Marketplace metadata
@@ -201,13 +217,12 @@ LABEL name="AxonFlow Orchestrator" \
       license="Commercial" \
       io.k8s.description="AxonFlow Orchestrator - Multi-agent planning and execution" \
       io.k8s.display-name="AxonFlow Orchestrator" \
-      io.opencontainer.image.title="AxonFlow Orchestrator" \
-      io.opencontainer.image.description="Multi-Agent Planning orchestrator for AI systems" \
-      io.opencontainer.image.version="${AXONFLOW_VERSION}" \
-      io.opencontainer.image.vendor="AxonFlow, Inc." \
-      io.opencontainer.image.licenses="Commercial" \
-      io.opencontainer.image.url="https://getaxonflow.com" \
-      io.opencontainer.image.documentation="https://docs.getaxonflow.com"
+      org.opencontainers.image.title="AxonFlow Orchestrator" \
+      org.opencontainers.image.description="Multi-Agent Planning orchestrator for AI systems" \
+      org.opencontainers.image.vendor="AxonFlow, Inc." \
+      org.opencontainers.image.licenses="Commercial" \
+      org.opencontainers.image.url="https://getaxonflow.com" \
+      org.opencontainers.image.documentation="https://docs.getaxonflow.com"
 
 # Install runtime deps and upgrade libssl3/libcrypto3 to pick up the
 # CVE-2026-45447 patch (OpenSSL 3.5.6-r0 -> >= 3.5.7-r0). The upgrade pulls
@@ -247,3 +262,17 @@ EXPOSE ${PORT}
 
 # Run the orchestrator binary directly
 CMD ["./orchestrator"]
+
+# Release provenance (#5069). Every release image carries the OCI keys a
+# reader of the image alone needs to tie it to its source: the FULL commit,
+# the AxonFlow version and the build time, passed by the release builders
+# (build.yml and infrastructure/ci-down-release/run-native-phase.sh) for every
+# image in .github/scripts/release-build-plan.py. Kept last so the ARGs bust no
+# layer cache. Guard: tests/regression-test-required/release_image_oci_provenance_test.sh
+ARG AXONFLOW_VERSION
+ARG GIT_COMMIT=unknown
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
+      org.opencontainers.image.version="${AXONFLOW_VERSION}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.source="https://github.com/getaxonflow/axonflow-enterprise"

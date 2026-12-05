@@ -31,7 +31,7 @@ ARG TARGETARCH
 # emitter contract is to swallow a non-2xx. The adapter's startup ping would
 # therefore have been dropped with HTTP 400, silently, forever — the exact
 # invisibility this train is closing.
-ARG AXONFLOW_VERSION=11.7.0
+ARG AXONFLOW_VERSION=11.9.0
 
 RUN apk add --no-cache git ca-certificates
 
@@ -102,11 +102,9 @@ FROM public.ecr.aws/docker/library/alpine:3.24
 # CVE-2026-124709: the alpine 3.24 image ships libssl3/libcrypto3 3.5.9-r0/-r1; the
 # fixed 3.5.9-r2 (or later) is in alpine v3.24/main. Upgrade only these two packages until the
 # base image carries the fix (then this line is a no-op and can go).
-RUN apk upgrade --no-cache libssl3 libcrypto3
+RUN apk upgrade --no-cache libssl3 libcrypto3 zlib busybox busybox-binsh ssl_client
 
-ARG AXONFLOW_VERSION=11.7.0
-ARG GIT_COMMIT=unknown
-ARG BUILD_DATE=unknown
+ARG AXONFLOW_VERSION=11.9.0
 ENV AXONFLOW_VERSION=${AXONFLOW_VERSION}
 
 LABEL name="AxonFlow Gateway Adapters" \
@@ -121,16 +119,12 @@ LABEL name="AxonFlow Gateway Adapters" \
       license="Commercial" \
       io.k8s.description="AxonFlow Gateway Adapters - agentgateway/Envoy PEP seams for AI governance" \
       io.k8s.display-name="AxonFlow Gateway Adapters" \
-      io.opencontainer.image.title="AxonFlow Gateway Adapters" \
-      io.opencontainer.image.description="agentgateway/Envoy PEP adapters for the AxonFlow Decision Mode engine" \
-      io.opencontainer.image.version="${AXONFLOW_VERSION}" \
-      io.opencontainer.image.revision="${GIT_COMMIT}" \
-      io.opencontainer.image.created="${BUILD_DATE}" \
-      io.opencontainer.image.vendor="AxonFlow, Inc." \
-      io.opencontainer.image.licenses="Commercial" \
-      io.opencontainer.image.source="https://github.com/getaxonflow/axonflow-enterprise" \
-      io.opencontainer.image.url="https://getaxonflow.com" \
-      io.opencontainer.image.documentation="https://docs.getaxonflow.com/docs/integration/agentgateway"
+      org.opencontainers.image.title="AxonFlow Gateway Adapters" \
+      org.opencontainers.image.description="agentgateway/Envoy PEP adapters for the AxonFlow Decision Mode engine" \
+      org.opencontainers.image.vendor="AxonFlow, Inc." \
+      org.opencontainers.image.licenses="Commercial" \
+      org.opencontainers.image.url="https://getaxonflow.com" \
+      org.opencontainers.image.documentation="https://docs.getaxonflow.com/docs/integration/agentgateway"
 
 # ca-certificates: the PDP endpoint may be HTTPS (Go reads the system roots).
 # tzdata: consistent time handling. The libssl/libcrypto upgrade matches the
@@ -162,3 +156,17 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
 EXPOSE 9090
 
 ENTRYPOINT ["./axonflow-gateway-adapters"]
+
+# Release provenance (#5069). Every release image carries the OCI keys a
+# reader of the image alone needs to tie it to its source: the FULL commit,
+# the AxonFlow version and the build time, passed by the release builders
+# (build.yml and infrastructure/ci-down-release/run-native-phase.sh) for every
+# image in .github/scripts/release-build-plan.py. Kept last so the ARGs bust no
+# layer cache. Guard: tests/regression-test-required/release_image_oci_provenance_test.sh
+ARG AXONFLOW_VERSION
+ARG GIT_COMMIT=unknown
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT}" \
+      org.opencontainers.image.version="${AXONFLOW_VERSION}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.source="https://github.com/getaxonflow/axonflow-enterprise"

@@ -48,7 +48,7 @@ info:
   # 1.1.0 through 139 commits between them. Kept true by
   # tests/regression-test-required/api_spec_coverage_test.sh, and WRITTEN by
   # scripts/docs/stamp-docs-versions.py.
-  version: 11.7.0
+  version: 11.9.0
   contact:
     name: AxonFlow Support
     url: https://getaxonflow.com/support
@@ -2382,6 +2382,161 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OpenAIErrorResponse'
+  /api/v1/decide/voice:
+    post:
+      tags:
+        - Decision Mode
+      summary: Voice intake decision (ADR-075 mode A, Enterprise, self-hosted)
+      description: |
+        One multipart request carrying a `decision` part, exactly a
+        `POST /api/v1/decide` body, and an `audio` part, one clip. The agent
+        parses the clip, claims it and the request key, sends it to the
+        organization's detector and nowhere else, signs the voice risk
+        signal itself and decides through the Decision API. Registered only
+        on a self-hosted Enterprise deployment whose reviewed voice profile
+        has a mode A organization and opens the intake; never on AxonFlow
+        Hosted. The operator guide (VOICE_RISK_SIGNAL_PACK_OPERATOR_GUIDE,
+        "The voice intake route") states the request, the limits and custody.
+
+        **Only a 200 whose verdict is `allow` permits the action.** Treat every
+        other answer, a transport error and a timeout as "do not proceed".
+      operationId: decideVoice
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [decision, audio]
+              properties:
+                decision:
+                  $ref: '#/components/schemas/DecideRequest'
+                audio:
+                  type: string
+                  format: binary
+                  description: |
+                    WAV (RIFF) mono, 16-bit linear PCM at 8000 or 16000 Hz,
+                    or G.711 mu-law or A-law at 8000 Hz; 1 to 30 seconds;
+                    at most 1 MiB.
+            encoding:
+              decision:
+                contentType: application/json
+              audio:
+                contentType: audio/wav
+      responses:
+        '200':
+          description: |
+            The decision, with `voice_intake` naming the voice decision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DecideResponse'
+        '400':
+          description: |
+            An integration defect. Reasons: decision_malformed, decision_required, audio_required, part_repeated, part_unknown, body_malformed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                  reason:
+                    type: string
+        '401':
+          description: The credentials were refused before any body byte was read.
+        '403':
+          description: |
+            The organization takes no voice audio intake. Reasons: voice_intake_not_configured.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                  reason:
+                    type: string
+        '408':
+          description: |
+            The body did not arrive, or did not end, within 10 s. Nothing was used; a retry is safe. Reasons: request_timeout.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                  reason:
+                    type: string
+        '409':
+          description: |
+            The same request is still being scored; retry after Retry-After. Reasons: request_in_progress.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                  reason:
+                    type: string
+        '413':
+          description: |
+            An integration defect. Reasons: body_too_large, decision_part_too_large, audio_part_too_large.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                  reason:
+                    type: string
+        '415':
+          description: |
+            The body is not multipart/form-data. Reasons: not_multipart.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                  reason:
+                    type: string
+        '429':
+          description: |
+            Over a limit; retry after Retry-After. Nothing is queued. Reasons: rate_limited, intake_busy, organization_slot_share.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                  reason:
+                    type: string
+        '503':
+          description: |
+            Retry later. Reasons: detector_unavailable, intake_disabled, voice_gate_publication_stale, signing_key_expired, signing_key_unavailable, claims_unavailable, signing_unavailable, decision_not_recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, reason]
+                properties:
+                  error:
+                    type: string
+                  reason:
+                    type: string
   /api/policies/test:
     post:
       tags:
@@ -8063,12 +8218,12 @@ components:
             type: string
           description: Per-plugin version this platform was tested against.
           example:
-            openclaw: "2.11.0"
+            openclaw: "2.12.0"
             claude-code: "1.15.0"
             cursor: "1.11.0"
             codex: "1.11.0"
             claude-desktop: "0.4.1"
-            n8n: "1.2.1"
+            n8n: "1.3.0"
             google-adk: "1.4.0"
 
     # =========================================================================
@@ -9593,6 +9748,28 @@ components:
               action:
                 type: string
                 enum: [blocked, masked]
+
+        voice_intake:
+          type: object
+          description: |
+            Present only on a decision made through the Enterprise voice
+            intake route, `POST /api/v1/decide/voice` (ADR-075 mode A). It
+            names the voice decision, never the audio: no clip, digest,
+            transcript or request key.
+          required: [disposition]
+          properties:
+            voice_decision_id:
+              type: string
+              description: The stored voice decision's id; absent on a refusal that is not stored.
+            disposition:
+              type: string
+              enum: [no_voice_block, step_up, hold_for_review, refuse]
+            replayed:
+              type: boolean
+              description: True when the same request was answered from its stored decision.
+            challenge_ref:
+              type: string
+              description: On a step-up, the challenge the retry's verifier names.
     PolicyIdentity:
       type: object
       description: |

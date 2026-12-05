@@ -94,46 +94,18 @@ func NewEnginePIIDetector(engine func() PIIEngine, analyzerName string) PIIDetec
 		if engine != nil {
 			e = engine()
 		}
-		if e == nil {
-			return nil, fmt.Errorf("%w: no policy engine is installed", ErrPIIScanNotRun)
+		var se sharedpolicy.TextPIIEngine
+		if e != nil {
+			se = e
 		}
-		orgScope := scope.OrgID
-		if len(e.EnabledPIICategories(ctx, scope.TenantID, &orgScope, sharedpolicy.PhaseRequest)) == 0 {
-			return nil, fmt.Errorf("%w: the organization has no enabled text PII detector", ErrPIIScanNotRun)
+		matches, err := sharedpolicy.ScanTextPII(ctx, se, sharedpolicy.TextPIIScope{
+			OrgID: scope.OrgID, TenantID: scope.TenantID, UserID: scope.UserID, Source: "media:" + analyzerName,
+		}, text)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrPIIScanNotRun, err)
 		}
-		res := e.EvaluateRequest(ctx, text, sharedpolicy.EvalOptions{
-			TenantID:      scope.TenantID,
-			OrgID:         scope.OrgID,
-			OrgScope:      &orgScope,
-			UserID:        scope.UserID,
-			ConnectorName: "media:" + analyzerName,
-			Categories:    sharedpolicy.AllTextPIICategories(),
-		})
-		if res == nil {
-			return nil, fmt.Errorf("%w: the policy engine returned no result", ErrPIIScanNotRun)
-		}
-		if res.EvaluationError {
-			return nil, fmt.Errorf("%w: the policy engine could not load the PII policies", ErrPIIScanNotRun)
-		}
-		// Only the text PII categories pass the engine's filter and no tool
-		// identity is given, so any detector reported as run is a PII detector.
-		ran := false
-		if res.Observation != nil {
-			for _, row := range res.Observation.Rows {
-				if row.Ran {
-					ran = true
-					break
-				}
-			}
-		}
-		if !ran {
-			return nil, fmt.Errorf("%w: no PII detector ran on the text", ErrPIIScanNotRun)
-		}
-		findings := make([]PIIFinding, 0, len(res.MatchedPolicies))
-		for _, m := range res.MatchedPolicies {
-			if !sharedpolicy.IsPIIPolicyCategory(m.Category) {
-				continue
-			}
+		findings := make([]PIIFinding, 0, len(matches))
+		for _, m := range matches {
 			findings = append(findings, PIIFinding{
 				Type:       m.PolicyID,
 				Value:      m.MatchText,

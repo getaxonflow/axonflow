@@ -93,7 +93,7 @@ func initTierAdmission(db *sql.DB) *admission.Admitter {
 		// both wirings write org_root_policy and human/service rows into ONE
 		// ledger: two spellings of "which licence was held" would read as two
 		// deployments. Never the key itself.
-		admission.WithLicenceFingerprint(admission.LicenceFingerprint(os.Getenv("AXONFLOW_LICENSE_KEY"))),
+		admission.WithLicenceFingerprint(admission.ProcessLicenceFingerprint(os.Getenv("AXONFLOW_LICENSE_KEY"))),
 	)
 	tierAdmitter.Store(a)
 	log.Printf("[admission] orchestrator tier admission wired for %s", admission.OrgRootPolicy)

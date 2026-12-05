@@ -543,8 +543,11 @@ func (p *dynamicFactProducer) fact(path, field string, req OrchestratorRequest, 
 // governance disabled for the tenant, or no results. That is UNKNOWN, never a
 // zero. The caller's context.media_analysis is never read: a caller's claim is
 // not a detector finding.
+//
+// "Attached" is what the request arrived with (mediaAttached), not what is
+// left in Media: governed audio is removed from Media before the decision.
 func mediaSignal(field string, req OrchestratorRequest) (interface{}, bool) {
-	if len(req.Media) == 0 {
+	if len(req.Media) == 0 && !req.mediaAttached {
 		return nil, true
 	}
 	value, ok := req.mediaAnalysis[strings.TrimPrefix(field, "media.")]

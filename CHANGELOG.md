@@ -10,6 +10,297 @@ community mirror, **Enterprise** changes are EE-only.
 
 ---
 
+## [11.9.0] - 2026-12-05: Korean AI governance evidence, audio refused unless governed, and compliance views that name why they are unavailable
+
+> **Korean AI governance (Enterprise):** a decision the `kr-ai-governance` pack covers now records what the pack decided, and every agent with the pack publishes the flows its profile activates. The orchestrator serves the evidence and the `krai` compliance report renders it. The Portal's Compliance page gains a Korea tab.
+>
+> **Audio on `/api/v1/process` (every edition):** an audio item is refused unless it is governed, and no AxonFlow release governs one yet. A media item that governance does not check is refused instead of being dropped. See Community, Changed.
+>
+> **Voice and audio transcription (Enterprise) ships dark.** The transcription seam, the transcript record (enterprise/181) and the voice intake route's transcript check are in this release, but no transcriber can be configured: the transcriber images are not part of this release, and the agent and orchestrator link no transcriber client.
+>
+> **Compliance reports (Enterprise):** the OJK / BI report is organization-wide, like the other regulators' reports. MAS FEAT and RBI answer `MODULE_NOT_PROVISIONED` on a deployment mode without their tables. A refused report says why.
+>
+> **Also in this release:** the two v11.8.1 fixes (PAN after a label; AWS Marketplace licence checkout) on the main line, an AWS Marketplace template that launches in an account that has never used Amazon ECS, and on AxonFlow Hosted, Cursor can finish connecting to the public MCP connector.
+>
+> **Migrations:** three Enterprise migrations (181-183). AxonFlow Hosted applies none of them. See Migration.
+
+### Security
+
+- **Every release image records the commit it was built from (Community, Enterprise).** All release images now carry the standard OCI labels `org.opencontainers.image.revision` (the full commit sha), `.version`, `.created` and `.source`, set in the final image stage. Before this release the agent and orchestrator used a misspelled `io.opencontainer.image.*` prefix, several images carried no revision at all, and the release builders passed no commit. The Prometheus image keeps its upstream version and revision under `com.getaxonflow.upstream.*`, so the OCI keys describe the AxonFlow build on every image. Read them with `docker inspect --format '{{json .Config.Labels}}' <image>`. (#5069)
+
+### Community
+
+#### Changed
+
+- **Audio on `/api/v1/process` is refused unless it is governed, in every tier and on AxonFlow Hosted.** Before this release, an audio item was refused on a paid tier with a generic `media analysis failed`, and on Community, or with media governance off, the request went ahead with the audio ignored. Now any audio item is refused with 403 before the request is decided, and one blocked `plane=media` audit row is written:
+  - `media_audio_requires_enterprise` without an Enterprise licence (transcription is Enterprise-only);
+  - `media_audio_not_governed` with an Enterprise licence and no transcriber, which is every deployment of this release.
+
+  An item counts as audio when its declared type is `audio/*` (any case, with or without parameters), or when its content starts with an audio container signature (RIFF/WAVE, AIFF, ID3, MPEG audio frame sync, Ogg or FLAC), whatever type it is declared as.
+- **A media item that governance does not check is refused, not dropped.** When media governance is not running for a request (no media pipeline, or media governance off for the tenant), an item that is not a jpeg, png, gif or webp image whose content matches its declared type is refused with 403 `media_item_not_governed`. Before this release such an item was dropped silently and the request went ahead. The refusal message says what to do: send only jpeg, png, gif or webp images, each declared with the type its content actually has, and leave out any other media.
+
+#### Fixed
+
+- **A PAN written after its label is detected** ("PAN: ABCPE1234F", "PAN ABCPE1234F"). This is the v11.8.1 fix, now on the main line. (#5061)
+
+### Enterprise
+
+#### Added
+
+- **Korean AI governance evidence on the decide audit row.** A decision the `kr-ai-governance` pack covers now records what the pack decided in `policy_details.kr_ai_governance`: the use case, the pack outcome (`proceed`, `human_review`, `needs_review` or `refuse`), its reason codes, and the pack, profile and facts digests. No fact value is stored. The row's `policy_decision` is still the final verdict, which can differ from the pack outcome (an approved hold is retried and allowed). Rows written before this release carry no such object. No verdict, hold or refusal changes.
+- **Korean AI governance activations (`enterprise/182`).** Every agent instance with the pack installed publishes the flows its operator profile activates, at boot and every 5 minutes. Rows are kept per pack and profile, so a past period reads what was activated then. The reviewer's name and the classification reference text are never published. A failed or impossible publication is logged and never refuses startup: decisions do not depend on it. The agent's `/health` reports `kr_ai_governance_publication` (`state`: `current`, `failing` or `not_attempted`; `last_success_at`; `last_error_code` and `last_error_at`, with stable codes and never the database message).
+- **Korean AI governance evidence reads.** `GET /api/v1/krai/dashboard`, `/flows` and `/oversight` on the orchestrator: the flows the pack is activated for, the decisions it covered (by pack outcome and final verdict), and the decisions it held for a person, with what became of each. Organization-scoped, and gated on tenant-wide read authority: organization-wide, visible to organization administrators. A deployment mode without `enterprise/182` (AxonFlow Hosted, Community) answers 409 `MODULE_NOT_PROVISIONED`; an organization with no published activation answers 409 `MODULE_NOT_ENABLED`. The Portal proxy admits the three routes.
+- **Compliance report regulator `krai`, framework `KR_AI_GOVERNANCE_V1`** (pdf, csv, json): activated flows, covered decisions, human oversight, refusals by control and reason, personal data handling, and the pack's controls, sources and open questions from the source register this build ships. It states from when the pack's records are complete, says "no activation recorded for this period" rather than implying no flow was governed, carries the pack's disclaimer verbatim, and states no retention period. `enterprise/183` widens the report-job regulator and framework checks.
+- **`held_approval_id` on every held decide row.** The agent writes the approval id of a `needs_approval` decision to its audit row under a key of its own; `approval_id` keeps its meaning.
+- **Portal Compliance page: the Korea tab.** The flows the pack is activated for, the decisions it covered with counts by pack outcome and final verdict, and the decisions held for a person, with the records-complete date, the approver pool note and the pack's disclaimer. Report generation offers `krai` in pdf, csv and json. Where the deployment mode does not carry the module, or no agent has published an activation for the organization, the tab stays listed and shows one plain notice ("Not available in this deployment mode" or "Not enabled for this organization") instead of an error with a retry. A period with no activation reads "No activation recorded for this period", which is not a statement that no flow was governed. The tab states its scope: organization-wide, visible to organization administrators.
+- **AWS Marketplace template: a `DBDeletionProtection` parameter** (default `true`, the value the database had before). To delete a stack, set it to `false` in a stack update first, instead of turning deletion protection off on the database outside CloudFormation. A stack delete still leaves a final database snapshot.
+- **Audio transcription, shipped dark (ADR-077).** The machinery to govern speech by transcribing it and scanning the transcript with the platform's text PII detectors is in this release, and it cannot be switched on: no transcriber can be configured, because the agent and orchestrator link no transcriber client and the transcriber images are not part of this release. A configuration that names a transcriber type refuses startup. What is in place for the release that enables it:
+  - **On `/api/v1/process`:** an audio item handed to a transcriber is transcribed, checked, and scanned in its written and spoken-number readings; every occurrence is redacted; the findings reach the decision as the item's `has_pii`. The audio is wiped on every path and never forwarded to the model, and the model receives no transcript (`MEDIA_AUDIO_TRANSCRIPT_TO_MODEL` accepts only `none`). The per-process bound is `MEDIA_AUDIO_MAX_CONCURRENT` (default 4; over it, 503 `transcriber_busy` with `Retry-After`).
+  - **The transcript record, `media_transcripts` (`enterprise/181`):** one write-once record per governed audio item, under forced row security, with the decision id, the keyed `audio_ref` (never a plain audio digest), the transcriber, the PII types and, unless `MEDIA_AUDIO_TRANSCRIPT_RECORD=none`, the redacted transcript (at most 16 KiB). A record that cannot be written refuses the request with 503 `transcript_record_failed`. Records follow the organization's audit retention.
+  - **On `POST /api/v1/decide/voice` (mode A):** a profile version 2 may declare `transcribers` and a per-organization `transcription` block (`on_transcriber_fault`: `no_decision` or `hold`; `on_transcript_pii`: `hold`). The transcript can only make a decision stricter, never looser: spoken PII holds the decision with `transcript_pii_found`, and the approval queue item names the codes. AxonFlow Hosted refuses a `transcription` block.
+  - **The `builtin` transcriber sidecar** (whisper.cpp serving Whisper `base` or `small`, with voice-activity detection) and its HTTP contract. Its images join a later release, after the accuracy gate in ADR-077 section 10 passes; the base and small models do not pass it today.
+
+#### Changed
+
+- **AWS Marketplace template: the `high-4xx-error-rate` alarm fires on a sustained 4xx flood, not on a scanner's burst.** A 5-minute window now counts only when target 4xx responses exceed 50 and 5% of requests, and the alarm fires on 4 such windows in the last 6 (a flood of about 20 minutes or more). Before, more than 50 4xx in two consecutive windows paged, and in practice only internet scanners sweeping for `/.env` and similar paths ever reached it. 5xx, unhealthy-host and task-count alarms are unchanged.
+- **The voice detector's `AXONFLOW_VOICE_DETECTOR_ALLOWED_CIDRS` can only narrow loopback, the private IPv4 ranges and IPv6 unique-local addresses.** v11.8.0 documented the list as narrowing the default but accepted a public prefix. A list naming a public prefix, including an AWS VPC IPv6 (global unicast) prefix, now refuses startup with an error naming the entry; use private IPv4 or unique-local IPv6 addresses. (#5056)
+- **Portal Compliance page: a server failure's own text is no longer shown.** A read that fails with HTTP 500 or above now shows "The server did not answer." and the status on every regulator's card, not the server's message.
+- **AxonFlow Hosted: the agent's rate-limit refusals no longer page as a 4xx spike.** The `high-4xx-error-rate` alarm now counts target 4xx responses less most of the 429s the agent's rate limiters answer, at the same threshold. The 429s that log no rate-limit line still count: the JSON-RPC daily quota, the Hosted monthly limit, voice intake, the registration and billing per-IP limits, and any 429 from the Customer Portal. A new rate-limit alarm pages when more than 300 requests per 5 minutes are refused for 3 periods running, so one looping client does not page and many refused clients do. (#5065)
+
+#### Fixed
+
+- **The OJK / BI compliance report (`ojk_bi_combined`) is organization-wide,** like the EU AI Act, RBI and MAS FEAT reports. Before, it was scoped by tenant, and wherever a tenant id differed from its organization id the organization-keyed sections (breach log, Indonesian PII, human oversight, readiness, dashboard) came back empty while the report still looked complete. (#5038)
+- **MAS FEAT and RBI on a deployment mode without their tables** (for example `in-vpc-enterprise`, which does not apply the industry/banking migrations) answer 409 `MODULE_NOT_PROVISIONED`, and the Portal's Compliance tab shows one "Not available in this deployment mode" notice, instead of database errors labelled temporary. A MAS FEAT or RBI report on such a mode is refused up front with `REGULATOR_NOT_AVAILABLE`, instead of failing while it renders. MAS FEAT error answers of 500 and above no longer carry database text. The OJK report's empty-section notes say "for this organization", not "for this tenant". (#5035)
+- **A compliance report refused with 409 `REGULATOR_NOT_AVAILABLE` names its cause:** `reason` is `not_provisioned` or `not_enabled`, with a sentence for that regulator. The Portal shows "Not enabled for this organization" or "Not available in this deployment mode", where before it said a newer platform version adds the report. (#5049)
+- **The RBI pack's UPI ID detector no longer matches every email address.** `rbi_upi_id_detection` matched the `name@domain` part of any email (for example `name@gmail` in `name@gmail.com`), so every deployment with the `rbi` pack (`in-vpc-banking`, `saas`) warned on every email address as a UPI ID and redacted it as one. The pattern now requires the UPI handle to be a single label that the text does not continue as a domain, so `name@okaxis`, `98xxxxxx10@ybl` and a UPI payment link still match, and an email address does not. A dotless host (`user@localhost`) is still read as a UPI ID, and a handle glued to the next sentence with no space (`rahul@okicici.Thanks`) is a known miss. The `rbi` pack moves to version 2. (#5036)
+- **AxonFlow Hosted: Cursor can finish connecting to the public MCP connector.** Cursor's registered callback (`https://www.cursor.com/...`) redirects to `https://cursor.com/...`, and the browser's `form-action` policy on the consent page blocked that redirect, so Cursor waited for a callback that never came. Approving or denying consent now answers with a page on the Portal's own origin that continues to the client, with an automatic refresh and a "Continue to" link, and the consent page's `form-action` is `'self'` for every client. Only an `http` or `https` target is written into that page; a private-use scheme such as `cursor://` gets the existing handoff link page. (#5101)
+- **AWS Marketplace template: a first launch in an AWS account that has never used Amazon ECS succeeds.** Such a launch rolled back on the ECS cluster, because the ECS service-linked role (`AWSServiceRoleForECS`) did not exist yet. The template now creates the role before the cluster when it is missing, and leaves an existing role as it is. Deleting the stack does not remove the role. (#5073)
+- **AWS Marketplace template: a stack that turns on performance testing must name its image.** `PerformanceTestingImageTag` defaulted to a tag that no published image carries, so a stack with `DeployPerformanceTesting=true` that kept the default scheduled tasks that could never pull their image. The parameter now has no default, and such a stack is refused at create or update unless it sets `PerformanceTestingImageTag` or `PerformanceTestingImageDigest`. Stacks that do not deploy performance testing are unaffected, and an existing stack keeps its stored value on update. (#5098)
+- **AWS Marketplace contract licensing works with a real licence.** This is the v11.8.1 fix, now on the main line. (#5058)
+
+### Compatibility
+
+- No SDK floor or SDK recommendation changes: recommended SDK 9.5.1 (Go/Python/TypeScript/Java) and Rust 0.12.1.
+- No plugin or integration recommendation changes: OpenClaw 2.12.0, Claude Code 1.15.0, Cursor 1.11.0, Codex 1.11.0, Claude Desktop 0.4.1, n8n 1.3.0 and Google ADK 1.4.0 stay recommended. Every minimum is unchanged.
+- **A client that sends audio on `/api/v1/process`** now gets 403 instead of a decision that ignored the audio (Community) or a generic error (Enterprise). A client that sends a media item governance does not check gets 403 `media_item_not_governed` instead of having the item dropped.
+
+### Migration
+
+- ⚠️ **HAS MIGRATIONS.**
+
+| Migration | What it adds | Applied by |
+|---|---|---|
+| `enterprise/181_media_transcripts` | the write-once transcript record of each governed audio item (`media_transcripts`, forced row security) | `saas`, `in-vpc-*`, `enterprise` |
+| `enterprise/182_kr_ai_governance_activations` | the Korean AI governance pack's published activations | `saas`, `in-vpc-*`, `enterprise` |
+| `enterprise/183_compliance_report_krai_vocabulary` | the `krai` regulator and `KR_AI_GOVERNANCE_V1` framework in the report-job checks | `saas`, `in-vpc-*`, `enterprise` |
+
+- Every migration has a `_down` file. **AxonFlow Hosted applies none of them.**
+- **Rollback:** the `enterprise/181` down refuses while any transcript record exists (none can exist in this release). The `enterprise/182` down refuses while any agent published activations in the last hour; remove the pack from `AXONFLOW_POLICY_PACKS` first. The `enterprise/183` down refuses while any `krai` report job exists (counted with row security off; a role without BYPASSRLS is refused rather than counting zero).
+- **Records for the Korean view are complete only from the deploy of this release;** reports say so.
+- **No new required environment variable.** Upgrade order does not matter for this release's migrations.
+- **AWS Marketplace / Production US template** (`ee/platform/aws-marketplace/cloudformation-ecs-fargate.yaml`, which also deploys Production US): the next change set adds 4 resources (`EcsServiceLinkedRoleFunctionLogGroup`, `EcsServiceLinkedRoleFunctionRole`, `EcsServiceLinkedRoleFunction`, `EcsServiceLinkedRole`) and changes only the `DependsOn` of `AxonFlowCluster`, which does not modify the cluster. It also modifies `High4XXErrorAlarm` (same name, now a metric-math alarm). Where the role already exists, the function reads it and creates nothing. The database is unchanged: `DBDeletionProtection` defaults to `true`, its current value.
+- **AxonFlow Hosted template:** the orchestrator task gains `AXONFLOW_HOSTED_PUBLIC_BASE_URL` (the agent's value), so a Hosted orchestrator refuses to start audio governance. The release's change-set review should expect one modified orchestrator task definition from this. The alarms change adds two metric filters on the agent log group, changes `High4XXErrorAlarm` to a metric-math alarm and adds `RateLimitRefusalAlarm`.
+
+## [11.8.1] - 2026-12-03: PAN detection after a label, and AWS Marketplace licence checkout on a real licence
+
+> **Patch over v11.8.0. Two fixes; no schema, API or configuration change and
+> no migration.** It rebuilds the agent, orchestrator and customer portal
+> images. Every other image is unchanged from 11.8.0.
+>
+> Every deployment that relies on PII detection for Indian PAN numbers should
+> upgrade. Self-hosted Enterprise deployments that take their licence from an
+> AWS Marketplace contract (`AXONFLOW_LICENSE_SOURCE=aws-marketplace`) must
+> upgrade: on 11.8.0 they do not start, or they lapse shortly after start.
+
+### Community
+
+#### Fixed
+
+- **A PAN written after its label is detected.**
+  "PAN: ABCPE1234F" and "PAN ABCPE1234F", the most common written forms of
+  an Indian PAN, were not detected as PII on any plane that runs the text
+  PII detectors, on AxonFlow Hosted and self-hosted. A bare PAN was detected.
+  The PAN validator now accepts a leading PAN label in the match and checks
+  the value that follows it. A labelled value that is not a valid PAN is
+  still refused. (#5061)
+
+### Enterprise
+
+#### Fixed
+
+- **AWS Marketplace contract licensing works with a real licence.** On
+  11.8.0 a deployment with `AXONFLOW_LICENSE_SOURCE=aws-marketplace` asked
+  AWS License Manager for its tier in a form a real Marketplace licence
+  refuses. Once that was corrected, only the first process could hold the
+  tier, so further agent replicas and the orchestrator refused to start
+  and the customer portal started read-only. A single process entered
+  lapse-warning about 15 minutes after start. Now:
+  - each process reads its tier at start and returns it at once, retrying
+    for up to 3 minutes while another process briefly holds it;
+  - the 15-minute licence check uses the contract's uncounted usage
+    entitlement, so processes do not contend;
+  - the tier is re-read once a day, to log a changed ceiling;
+  - the lapse windows are unchanged (72 hours unreachable, 14 days of
+    lapse-warning, then lapsed with a read-only portal).
+
+  The design is ADR-076 revision 6. (#5058)
+
+## [11.8.0] - 2026-12-02: AWS Marketplace contract licensing, voice audio intake and a second image scanner
+
+> **Self-hosted Enterprise on AWS Marketplace:**
+> - a deployment can take its licence from the buyer's AWS Marketplace contract, through AWS License Manager, with no AxonFlow licence key;
+> - this release is the first version of the AWS Marketplace contract product.
+>
+> **Voice (Enterprise, self-hosted):** `POST /api/v1/decide/voice` takes a call's audio and decides in one request. The audio goes to your own detector and the result is decided through the Decision API. The voice gate now covers every decision plane, and binds only a deployment that uses the voice pack.
+>
+> **Release images:**
+> - fixed vulnerabilities in the agent, orchestrator and the Alpine-based images;
+> - every release image is now scanned by two scanners.
+>
+> **Migrations:** five Enterprise migrations (176-180) and one Community SaaS migration (214, already applied with v11.7.1). See Migration.
+>
+> **AxonFlow Hosted:** the v11.7.1 sign-in fix on the main line, a paid-access fix for connector-trial owners, monitoring for the public MCP connector, and alarm notifications that reach their topic.
+
+### Security
+
+- **Agent and orchestrator images: `andybalholm/brotli` v1.2.0 to v1.2.7, CVE-2026-111497 (Enterprise).** An out-of-bounds write in the Brotli decoder, reached through the Snowflake connector (`gosnowflake`, `apache/arrow-go`). The image builds now pin the fixed version.
+- **Agent and orchestrator images: `apache/thrift` v0.24.0 to v0.25.0 (Enterprise).** Fixes CVE-2026-83663, CVE-2026-63772, CVE-2026-82458, CVE-2026-66055 and CVE-2026-94637.
+- **`klauspost/compress` v1.19.0 to v1.20.2 (Community, Enterprise).** Fixes GO-2026-6865 (CVE-2026-116591).
+- **Alpine `zlib` 1.3.2-r1 to 1.4-r0, CVE-2026-4738 (Community, Enterprise).**
+  - Applies to every Alpine runtime image: agent, orchestrator, customer portal and portal UI, Prometheus, Grafana, performance testing, gateway adapters, and the case-workflows image.
+  - The case-workflows image now reads back the installed version and refuses to build below the fixed one.
+- **busybox CVE-2026-140044 (Community, Enterprise).** Every Alpine runtime image now installs the fixed `busybox`, `busybox-binsh` and `ssl_client`: 1.37.0-r32 on Alpine 3.24 (agent, orchestrator, customer portal and portal UI, Prometheus, Grafana, gateway adapters), 1.37.0-r21 on Alpine 3.22 (performance testing), and 1.37.0-r31 on Alpine 3.23 (the case-workflows image, which reads back the installed version and refuses to build below it).
+- **Case-workflows image: OpenSSL 3.5.9-r1 to 3.5.10-r0 (Enterprise).** Fixes CVE-2026-124709 and CVE-2026-107494. The image reads back the installed version and refuses to build below it.
+- **Customer portal: `crewjam/saml` v0.5.1 to v0.5.2 (Enterprise).** Fixes GO-2026-6909 in SAML sign-in.
+- **Release images pass two scanners before they ship.** This is a gate in the release build, not a product feature.
+  - In addition to Trivy, every release image is scanned with grype, on both architectures.
+  - Trivy refuses an image with any HIGH or CRITICAL finding. grype refuses one with a HIGH, CRITICAL or unknown-severity finding that has a published fix, counting the highest severity among a finding's aliases.
+  - Findings with no published fix are recorded with the release. Reviewed exceptions name one vulnerability in one package version and expire within 90 days.
+  - **The Grafana image carries reviewed grype exceptions.** The upstream Grafana 13.3.1 server binary embeds `apache/thrift` v0.24.0, which has five HIGH findings fixed in 0.25.0; Trivy does not report them, grype does. All five are triggered only by reading untrusted Thrift input. In the AxonFlow configuration Grafana exports no traces and provisions only the Prometheus and PostgreSQL data sources, so none of the Thrift-reading paths is configured. The exceptions expire on 2027-01-31 and go when a Grafana release with thrift 0.25.0 or later is adopted.
+- **AxonFlow Hosted: an unpaid owner of a tenant that granted the public MCP connector reaches only billing and linked clients (Enterprise).** Since v11.7.1 such an owner can sign in. For a tenant created before the sign-up funnel existed, that session was not limited after the subscription lapsed, and could use the whole Portal API of the owner's own organization (for example, minting API keys). A tenant with a connector trial now counts as acquired, so its unpaid session reaches only billing, the list of linked clients and revoking a linked client. No other organization was reachable, and no tenant met the condition.
+
+### Community
+
+#### Changed
+
+- The agent now bounds how long a client may take to send its request headers: 10 seconds, on every route. A client that trickles its headers can no longer hold a connection open indefinitely. Request bodies are not affected.
+- The agent refuses to start if any voice key variable is set (`AXONFLOW_VOICE_SIGNAL_SIGNING_KEY`, `AXONFLOW_VOICE_SIGNAL_SIGNING_KEY_ID`, `AXONFLOW_VOICE_AUDIO_REF_KEY`, `AXONFLOW_VOICE_AUDIO_REF_KEYS_RETIRED`, `AXONFLOW_VOICE_AUDIO_REF_KEYS_NEXT`). The Community edition has no voice pack, so such a key would do nothing; startup names the variable and asks you to unset it.
+
+### Enterprise
+
+#### Added
+
+- **AWS Marketplace as a licence source (`AXONFLOW_LICENSE_SOURCE=aws-marketplace`).**
+  - **What it replaces:** the AxonFlow licence key, for a deployment bought on AWS Marketplace. At boot and every 15 minutes, the agent, orchestrator and customer portal check the licence out of AWS License Manager in the buyer's own account, with the task role's credentials.
+  - **The edition and the node limit:** a Marketplace deployment always runs the Enterprise edition. The contract's tier sets only the agent-node limit: Starter up to 4 agent nodes, Professional up to 10, Enterprise up to 50. Orchestrators and gateway adapters are not counted. An agent node over the limit is refused.
+  - **Renewals:** picked up without a restart. A changed node limit applies when the tasks restart.
+  - **Boot failures, each with a message naming the fix:** License Manager not set up in the account, a missing IAM permission, no entitlement, or AWS unreachable.
+- **Licence state on the agent's `/health`.** On the AWS Marketplace source, the agent's `/health` reports `licence.source`, `licence.state` (`active`, `unreachable`, `lapse-warning`, `lapsed`) and `licence.node_ceiling`. `licence.days_left` is present only in `lapse-warning`.
+- **When a Marketplace contract ends:**
+  - **Unreachable AWS:** if License Manager cannot be reached, the deployment keeps working for 72 hours.
+  - **Lapse warning:** when the entitlement ends, or AWS stays unreachable past that, a 14-day warning period starts. The deployment works normally and shows a notice.
+  - **Lapsed:** after the warning period, governed requests are refused with HTTP 402 and the error code `licence_lapsed`. On the MCP server the refusal is JSON-RPC error `-32045`.
+  - **What still works:** health, metrics, and reads of audit, compliance, evidence and decision records stay available, so the buyer can still get to their own records.
+  - **Ways out:** renew on AWS Marketplace, or set `LicenceTransitionMode=community`.
+- **Client keys for Marketplace deployments.**
+  - **How clients authenticate:** with Portal-issued API keys carrying the new `agent:client` scope, sent as Basic auth `<organization id>:<API key>`. Minting one requires `user:write`. A licence key, or any other refused credential, gets the same `invalid_credentials` answer.
+  - **The bootstrap key:** the agent issues one bootstrap client key from `AXONFLOW_BOOTSTRAP_CLIENT_KEY`, once per deployment, at first boot.
+  - **Recovery:** a person holding `user:write` in the pinned organization can allow one more issuance with `POST /api/v1/keys/bootstrap/rearm`, which is audited as `BOOTSTRAP_KEY_REARM`.
+  - **The organization id:** pinned at first Marketplace boot. A later change is refused.
+- **Read-only Portal after a lapse.**
+  - **A running portal:** when the licence lapses, it serves read-only, whatever the setting. Audit reads and exports, sign-in and sign-out, and changes that only remove access (revoking keys or tokens, removing roles, SCIM deprovisioning, password changes) still work.
+  - **A replaced portal task (`AXONFLOW_PORTAL_LAPSED_READ_ONLY`, default off):** the switch governs only whether a portal task that starts after the lapse may start read-only instead of refusing to start. It applies only to a deployment that booted on the Marketplace source before, and for up to 90 days from the portal's first read-only start.
+- **ADR-076**, the architecture decision for AWS Marketplace entitlements as a licence source.
+- **Voice detectors (profile version 2).** A `voice-risk-signal` profile may now be `"version": 2` and declare a `detectors` list; each organization names its `detector_id`. This release can build one detector class, `endpoint` (type `http-detector-v1`): your own model behind a published HTTP contract. Version 1 profiles keep loading unchanged. The voice intake route (below) calls the organization's detector.
+- The agent builds the detectors at startup and refuses to start on any configuration defect, including an unknown type, a class mismatch, or the `vendor` and `builtin` classes, which have no detector type yet.
+- Detector egress is enforced when the connection is opened. An `endpoint` detector must use `https` (or `http` to loopback only), redirects are not followed and proxy variables are ignored. Every resolved address must fall inside `AXONFLOW_VOICE_DETECTOR_ALLOWED_CIDRS` (default: loopback and private ranges). The list can only narrow the default; an entry in an always-refused range, such as link-local or CGNAT, refuses startup.
+- Detector credentials are references, never inline values: `env:` accepts only `AXONFLOW_VOICE_DETECTOR_*` variables, and `file:` accepts only a plain file name inside `AXONFLOW_VOICE_DETECTOR_SECRETS_DIR`. A credential equal to one of the agent's own secrets refuses startup. Detector responses and credentials never appear in logs, errors, metrics or responses.
+- An optional `detector_signature` from the detector is verified against the profile's `detector_keys`, and can be made required.
+- Detector health: the agent probes each detector at startup and every 30 seconds. `/health` gains `voice_risk_detectors`, and new metrics `axonflow_voice_detector_healthy{detector_id,class}` and `axonflow_voice_detector_calls_total{detector_id,class,outcome}` are exported. A circuit breaker per detector and organization opens only on transport failures (connection errors, 5xx, 429, timeouts), never on a malformed answer.
+- **Mode A deployment signing key.** `AXONFLOW_VOICE_SIGNAL_SIGNING_KEY` and `AXONFLOW_VOICE_SIGNAL_SIGNING_KEY_ID` set the Ed25519 key with which the agent will sign voice signals it produces. Startup refuses a key that matches no valid deployment signer in the profile, a retired or expired key, a key that fails a sign-and-verify self-test, or the audit chain key reused as the voice key. `/health` reports `voice_risk_signing_key` (warning 14 days before expiry) and the metric `axonflow_voice_signal_signing_key_days_left`.
+- Profile signers gain `produced_by` (`deployment` or `partner`), `retired_keys` (verify stored rows only) and `revoked_keys` (with `revoked_at`; a revoked key verifies nothing, stored rows included). A mode A organization needs a deployment signer, and no public key may serve both a deployment and a partner signer. These fields need profile version 2.
+- **Keyed audio and request references.** `AXONFLOW_VOICE_AUDIO_REF_KEY` (with `AXONFLOW_VOICE_AUDIO_REF_KEYS_RETIRED` and `AXONFLOW_VOICE_AUDIO_REF_KEYS_NEXT`), written `<key-id>:<base64, at least 32 bytes>`, keys the references a clip and a request key are stored under, so no plain audio digest is ever stored. Without a mode A organization these variables must not be set.
+- Mode A single use: a clip, and a request key, can authorise at most one decision. Claims are retained per organization by `single_use_retention_days` (default 400, range 180 to 3650) and `request_key_retention_days` (default 30). Expired claims are swept by the existing requirements cleanup on the platform admin connection.
+- Reference-key rotation runs in three steps, and startup enforces them: add the new key as `AXONFLOW_VOICE_AUDIO_REF_KEYS_NEXT` on every replica, promote it to current (the old key moves to `_RETIRED`), and drop the retired key only after the longest retention. A mode A agent refuses to start if a live claim was written under a key it no longer holds. `/health` lists the configured key ids (`voice_risk_signing_key.audio_ref_key_ids`: `current`, `next`, `retired`), never the secrets.
+- **The voice gate on every decision plane.** A target the voice pack gates is now decided the same way whichever plane it reaches. On the agent's MCP plane (`check-input`, `check_policy`, `mcp_query`, `mcp_execute`) the call is held for the voice pack's own approver pool, and an approved retry spends exactly one approval. The gateway pre-check refuses it. Orchestrator WCP steps naming the tool and MAP connector steps naming the connector are refused, with no approval queued. The reason code is `voice_gate_plane_unsupported`. The Decision API is unchanged.
+- The agent publishes its voice-gated targets for the orchestrator at startup (an empty set when it has no voice profile) and every minute after. The orchestrator reports `voice_gate` in `/health`. `state` is always present. A `known` state adds `targets`, `instances`, `profile_digests`, `mixed_profiles`, `retained_targets`, `departed_instances` and `published_at`. `required_no_gating_publication` adds `live_instances` and `clear_with`. The agent reports `voice_gate_publication`.
+- AxonFlow Hosted refuses mode A configuration at startup: a profile with a detector or a deployment signer, or any voice key variable, stops the agent with a message naming the variable (never its value). A mode B profile still starts on Hosted.
+- **The voice intake route, `POST /api/v1/decide/voice` (mode A).** One `multipart/form-data` request carries a `decision` part (a `POST /api/v1/decide` body, unchanged, with a `voice_intake` context object) and an `audio` part (WAV: mono 16-bit PCM at 8 or 16 kHz, or G.711 at 8 kHz; 1 to 30 seconds; at most 1 MiB).
+  - **How it decides:** the agent checks the clip, sends it to the organization's detector, signs the result with the deployment key, and decides it through the Decision API. The answer is the Decision API's own (verdict, packs, approval hold, audit row), plus a `voice_intake` member. The identical request again is answered from its stored decision without calling the detector. A `step_up` disposition is retried with the same clip and a `verifier`.
+  - **Where it exists:** only on a self-hosted Enterprise agent (`in-vpc-*` deployment modes) whose profile puts at least one organization in mode A (a `detector_id`). It is never registered on AxonFlow Hosted or Community.
+  - **Closed by default:** `intake.enabled` defaults to `false`, which answers `503 intake_disabled`. Opening it is a deliberate profile change. After a database restore, keep it closed (operator guide, "Restoring the database").
+  - **Limits:** a 1,327,104-byte body (`413`), a `multipart/form-data` body only (`415 not_multipart`), a 10-second limit on reading the body (`408 request_timeout` when the body does not arrive or end in time), a 25-second request, and per-process concurrency and per-tenant rate limits (`intake.max_concurrent`, `intake.rate_per_second`, `intake.burst`; `429` with `Retry-After`). Every refusal comes before any body byte is used.
+  - **Faults:** per organization, `on_detector_fault` (`no_decision`, the default, answers `503 detector_unavailable` and uses nothing; or `hold`) and `on_audio_fault` (`hold`, the default; or `step_up`). A detector fault never steps up.
+  - **Custody:** the clip is held in memory for the one request, sent only to the detector, and overwritten. It is never logged, stored, put in a metric or trace, or written to disk. The database keeps only keyed references, the score, the model and the disposition.
+  - `/health` reports `voice_intake`, with its limits and `limits_scope: per_process`.
+  - Only a `200` with verdict `allow` permits the action: treat every other answer as "do not proceed". The status codes and reasons are in the operator guide and `docs/api/agent-api.yaml`.
+- **AxonFlow Hosted: the public MCP connector is monitored.** A five-minute external probe checks connector discovery and sign-in metadata. Alarms cover a Portal that cannot start or has lost its rate-limit store, failed connector authentication or metering, throttling, firewall blocks, and the connector's Redis.
+
+#### Changed
+
+- The orchestrator's voice gate binds only a deployment that uses it. A deployment that never used the voice pack is `not_required` on `/health`, and nothing is refused, whatever the rollout order. A deployment that uses it is marked (enterprise/180). If no agent publishes gated targets there and none were published in the last hour, every WCP step naming a tool and every MAP connector step is refused with the reason code `voice_gate_plane_unsupported` (the reason text starts `voice_gate_required_no_publication`), and the orchestrator logs one WARN when it enters that state. A publication the orchestrator cannot read for 60 seconds still refuses those steps, as `unknown`. **Removing the voice pack for good now takes one audited call** as the platform admin role: `voice_gate_clear_required(operator, reason)`. The call is refused while any agent has published gated targets in the last 5 minutes. See the operator guide, "Removing the voice gate for good".
+- Retention is per agent instance. When an agent that carried voice-gated targets stops publishing, the orchestrator keeps refusing that agent's last published target set for one hour after its last publication, so a failing publisher cannot open the gate.
+- `POST /api/v1/decide` refuses, as `signal_not_accepted`, a version 2 signal, a signal carrying a field only version 2 carries, or a signal naming a deployment signer. Mode B signals are unaffected.
+- **Mode A decisions come only from the intake route.** For an organization in mode A, a gated action sent to plain `POST /api/v1/decide` is held for review with reason `voice_intake_required`, never stepped up. A mode A organization may not also register a partner signer: such a profile is refused. Mode B organizations are unchanged.
+
+#### Fixed
+
+- **AxonFlow Hosted: CloudWatch alarms reach their notification topic.** The alarm topic now uses its own KMS key, which CloudWatch may use. Before this, Hosted alarm notifications failed to publish.
+- **AxonFlow Hosted: a connector-trial owner can sign in to the Portal, with only an email address.** This is the v11.7.1 fix, now on the main line.
+
+### Compatibility
+
+- No SDK floor or SDK recommendation changes: recommended SDK 9.5.1 (Go/Python/TypeScript/Java) and Rust 0.12.1.
+- **The recommended OpenClaw plugin moves from 2.11.0 to 2.12.0.** In 2.12.0 a governed tool whose policy check fails asks for approval instead of running. **Upgrade note for self-hosted installs:** 2.12.0 refuses plain `http://` to an endpoint that is not on the same machine. If your AxonFlow endpoint is `http://` on a private network, serve it over `https://` or set `allowInsecureHttpEndpoint: true`, or every governed tool call asks for approval after the upgrade. `http://localhost` keeps working. Earlier versions keep working.
+- **The recommended n8n node moves from 1.2.1 to 1.3.0.** In 1.3.0 a policy deny can be branched on, and an unreachable platform is never read as an allow. Existing version-1 nodes keep their stop-on-deny behaviour.
+- Claude Code 1.15.0, Cursor 1.11.0 and Codex 1.11.0 stay recommended. Every plugin minimum is unchanged.
+
+### Migration
+
+- ⚠️ **HAS MIGRATIONS.**
+
+| Migration | What it adds | Applied by |
+|---|---|---|
+| `enterprise/176_voice_intake_mode_a` | voice mode A columns and the single-use claims table | `saas`, `in-vpc-*`, `enterprise` |
+| `enterprise/177_marketplace_client_keys_and_org_pin` | the `agent:client` key scope (keys stay in `customer_portal_api_keys`), the deployment organization pin, the bootstrap-key marker | `saas`, `in-vpc-*`, `enterprise` |
+| `enterprise/178_marketplace_portal_lapsed_read_only` | the Portal's lapsed read-only state | `saas`, `in-vpc-*`, `enterprise` |
+| `enterprise/179_voice_gate_publication` | voice gate publication | `saas`, `in-vpc-*`, `enterprise` |
+| `enterprise/180_voice_gate_required_marker` | the voice-gate marker (whether this deployment uses the voice gate) and its audited clear | `saas`, `in-vpc-*`, `enterprise` |
+| `community-saas/214_hosted_trial_owner_portal_login` | trial-owner and email-only Portal sign-in | AxonFlow Hosted only. **Already applied** with v11.7.1, so the migration runner skips it there. |
+
+- Every migration has a `_down` file.
+- **AxonFlow Hosted applies none of 176-180.**
+- **Upgrade order.** On a deployment that does not use the voice pack, rollout order does not matter: the orchestrator's voice gate does not bind (`not_required`). On a deployment that uses the voice pack, upgrade migrations, then the agents, then the orchestrator. That deployment is marked by enterprise/180 from its stored decisions, and its orchestrator refuses WCP tool steps and MAP connector steps until a v11.8.0 agent publishes its gated targets. One residual: a voice deployment that has never stored a decision and never published, and whose orchestrator is upgraded first, behaves like v11.7.0 (WCP/MAP not voice-gated) until its first agent publishes, which takes the agent rollout time (each agent publishes at boot, and the orchestrator re-reads every 3 seconds). If enterprise/180 logs a WARNING that it could not read `voice_risk_signal_uses`, the deployment was not marked from its history: on a voice deployment, let a voice agent publish before rolling the orchestrator.
+- **No new required environment variable** on the default (`key`) licence source. The Marketplace source needs the task-role permissions `license-manager:CheckoutLicense` and `license-manager:CheckInLicense`. The contract product's CloudFormation template, rendered in its `aws-marketplace` mode, grants both. The generic in-VPC template does not, so add them to the task role if you deploy the Marketplace source another way.
+
+## [11.7.1] - 2026-12-02: Connector-trial owners can sign in to the Hosted Portal
+
+> **Patch over v11.7.0, for AxonFlow Hosted.** A person who signed up through
+> the public MCP connector could not sign in to the Hosted Portal, so they
+> could not revoke the connection there as the consent page says. One
+> Community SaaS migration (214) and no other schema change. Self-hosted
+> deployments are not affected.
+
+### Enterprise
+
+#### Fixed
+
+- **AxonFlow Hosted: the owner of an organization created through the
+  public MCP connector can sign in to the Hosted Portal.** Such an
+  organization has a connector trial and no subscription, and both login
+  steps required an active subscription, so the sign-in email was never
+  sent. The organization's owner can now sign in. Their session reaches
+  only what an organization without a subscription can use: billing (to
+  subscribe), the list of linked clients, and revoking a linked client.
+  Paid members sign in exactly as before.
+- **Sign in with only an email address.** The Hosted Portal sign-in form no
+  longer needs the `cs_` tenant id. Leave it empty, and one email arrives
+  listing every organization the address belongs to, each with its own
+  single-use link. The request is limited to 5 per address per 15 minutes,
+  on top of the existing per-organization and per-IP limits,
+  and the answer is the same whether or not the address has an
+  organization. A request that names a tenant id works as before.
+
 ## [11.7.0] - 2026-12-01: Public MCP connector sign-in for Claude Code and Cursor
 
 > **Minor release over v11.6.1.** The public MCP connector for AxonFlow
