@@ -2,7 +2,7 @@
 
 **Last Updated:** July 2026
 
-**Platform Version:** 11.7.0 | **SDK Version:** 9.5.1
+**Platform Version:** 11.9.0 | **SDK Version:** 9.5.1
 
 AxonFlow supports Azure OpenAI Service as a Community LLM provider, available without an enterprise license.
 

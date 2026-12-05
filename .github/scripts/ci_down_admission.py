@@ -37,10 +37,17 @@ EVIDENCE_TYPES = {
     "trivy-report",
     "trivy-version",
     "trivy-db",
+    "grype-report",
+    "grype-version",
+    "grype-db",
     "quarantine-disposition",
 }
 MAX_RECEIPT_AGE = dt.timedelta(hours=24)
 MAX_TRIVY_DB_AGE = dt.timedelta(hours=24)
+# The second scanner (#5016). grype publishes its database about once a day, so
+# 24 hours would refuse a correct build that ran just before the next one.
+GRYPE_VERSION = "0.122.1"
+MAX_GRYPE_DB_AGE = dt.timedelta(hours=48)
 MAX_FUTURE_SKEW = dt.timedelta(minutes=5)
 
 
@@ -860,6 +867,39 @@ def _validate_evidence(
             raise AdmissionError(f"{item['type']} evidence is stale or future-dated")
         if item["type"] == "trivy-version" and item.get("version") != "0.70.0":
             raise AdmissionError("Trivy version is not the pinned release scanner")
+        if item["type"] == "grype-version" and item.get("version") != GRYPE_VERSION:
+            raise AdmissionError("grype version is not the pinned release scanner")
+        if item["type"] == "grype-db":
+            built = _timestamp(item.get("db_built_at"), "grype DB built")
+            if built > now + MAX_FUTURE_SKEW or now - built > MAX_GRYPE_DB_AGE:
+                raise AdmissionError("grype DB is stale or future-dated")
+        if item["type"] == "grype-report":
+            try:
+                grype = json.loads(evidence_bytes)
+            except json.JSONDecodeError as exc:
+                raise AdmissionError("grype-report evidence is invalid JSON") from exc
+            if (
+                not isinstance(grype, dict)
+                or set(grype)
+                != {"architecture", "child_digest", "critical_fixable", "excepted", "high_fixable", "status", "unfixed"}
+                or grype["architecture"] != receipt["architecture"]
+                or grype["child_digest"] != receipt["child_digest"]
+                or grype["critical_fixable"] != 0
+                or grype["high_fixable"] != 0
+                or grype["status"] != "clean"
+                or not isinstance(grype["excepted"], list)
+                or not isinstance(grype["unfixed"], list)
+            ):
+                raise AdmissionError(
+                    "grype report did not clear the exact child digest"
+                )
+            for entry in grype["excepted"]:
+                try:
+                    expires = dt.date.fromisoformat(str(entry.get("expires")))
+                except (AttributeError, ValueError) as exc:
+                    raise AdmissionError("grype exception has no valid expiry") from exc
+                if expires < now.date():
+                    raise AdmissionError("grype report relies on an expired exception")
         if item["type"] in {"provenance", "sbom", "trivy-report"}:
             try:
                 body = json.loads(evidence_bytes)

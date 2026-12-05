@@ -360,6 +360,17 @@ class CiDownAdmissionTest(unittest.TestCase):
             },
             "trivy-version": "Version: 0.70.0\n",
             "trivy-db": {"updated_at": "2026-11-10T07:00:00Z"},
+            "grype-report": {
+                "architecture": arch,
+                "child_digest": child,
+                "critical_fixable": 0,
+                "excepted": [],
+                "high_fixable": 0,
+                "status": "clean",
+                "unfixed": [],
+            },
+            "grype-version": {"version": admission.GRYPE_VERSION},
+            "grype-db": {"built": "2026-11-09T06:00:00Z", "schema": "v6.1.10"},
             "quarantine-disposition": {
                 "architecture": arch,
                 "critical": 0,
@@ -384,6 +395,10 @@ class CiDownAdmissionTest(unittest.TestCase):
                 item["version"] = "0.70.0"
             if evidence_type == "trivy-db":
                 item["db_updated_at"] = "2026-11-10T07:00:00Z"
+            if evidence_type == "grype-version":
+                item["version"] = admission.GRYPE_VERSION
+            if evidence_type == "grype-db":
+                item["db_built_at"] = "2026-11-09T06:00:00Z"
             receipt["evidence"].append(item)
 
     def _args(self) -> argparse.Namespace:
@@ -775,6 +790,69 @@ class CiDownAdmissionTest(unittest.TestCase):
         ] = "2026-11-08T07:00:00Z"
         self._resign_receipt("amd64", receipt)
         with self.assertRaisesRegex(admission.AdmissionError, "Trivy DB is stale"):
+            admission.verify(self._args())
+
+    def test_rejects_stale_grype_database(self) -> None:
+        receipt = json.loads(self.receipts["amd64"].read_text())
+        next(item for item in receipt["evidence"] if item["type"] == "grype-db")[
+            "db_built_at"
+        ] = "2026-11-08T07:00:00Z"
+        self._resign_receipt("amd64", receipt)
+        with self.assertRaisesRegex(admission.AdmissionError, "grype DB is stale"):
+            admission.verify(self._args())
+
+    def test_rejects_unpinned_grype_version(self) -> None:
+        receipt = json.loads(self.receipts["amd64"].read_text())
+        next(item for item in receipt["evidence"] if item["type"] == "grype-version")[
+            "version"
+        ] = "0.120.0"
+        self._resign_receipt("amd64", receipt)
+        with self.assertRaisesRegex(admission.AdmissionError, "grype version is not the pinned"):
+            admission.verify(self._args())
+
+    def test_rejects_missing_grype_evidence(self) -> None:
+        receipt = json.loads(self.receipts["amd64"].read_text())
+        receipt["evidence"] = [item for item in receipt["evidence"] if item["type"] != "grype-report"]
+        self._resign_receipt("amd64", receipt)
+        with self.assertRaisesRegex(admission.AdmissionError, "exact evidence set"):
+            admission.verify(self._args())
+
+    def test_rejects_grype_report_with_fixable_findings(self) -> None:
+        receipt = json.loads(self.receipts["amd64"].read_text())
+        item = next(item for item in receipt["evidence"] if item["type"] == "grype-report")
+        path = self.receipts["amd64"].parent / item["path"]
+        body = json.loads(path.read_text())
+        body["high_fixable"] = 1
+        path.write_bytes(admission.canonical(body))
+        item["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self._resign_receipt("amd64", receipt)
+        with self.assertRaisesRegex(admission.AdmissionError, "grype report did not clear"):
+            admission.verify(self._args())
+
+    def _rewrite_grype_report(self, mutate) -> None:
+        receipt = json.loads(self.receipts["amd64"].read_text())
+        item = next(item for item in receipt["evidence"] if item["type"] == "grype-report")
+        path = self.receipts["amd64"].parent / item["path"]
+        body = json.loads(path.read_text())
+        mutate(body)
+        path.write_bytes(admission.canonical(body))
+        item["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        self._resign_receipt("amd64", receipt)
+
+    def test_rejects_grype_report_bound_to_another_child(self) -> None:
+        self._rewrite_grype_report(lambda body: body.update(child_digest="sha256:" + "7" * 64))
+        with self.assertRaisesRegex(admission.AdmissionError, "grype report did not clear"):
+            admission.verify(self._args())
+
+    def test_rejects_grype_report_for_another_architecture(self) -> None:
+        self._rewrite_grype_report(lambda body: body.update(architecture="arm64"))
+        with self.assertRaisesRegex(admission.AdmissionError, "grype report did not clear"):
+            admission.verify(self._args())
+
+    def test_rejects_grype_report_relying_on_an_expired_exception(self) -> None:
+        self._rewrite_grype_report(lambda body: body.update(excepted=[
+            {"expires": "2026-11-09", "id": "CVE-1", "package": "x", "severity": "High", "version": "1"}]))
+        with self.assertRaisesRegex(admission.AdmissionError, "expired exception"):
             admission.verify(self._args())
 
     def test_rejects_non_native_builder(self) -> None:

@@ -440,3 +440,101 @@ func TestAMediaRefusalNeverCarriesTheFoundPII(t *testing.T) {
 		}
 	}
 }
+
+// The image capabilities (content safety, faces, document) apply to image items
+// only (#4976): "no image" is a known fact, "an image nothing scanned" is
+// unknown. PII and text apply to every item, audio included.
+func TestTheImageSignalsApplyToImageItemsOnly(t *testing.T) {
+	audio := func(scanned ...string) *media.AggregatedMediaResult {
+		return &media.AggregatedMediaResult{Modality: media.ModalityAudio, Scanned: scanned, ContentSafe: true}
+	}
+	image := func(scanned ...string) *media.AggregatedMediaResult {
+		return &media.AggregatedMediaResult{Modality: media.ModalityImage, Scanned: scanned, ContentSafe: true}
+	}
+	imageKeys := slices.Concat(mediaSignalKeys[media.ScanContentSafety], mediaSignalKeys[media.ScanFaces], mediaSignalKeys[media.ScanDocument])
+	textKeys := slices.Concat(mediaSignalKeys[media.ScanPII], mediaSignalKeys[media.ScanText])
+	all := []string{media.ScanContentSafety, media.ScanDocument, media.ScanFaces, media.ScanPII, media.ScanText}
+
+	t.Run("audio only: the no-image values, and the transcript's scan", func(t *testing.T) {
+		got := mediaSignalsFromResults([]*media.AggregatedMediaResult{audio(media.ScanPII, media.ScanText), audio(media.ScanPII, media.ScanText)})
+		want := map[string]interface{}{
+			"nsfw_score": 0.0, "violence_score": 0.0, "content_safe": true,
+			"has_faces": false, "face_count": 0, "has_biometric_data": false,
+			"document_type": "", "is_sensitive_document": false,
+			"has_pii": false, "pii_types": []string{},
+			"has_extracted_text": false, "extracted_text_length": 0,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("signals = %#v\nwant      %#v", got, want)
+		}
+	})
+	t.Run("an image nothing scanned, beside audio: the image signals stay UNKNOWN", func(t *testing.T) {
+		got := mediaSignalsFromResults([]*media.AggregatedMediaResult{audio(media.ScanPII, media.ScanText), image(media.ScanPII, media.ScanText)})
+		for _, k := range imageKeys {
+			if _, stated := got[k]; stated {
+				t.Errorf("%s stated as %v though the image's analyzer never ran", k, got[k])
+			}
+		}
+		for _, k := range textKeys {
+			if _, stated := got[k]; !stated {
+				t.Errorf("%s not stated though PII and text ran on every item", k)
+			}
+		}
+	})
+	t.Run("in either order", func(t *testing.T) {
+		got := mediaSignalsFromResults([]*media.AggregatedMediaResult{image(), audio(media.ScanPII, media.ScanText)})
+		for _, k := range imageKeys {
+			if _, stated := got[k]; stated {
+				t.Errorf("%s stated as %v with the unscanned image first", k, got[k])
+			}
+		}
+	})
+	t.Run("a scanned image beside audio: the image signals are the image's", func(t *testing.T) {
+		img := image(all...)
+		img.NSFWScore, img.ContentSafe, img.HasFaces, img.FaceCount = 0.9, false, true, 2
+		got := mediaSignalsFromResults([]*media.AggregatedMediaResult{audio(media.ScanPII, media.ScanText), img})
+		if got["nsfw_score"] != 0.9 || got["content_safe"] != false || got["has_faces"] != true || got["face_count"] != 2 {
+			t.Errorf("signals = %v, want the image's nsfw 0.9, unsafe, 2 faces", got)
+		}
+	})
+	t.Run("PII and text still need every item, audio included", func(t *testing.T) {
+		for name, items := range map[string][]*media.AggregatedMediaResult{
+			"the audio was not scanned":    {audio(), image(all...)},
+			"the image was not scanned":    {audio(media.ScanPII, media.ScanText), image(media.ScanContentSafety, media.ScanFaces, media.ScanDocument)},
+			"one of two audio not scanned": {audio(media.ScanPII, media.ScanText), audio()},
+		} {
+			got := mediaSignalsFromResults(items)
+			for _, k := range textKeys {
+				if _, stated := got[k]; stated {
+					t.Errorf("%s: %s stated as %v though PII and text did not run on every item", name, k, got[k])
+				}
+			}
+		}
+	})
+}
+
+// A typed-text request (no media at all) states every media signal as it did
+// before #4976's image-only scoping: known, with no value.
+func TestATypedTextRequestStatesNoMediaSignal(t *testing.T) {
+	if got := mediaSignalsFromResults(nil); len(got) != 0 {
+		t.Fatalf("no results state %v, want nothing", got)
+	}
+	for _, keys := range mediaSignalKeys {
+		for _, k := range keys {
+			if v, known := mediaSignal("media."+k, OrchestratorRequest{Query: "summarise the plan"}); !known || v != nil {
+				t.Errorf("media.%s on a typed-text request = (%v, known %v), want (nil, known)", k, v, known)
+			}
+		}
+	}
+	dec := mediaDecisionNoMedia(t)
+	if dec.State != contract.StateAllow {
+		t.Errorf("a typed-text request is %s %s (unknown %v); want ALLOW", dec.State, dec.Reason, dec.Determining.Unknown)
+	}
+}
+
+func mediaDecisionNoMedia(t *testing.T) *contract.Decision {
+	t.Helper()
+	act := wcpActivation(t)
+	req := stepFactRequest("summarise the plan", nil)
+	return decideStep(t, act, req.Query, produceFacts(t, testFactProducer(t, seedDynamicRows(t)), req))
+}

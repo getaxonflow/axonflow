@@ -91,8 +91,11 @@ relevance_exemption = _gen.relevance_exemption
 # portal-shared-limits-e2e.yml (#4820), the same shape; 108 -> 109 with
 # hosted-event-replay-e2e.yml (#4809), the same shape; 109 -> 110 with
 # plugin-licence-retired-e2e.yml (#4821), the same shape; 110 -> 111 with
-# hosted-orchestrator-audit-rls-e2e.yml (#4932), the same shape.
-SELECTED_ENTERPRISE = 111
+# hosted-orchestrator-audit-rls-e2e.yml (#4932), the same shape; 111 -> 112
+# with voice-intake-route-e2e.yml (#4957), the same shape; 112 -> 113 with
+# process-audio-e2e.yml (#4976), the same shape; 113 -> 114 with
+# krai-compliance-view-e2e.yml (#4706), the same shape.
+SELECTED_ENTERPRISE = 114
 SELECTED_MIRROR = 5
 SYNC_WORKFLOW = os.path.join(ROOT, ".github/workflows/sync-community-repo.yml")
 ON_ENTERPRISE = os.path.isfile(SYNC_WORKFLOW)

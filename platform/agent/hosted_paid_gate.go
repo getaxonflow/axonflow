@@ -6,9 +6,7 @@ package agent
 import (
 	"bytes"
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -442,12 +440,10 @@ func hostedEventKeyOf(raw string) (hostedEventKey, error) {
 	if err != nil {
 		return hostedEventKey{}, err
 	}
+	// Not keyedref.Key.Ref: this stored form has no zero byte after the raw
+	// id, so it is built from the unframed Sum (pinned by the golden test).
 	derive := func(k hostedMeterKey) string {
-		mac := hmac.New(sha256.New, k.secret)
-		_, _ = mac.Write([]byte("hosted-event-id"))
-		_, _ = mac.Write([]byte{0})
-		_, _ = mac.Write([]byte(raw))
-		return hostedEventIDDerivedTag + ":" + k.id + ":" + hex.EncodeToString(mac.Sum(nil)[:24])
+		return hostedEventIDDerivedTag + ":" + k.ID() + ":" + hex.EncodeToString(k.Sum([]byte("hosted-event-id"), []byte{0}, []byte(raw))[:24])
 	}
 	key := hostedEventKey{current: derive(current)}
 	if previous != nil {

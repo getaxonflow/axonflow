@@ -201,7 +201,7 @@ func resolveSupportRefundPolicy(ctx context.Context, db *sql.DB, orgID, tenantID
 // authenticated tool target is the only router and each resolver independently
 // validates the exact action binding.
 func resolveOutcomeModulePolicy(ctx context.Context, db *sql.DB, orgID, tenantID, stage string, target DecisionTarget, requestContext map[string]interface{}, observation *sharedpolicy.Observation, call moduleDecideCall) ([]activation.InstalledPack, bool, *sharedpolicy.Observation, error) {
-	packs, resolved, observed, err := resolveOutcomeModuleOwner(ctx, db, orgID, tenantID, stage, target, requestContext, observation)
+	packs, resolved, observed, err := resolveOutcomeModuleOwner(ctx, db, orgID, tenantID, stage, target, requestContext, observation, call)
 	if err != nil {
 		return packs, resolved, observed, err
 	}
@@ -226,6 +226,18 @@ type moduleDecideCall struct {
 	// stands on an approval's one replay; the decide handler claims it on the
 	// final allow (claimVoiceRiskSignalReplay). Nil on every other route.
 	replay *voiceRiskReplayClaim
+	// packRecord is filled by a fact-deciding pack's resolver with what the
+	// pack decided, for the decide audit row (K3: the kr-ai-governance pack's
+	// use case, outcome and reason codes). Nil on routes that record nothing.
+	packRecord *decisionPackRecord
+}
+
+// decisionPackRecord is one pack's decision record for the decide audit row's
+// policy_details, under key. A resolver that covers the request sets it; the
+// decide handler copies it into the row. Empty key: nothing to record.
+type decisionPackRecord struct {
+	key   string
+	value interface{}
 }
 
 // voiceRiskClaimOutcome is what claiming a replay came to. Every outcome but
@@ -265,7 +277,7 @@ func voiceRiskClaimRefusal(o voiceRiskClaimOutcome) (code, reason string, refuse
 
 // resolveOutcomeModuleOwner is the pack that owns the request's target, if
 // any: the first resolver that claims it decides which packs apply.
-func resolveOutcomeModuleOwner(ctx context.Context, db *sql.DB, orgID, tenantID, stage string, target DecisionTarget, requestContext map[string]interface{}, observation *sharedpolicy.Observation) ([]activation.InstalledPack, bool, *sharedpolicy.Observation, error) {
+func resolveOutcomeModuleOwner(ctx context.Context, db *sql.DB, orgID, tenantID, stage string, target DecisionTarget, requestContext map[string]interface{}, observation *sharedpolicy.Observation, call moduleDecideCall) ([]activation.InstalledPack, bool, *sharedpolicy.Observation, error) {
 	if packs, resolved, observed, err := resolvePaymentExceptionPolicy(ctx, db, orgID, tenantID, stage, target, requestContext, observation); resolved || err != nil {
 		return packs, resolved, observed, err
 	}
@@ -279,5 +291,5 @@ func resolveOutcomeModuleOwner(ctx context.Context, db *sql.DB, orgID, tenantID,
 	}
 	// #4706: the kr-ai-governance pack, for the organization, tenant and tool
 	// targets its operator profile activates.
-	return resolveKRAIGovernancePolicy(ctx, orgID, tenantID, stage, target, requestContext, observation)
+	return resolveKRAIGovernancePolicy(ctx, orgID, tenantID, stage, target, requestContext, observation, call.packRecord)
 }

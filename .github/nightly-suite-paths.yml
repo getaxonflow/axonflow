@@ -926,6 +926,69 @@ suites:
   - docker-compose.yml
   - docker-compose.enterprise.yml
   - .github/workflows/prepaid-payment-risk-e2e.yml
+  process-audio-e2e.yml:
+  - runtime-e2e/4976_process_audio/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/compose_project.sh
+  - runtime-e2e/lib/proxy_auth.sh
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/cmd/orchestrator/**
+  - platform/orchestrator/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/process-audio-e2e.yml
+  voice-intake-route-e2e.yml:
+  - runtime-e2e/4957_voice_intake_route/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/compose_project.sh
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/cmd/voice-risk-reference/**
+  - platform/orchestrator/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/**
+  - ee/policy-packs/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/voice-intake-route-e2e.yml
+  krai-compliance-view-e2e.yml:
+  - runtime-e2e/4706_krai_compliance_view/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/compose_project.sh
+  - runtime-e2e/lib/proxy_auth.sh
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/orchestrator/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/**
+  - ee/policy-packs/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/krai-compliance-view-e2e.yml
   voice-risk-signal-e2e.yml:
   - runtime-e2e/4707_voice_risk_signal/**
   - runtime-e2e/lib/wait_for_stack.sh

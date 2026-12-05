@@ -242,7 +242,7 @@ func ConfigFromEnv() Config {
 		ListenAddr:           envOr("GATEWAY_ADAPTERS_LISTEN", defaultListenAddr),
 		AxonFlowEndpoint:     os.Getenv("AXONFLOW_ENDPOINT"),
 		OrgID:                os.Getenv("AXONFLOW_ORG_ID"),
-		LicenseKey:           os.Getenv("AXONFLOW_LICENSE_KEY"),
+		LicenseKey:           clientSecretFromEnv(),
 		TenantID:             os.Getenv("AXONFLOW_TENANT_ID"),
 		GatewayID:            envOr("AXONFLOW_GATEWAY_ID", defaultGatewayID),
 		ConnectorTag:         envOr("AXONFLOW_CONNECTOR_TAG", "agentgateway"),
@@ -352,4 +352,16 @@ func envDurationOr(key string, def time.Duration) time.Duration {
 		}
 	}
 	return def
+}
+
+// clientSecretFromEnv is the Basic-auth secret the adapters present to the
+// agent: the licence key on a key-licensed deployment, or, on an AWS
+// Marketplace deployment that has no licence key (ADR-076 §1b), the
+// Portal-issued agent:client API key in AXONFLOW_CLIENT_API_KEY (the stack
+// passes its bootstrap key there). The licence key wins when both are set.
+func clientSecretFromEnv() string {
+	if k := os.Getenv("AXONFLOW_LICENSE_KEY"); k != "" {
+		return k
+	}
+	return os.Getenv("AXONFLOW_CLIENT_API_KEY")
 }

@@ -1,6 +1,6 @@
 {
   "schema": "1.1",
-  "platform_version": "11.7.0",
+  "platform_version": "11.9.0",
   "generated": "2026-11-06",
   "scan_roots": [
     "platform/agent",
@@ -256,9 +256,20 @@
         "platform/agent/krgovernance",
         "platform/agent/kr_ai_governance_enterprise.go",
         "platform/agent/kr_ai_governance_community.go",
-        "platform/cmd/kr-ai-evidence"
+        "platform/cmd/kr-ai-evidence",
+        "platform/orchestrator/krai"
       ],
       "owner": "platform/agent/kr_ai_governance_enterprise_test.go",
+      "routes": [
+        "/api/v1/krai"
+      ],
+      "planes": [
+        "agent",
+        "orchestrator"
+      ],
+      "migrations": [
+        "enterprise"
+      ],
       "health_absent_reason": "Static /health cannot report whether this pack is installed and which organizations and tenants its operator profile activates. Advertising it there would turn artifact presence into a false claim of coverage; the decision's own policy_packs field names the pack only where it applied.",
       "score": {
         "basis": "MEASURED",
@@ -2521,6 +2532,12 @@
         "platform/agent/voice_risk_signal_community.go"
       ],
       "owner": "platform/agent/voice_risk_signal_enterprise_test.go",
+      "routes": [
+        "/api/v1/decide/voice"
+      ],
+      "planes": [
+        "agent"
+      ],
       "health_absent_reason": "Static /health cannot report whether this pack is installed and which organizations, tenants and targets its operator profile gates. Advertising it there would turn artifact presence into a false claim of coverage; the decision's own policy_packs field names the pack only where it applied.",
       "score": {
         "basis": "MEASURED",

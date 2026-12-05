@@ -97,6 +97,15 @@ var minVersion = map[string]string{
 //
 // Release-train history, newest first:
 //
+//   - the v11.8.0 train recommends OpenClaw 2.12.0 (published 2026-12-01 on
+//     npm): a failed policy check now asks for approval instead of running
+//     the tool, plain http:// to a remote host is refused unless
+//     allowInsecureHttpEndpoint is set, and response sizes, deadlines and
+//     redirects are bounded. It also moves n8n to 1.3.0 (on npm as latest
+//     since 2026-12-01, tag v1.3.0 on main, tarball matching the tag): a
+//     policy deny can be branched on, and a missing answer is never read as
+//     an allow. Every other recommendation and every minimum is unchanged.
+//
 //   - the v11.6.0 train recommends OpenClaw 2.11.0, Claude Code 1.15.0,
 //     Cursor 1.11.0 and Codex 1.11.0. Each stops sending the retired Plugin
 //     Pro licence token (X-License-Token) and drops its purchase path. Hosted
@@ -195,12 +204,12 @@ var minVersion = map[string]string{
 //     recommended version a client keeps working but reads the shared-identity
 //     zero-rows fallback until upgraded.
 var recommendedVersion = map[string]string{
-	"openclaw":       "2.11.0",
+	"openclaw":       "2.12.0",
 	"claude-code":    "1.15.0",
 	"cursor":         "1.11.0",
 	"codex":          "1.11.0",
 	"claude-desktop": "0.4.1",
-	"n8n":            "1.2.1",
+	"n8n":            "1.3.0",
 	"google-adk":     "1.4.0",
 }
 

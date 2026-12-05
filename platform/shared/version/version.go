@@ -14,7 +14,7 @@ import "os"
 // (see platform/agent/Dockerfile + platform/orchestrator/Dockerfile, fed by the
 // AXONFLOW_VERSION build-arg in .github/workflows/build.yml, which reads the repo
 // VERSION file). That build-arg is the SAME source that sets the image
-// io.opencontainer.image.version label, so the baked binary version and the
+// org.opencontainers.image.version label, so the baked binary version and the
 // image label never drift.
 //
 // It is empty in unbaked builds (go run / go test / a `go build` without the

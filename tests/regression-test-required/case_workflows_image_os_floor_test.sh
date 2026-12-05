@@ -13,6 +13,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 DOCKERFILE="${CASE_WORKFLOWS_DOCKERFILE:-$ROOT/ee/examples/payment-exception-shadow/Dockerfile}"
 FLOOR=1.22.3-r0
+# zlib: the same base ships 1.3.2-r1 (CVE-2026-4738), fixed in 1.4-r0 (#5015).
+ZFLOOR=1.4-r0
+# busybox (with busybox-binsh and ssl_client): 1.37.0-r30 carries CVE-2026-140044,
+# fixed in 1.37.0-r31 on alpine 3.23. OpenSSL: 3.5.9-r1, fixed in 3.5.10-r0 (v11.8.0).
+BFLOOR=1.37.0-r31
+SFLOOR=3.5.10-r0
 
 fail() {
   echo "FAIL: $*" >&2
@@ -65,20 +71,43 @@ expected="RUN apk add --no-cache --upgrade 'krb5-libs>=${FLOOR}' && v=\"\$(apk l
 run_line="$(grep -F "apk add --no-cache --upgrade 'krb5-libs" <<<"$joined" || true)"
 test "$run_line" = "$expected" \
   || fail "krb5-libs is not upgraded to >=${FLOOR} with a printing, positively floor-comparing readback in one exact && chain, got: ${run_line}"
+zexpected="RUN apk add --no-cache --upgrade 'zlib>=${ZFLOOR}' && v=\"\$(apk list -I zlib | sed -n 's/^zlib-\\([^ ]*\\) .*/\\1/p')\" && c=\"\$(apk version -t \"\$v\" ${ZFLOOR} 2>/dev/null || true)\" && echo \"zlib installed=\${v:-none} floor=${ZFLOOR} compare=\${c:-unparseable}\" && case \"\$c\" in '='|'>') true ;; *) false ;; esac"
+zrun_line="$(grep -F "apk add --no-cache --upgrade 'zlib" <<<"$joined" || true)"
+test "$zrun_line" = "$zexpected" \
+  || fail "zlib is not upgraded to >=${ZFLOOR} with a printing, positively floor-comparing readback in one exact && chain, got: ${zrun_line}"
+bexpected="RUN apk add --no-cache --upgrade 'busybox>=${BFLOOR}' 'busybox-binsh>=${BFLOOR}' 'ssl_client>=${BFLOOR}' && v=\"\$(apk list -I busybox | sed -n 's/^busybox-\\([^ ]*\\) .*/\\1/p')\" && c=\"\$(apk version -t \"\$v\" ${BFLOOR} 2>/dev/null || true)\" && echo \"busybox installed=\${v:-none} floor=${BFLOOR} compare=\${c:-unparseable}\" && case \"\$c\" in '='|'>') true ;; *) false ;; esac"
+brun_line="$(grep -F "apk add --no-cache --upgrade 'busybox" <<<"$joined" || true)"
+test "$brun_line" = "$bexpected" \
+  || fail "busybox is not upgraded to >=${BFLOOR} with a printing, positively floor-comparing readback in one exact && chain, got: ${brun_line}"
+sexpected="RUN apk add --no-cache --upgrade 'libssl3>=${SFLOOR}' 'libcrypto3>=${SFLOOR}' && v=\"\$(apk list -I libssl3 | sed -n 's/^libssl3-\\([^ ]*\\) .*/\\1/p')\" && c=\"\$(apk version -t \"\$v\" ${SFLOOR} 2>/dev/null || true)\" && echo \"libssl3 installed=\${v:-none} floor=${SFLOOR} compare=\${c:-unparseable}\" && case \"\$c\" in '='|'>') true ;; *) false ;; esac"
+srun_line="$(grep -F "apk add --no-cache --upgrade 'libssl3" <<<"$joined" || true)"
+test "$srun_line" = "$sexpected" \
+  || fail "libssl3 is not upgraded to >=${SFLOOR} with a printing, positively floor-comparing readback in one exact && chain, got: ${srun_line}"
 # The upgrade must run as root, before the switch to the unprivileged user.
 upgrade_line="$(grep -n "apk add --no-cache --upgrade 'krb5-libs" <<<"$joined" | cut -d: -f1 | head -1)"
 user_line="$(grep -n '^USER ' <<<"$joined" | cut -d: -f1 | head -1)"
 test -n "$upgrade_line" && test -n "$user_line" && test "$upgrade_line" -lt "$user_line" \
   || fail "the krb5-libs upgrade must run as root, before USER"
+zupgrade_line="$(grep -n "apk add --no-cache --upgrade 'zlib" <<<"$joined" | cut -d: -f1 | head -1)"
+test -n "$zupgrade_line" && test "$zupgrade_line" -lt "$user_line" \
+  || fail "the zlib upgrade must run as root, before USER"
+bupgrade_line="$(grep -n "apk add --no-cache --upgrade 'busybox" <<<"$joined" | cut -d: -f1 | head -1)"
+test -n "$bupgrade_line" && test "$bupgrade_line" -lt "$user_line" \
+  || fail "the busybox upgrade must run as root, before USER"
+supgrade_line="$(grep -n "apk add --no-cache --upgrade 'libssl3" <<<"$joined" | cut -d: -f1 | head -1)"
+test -n "$supgrade_line" && test "$supgrade_line" -lt "$user_line" \
+  || fail "the libssl3 upgrade must run as root, before USER"
 
-# The whole normalised Dockerfile, pinned: this image is eleven instructions,
+# The whole normalised Dockerfile, pinned: this image is twelve instructions plus the #5069 provenance block,
 # so the durable guard is equality, and a path the shell spells or an extra
 # instruction anywhere is a difference here. Re-pin deliberately with a change.
 expected_canon="$(cat <<'GOLDEN'
 FROM public.ecr.aws/docker/library/python:3.12-alpine3.23@sha256:e0e17c55a255d32e515d3ae66577578f2a439ebe92cd4a8b69fc29421bbdba7d
 RUN apk add --no-cache --upgrade 'krb5-libs>=1.22.3-r0' && v="$(apk list -I krb5-libs | sed -n 's/^krb5-libs-\([^ ]*\) .*/\1/p')" && c="$(apk version -t "$v" 1.22.3-r0 2>/dev/null || true)" && echo "krb5-libs installed=${v:-none} floor=1.22.3-r0 compare=${c:-unparseable}" && case "$c" in '='|'>') true ;; *) false ;; esac
+RUN apk add --no-cache --upgrade 'zlib>=1.4-r0' && v="$(apk list -I zlib | sed -n 's/^zlib-\([^ ]*\) .*/\1/p')" && c="$(apk version -t "$v" 1.4-r0 2>/dev/null || true)" && echo "zlib installed=${v:-none} floor=1.4-r0 compare=${c:-unparseable}" && case "$c" in '='|'>') true ;; *) false ;; esac
+RUN apk add --no-cache --upgrade 'busybox>=1.37.0-r31' 'busybox-binsh>=1.37.0-r31' 'ssl_client>=1.37.0-r31' && v="$(apk list -I busybox | sed -n 's/^busybox-\([^ ]*\) .*/\1/p')" && c="$(apk version -t "$v" 1.37.0-r31 2>/dev/null || true)" && echo "busybox installed=${v:-none} floor=1.37.0-r31 compare=${c:-unparseable}" && case "$c" in '='|'>') true ;; *) false ;; esac
+RUN apk add --no-cache --upgrade 'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' && v="$(apk list -I libssl3 | sed -n 's/^libssl3-\([^ ]*\) .*/\1/p')" && c="$(apk version -t "$v" 3.5.10-r0 2>/dev/null || true)" && echo "libssl3 installed=${v:-none} floor=3.5.10-r0 compare=${c:-unparseable}" && case "$c" in '='|'>') true ;; *) false ;; esac
 ARG AXONFLOW_VERSION=unreleased
-LABEL org.opencontainers.image.version=$AXONFLOW_VERSION
 ENV AXONFLOW_VERSION=$AXONFLOW_VERSION
 WORKDIR /app
 RUN pip install --no-cache-dir 'psycopg[binary]==3.2.10'
@@ -88,6 +117,10 @@ COPY schemas /app/schemas
 USER 65532:65532
 EXPOSE 8765
 ENTRYPOINT ["python3", "hosted_service.py", "--host", "127.0.0.1"]
+ARG AXONFLOW_VERSION
+ARG GIT_COMMIT=unknown
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT}" org.opencontainers.image.version="${AXONFLOW_VERSION}" org.opencontainers.image.created="${BUILD_DATE}" org.opencontainers.image.source="https://github.com/getaxonflow/axonflow-enterprise"
 GOLDEN
 )"
 test "$(printf '%s\n' "$joined" | grep -v '^$')" = "$expected_canon" \
@@ -166,7 +199,31 @@ PY
   # 15. a backslash-escaped heredoc delimiter (BuildKit accepts it)
   awk '{ print } /^RUN pip install/ && !d { print "RUN <<\\CMD"; print "ENV ;apk add --no-cache krb5-libs=1.22.1-r0"; print "CMD"; d = 1 }' "$DOCKERFILE" > "$work/heredoc-escaped.Dockerfile"
   expect_mutant_fails heredoc-escaped "heredoc instruction"
-  echo "PASS: case-workflows keeps krb5-libs >= ${FLOOR} with a printing, floor-comparing readback; ${mutations} mutations caught"
+  # 16. the zlib upgrade removed entirely
+  awk '/^RUN apk add --no-cache --upgrade .zlib/ { skip = 1 } skip { if ($0 !~ /\\$/) skip = 0; next } { print }' "$DOCKERFILE" > "$work/no-zlib.Dockerfile"
+  expect_mutant_fails no-zlib "zlib is not upgraded"
+  # 17. the zlib floor lowered to the vulnerable version, everywhere it appears
+  zfloor_re="${ZFLOOR//./\\.}"
+  sed "s/'zlib>=${zfloor_re}'/'zlib>=1.3.2-r1'/; s/ ${zfloor_re} 2>/ 1.3.2-r1 2>/; s/floor=${zfloor_re} /floor=1.3.2-r1 /" "$DOCKERFILE" > "$work/zlib-lower-floor.Dockerfile"
+  expect_mutant_fails zlib-lower-floor "zlib is not upgraded"
+  # 18. the busybox upgrade removed entirely
+  awk '/^RUN apk add --no-cache --upgrade .busybox/ { skip = 1 } skip { if ($0 !~ /\\$/) skip = 0; next } { print }' "$DOCKERFILE" > "$work/no-busybox.Dockerfile"
+  expect_mutant_fails no-busybox "busybox is not upgraded"
+  # 19. the busybox floor lowered to the vulnerable version, everywhere it appears
+  bfloor_re="${BFLOOR//./\\.}"
+  sed "s/${bfloor_re}/1.37.0-r30/g" "$DOCKERFILE" > "$work/busybox-lower-floor.Dockerfile"
+  expect_mutant_fails busybox-lower-floor "busybox is not upgraded"
+  # 20. ssl_client dropped from the busybox constraint
+  sed "s/ 'ssl_client>=${bfloor_re}'//" "$DOCKERFILE" > "$work/busybox-no-ssl-client.Dockerfile"
+  expect_mutant_fails busybox-no-ssl-client "busybox is not upgraded"
+  # 21. the OpenSSL upgrade removed entirely
+  awk '/^RUN apk add --no-cache --upgrade .libssl3/ { skip = 1 } skip { if ($0 !~ /\\$/) skip = 0; next } { print }' "$DOCKERFILE" > "$work/no-libssl3.Dockerfile"
+  expect_mutant_fails no-libssl3 "libssl3 is not upgraded"
+  # 22. the OpenSSL floor lowered to the vulnerable version, everywhere it appears
+  sfloor_re="${SFLOOR//./\\.}"
+  sed "s/${sfloor_re}/3.5.9-r1/g" "$DOCKERFILE" > "$work/libssl3-lower-floor.Dockerfile"
+  expect_mutant_fails libssl3-lower-floor "libssl3 is not upgraded"
+  echo "PASS: case-workflows keeps krb5-libs >= ${FLOOR}, zlib >= ${ZFLOOR}, busybox >= ${BFLOOR} and libssl3 >= ${SFLOOR} with a printing, floor-comparing readback; ${mutations} mutations caught"
 else
   echo "PASS (mutant run)"
 fi

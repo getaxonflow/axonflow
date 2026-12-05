@@ -60,6 +60,7 @@ CREATE TABLE llm_call_audits         (id BIGSERIAL PRIMARY KEY, org_id VARCHAR(2
 CREATE TABLE gateway_contexts        (id BIGSERIAL PRIMARY KEY,                      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE decision_chain          (id BIGSERIAL PRIMARY KEY, org_id VARCHAR(255) NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW());
 CREATE TABLE hitl_approval_history   (id BIGSERIAL PRIMARY KEY, org_id VARCHAR(255) NOT NULL, created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE media_transcripts       (id BIGSERIAL PRIMARY KEY, org_id TEXT NOT NULL,         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW());
 `
 
 const retentionTestDefaultDays = 30
@@ -104,8 +105,10 @@ func newRetentionPG(t *testing.T) *sql.DB {
 	pg := testutil.StartPostgres(t, testutil.DefaultPostgresConfig())
 	pg.RunMigration(t, retentionTestSchema)
 	// Seed the system defaults the executor reads (small uniform window).
+	// Two tables may share a data type (media_transcripts follows the
+	// orchestrator audit retention); a default is seeded once per type.
 	for _, rt := range retentionGovernedTables {
-		mustExec(t, pg.DB, "INSERT INTO audit_retention_defaults (data_type, retention_days) VALUES ($1, $2)",
+		mustExec(t, pg.DB, "INSERT INTO audit_retention_defaults (data_type, retention_days) VALUES ($1, $2) ON CONFLICT (data_type) DO NOTHING",
 			rt.dataType, retentionTestDefaultDays)
 	}
 	return pg.DB
@@ -343,5 +346,39 @@ func TestRetentionExecutorRealPG_AdvancesLastCleanup(t *testing.T) {
 	}
 	if controlTS.Valid {
 		t.Errorf("org-control/policy_violations last_cleanup_at advanced (=%v) — advance is not data_type-scoped", controlTS.Time)
+	}
+}
+
+// ADR-077 section 8: media_transcripts exists only where enterprise/181 is
+// applied. Where it is absent (Community, Hosted) the pass skips it and every
+// other governed table is still pruned; it never fails the pass.
+func TestRetentionExecutorRealPG_AnAbsentOptionalTableIsSkipped(t *testing.T) {
+	db := newRetentionPG(t)
+	seedGovernedTables(t, db, "org-a")
+	mustExec(t, db, "DROP TABLE media_transcripts")
+
+	svc := NewAuditCleanupService(db, &mockLicenseChecker{})
+	svc.SetRetentionEnforce(true)
+	results, err := svc.CleanupRetentionGovernedAudits(context.Background())
+	if err != nil {
+		t.Fatalf("enforce with media_transcripts absent: %v", err)
+	}
+	pruned := map[string]bool{}
+	for _, r := range results {
+		pruned[r.Table] = true
+	}
+	for _, rt := range retentionGovernedTables {
+		if rt.table == "media_transcripts" {
+			if pruned[rt.table] {
+				t.Error("an absent media_transcripts was reported as pruned")
+			}
+			continue
+		}
+		if !pruned[rt.table] {
+			t.Errorf("%s was not pruned after the absent optional table", rt.table)
+		}
+		if got := tableCount(t, db, rt.table); got != 1 {
+			t.Errorf("%s after enforce = %d, want 1", rt.table, got)
+		}
 	}
 }

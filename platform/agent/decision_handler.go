@@ -33,6 +33,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"sort"
@@ -500,6 +501,9 @@ type DecideResponse struct {
 	// ApprovalID names the approval that admitted this call, on an allow a
 	// spent approval paid for.
 	ApprovalID string `json:"approval_id,omitempty"`
+	// VoiceIntake is set only on POST /api/v1/decide/voice (ADR-075): the
+	// voice decision's id and, on a step-up, the challenge it issued.
+	VoiceIntake *VoiceIntakeAnswer `json:"voice_intake,omitempty"`
 }
 
 // DecisionObligation is a PEP-side requirement attached to an allow verdict
@@ -656,6 +660,42 @@ func init() {
 	_ = prometheus.Register(decideAuditWriteFailures)
 }
 
+// decodeDecideRequest is the one decoder of a decide request body. The voice
+// intake route (ADR-075 section 2) decodes its decision part with it, so a
+// decision part is exactly a POST /api/v1/decide body, never a near copy.
+func decodeDecideRequest(body io.Reader) (DecideRequest, error) {
+	var req DecideRequest
+	err := json.NewDecoder(body).Decode(&req)
+	return req, err
+}
+
+// newDecideAuditInput is the audit identity a decide request starts with,
+// before its body is read. The voice intake route (ADR-075) records its early
+// refusals with the same identity, so the two routes' rows cannot drift.
+//
+// plane is the SURFACE the decision arrived through, read from the context
+// rather than hardcoded because the handler serves more than one route (the
+// AuthZEN adapter delegates to it); a direct POST to /api/v1/decide carries
+// no override and gets PlaneDecision. correlationID is the SHARED cross-stage
+// key (#2598): the inbound traceparent trace-id or the freshly minted one,
+// captured before recordDecideDecision may swap the RETURNED trace_id for an
+// OTel-assigned one. attemptedEmail (#2896) is the trusted attribution email,
+// recorded as a CLAIM, never as the row's attribution: on the early-return
+// denies no per-user principal was verified, so no human may be named as
+// though one had been; it survives at policy_details->>'attempted_user_email'
+// and the user_email column falls back to the writer's placeholder until
+// ResolveUser sets it.
+func newDecideAuditInput(clientID, decisionID, plane, traceID, origin, attemptedEmail string) *decisionAuditInput {
+	return &decisionAuditInput{
+		clientID:           clientID,
+		requestID:          decisionID,
+		plane:              plane,
+		correlationID:      traceID,
+		origin:             origin, // WS-5 caller bucket, mirrored onto the decision span
+		attemptedUserEmail: attemptedEmail,
+	}
+}
+
 // handleDecide handles POST /api/v1/decide -- Decision Mode entry point.
 //
 // Flow mirrors handlePolicyPreCheck (gateway_handlers.go) so a single policy
@@ -769,30 +809,7 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 	// trace-id (or the freshly minted one), stable across the PEP's llm/tool/agent
 	// hops. Captured here, before recordDecideDecision may swap the RETURNED
 	// trace_id for an OTel-assigned one.
-	decisionAudit := &decisionAuditInput{
-		clientID:  authClientID,
-		requestID: decisionID,
-		// The SURFACE the decision arrived through. It is read from the context
-		// rather than hardcoded because this handler serves more than one
-		// route: the AuthZEN adapter delegates to it, and folding that traffic
-		// into `decision` would make the new surface's adoption unmeasurable
-		// and leave the v11 cutover unable to tell which callers had migrated.
-		// A direct POST to /api/v1/decide carries no override and gets
-		// PlaneDecision, so its rows are unchanged.
-		plane:         plane,
-		correlationID: traceID,
-		origin:        origin, // WS-5 caller bucket, mirrored onto the decision span
-		// #2896: pre-seed the trusted attribution email (empty when absent or
-		// untrusted). It is recorded as a CLAIM, never as this row's
-		// attribution: audit attribution must always name the principal the
-		// decision was evaluated against, and on the early-return denies below
-		// — decode failure, impersonation attempt, rejected token, token
-		// required — no per-user principal was ever verified, so no human may
-		// be named as though one had been. The asserted value survives at
-		// policy_details->>'attempted_user_email'; the user_email column falls
-		// back to the writer's placeholder until ResolveUser sets it.
-		attemptedUserEmail: attributedEmail,
-	}
+	decisionAudit := newDecideAuditInput(authClientID, decisionID, plane, traceID, origin, attributedEmail)
 
 	// auditEarlyDeny persists the canonical plane=decision audit row for an
 	// early-return path BEFORE the handler returns, then records the API metric.
@@ -846,8 +863,8 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req DecideRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	req, err := decodeDecideRequest(r.Body)
+	if err != nil {
 		// Malformed body — never evaluated → canonical 'error' (NOT 'blocked').
 		auditEarlyDeny(AuditVerdictError, "unknown", nil, []string{"invalid request body"})
 		sendDecideError(w, "Invalid request body", http.StatusBadRequest, decisionID, traceID)
@@ -1326,9 +1343,13 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 	moduleApprovalID, _ := approvalIDFor(r.Header.Get(approvalIDHeader), req.ApprovalID)
 	moduleCall := moduleDecideCall{query: req.Query, approvalID: moduleApprovalID,
 		clientID: client.ID, callerEmail: verifiedCallerEmail(authResult, user, userErr, req.UserToken),
-		replay: &voiceRiskReplayClaim{}}
+		replay: &voiceRiskReplayClaim{}, packRecord: &decisionPackRecord{}}
 	modulePacks, modulePacksResolved, observation, moduleActivationErr := resolveOutcomeModulePolicy(
 		ctx, usageDB, client.OrgID, client.TenantID, stage, req.Target, req.Context, observation, moduleCall)
+	// K3: what a fact-deciding pack decided (the kr-ai-governance pack's use
+	// case, outcome and reason codes), recorded on every row this decision
+	// writes from here, an early refusal included.
+	decisionAudit.packRecord = *moduleCall.packRecord
 	enforced := enforceRequestPass(ctx, decideSeamScope, requestPassInput{
 		orgID:               client.OrgID,
 		tenantID:            client.TenantID,
@@ -1361,7 +1382,7 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 	// engine decided on), and a retry naming an approved one spends it. An
 	// allow or a deny is answered as it is.
 	//
-	// NOT ON THE AuthZEN ADAPTER (POST /access/v1/evaluation, plane
+	// NOT ON THE AuthZEN ADAPTER (POST /api/v1/access/evaluation, plane
 	// PlaneAccessEvaluation, #4375 R3 round 1). That wire forwards no
 	// X-Axonflow-Approval-Id, its body has no approval_id and its response
 	// renders no pending_approval, so a hold queued there is a row a person may
@@ -1421,8 +1442,14 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 		// incidents it exists for. The 503 carries the cause and the audit row
 		// records it.
 		recordAnchoredEnforcement(decideSeamScope, enforced.engine, anchoredenforcer.VerdictUnavailable, enforced.unavailable)
-		auditEarlyDeny(AuditVerdictError, stage, []string{"decision_enforcement_unavailable"}, []string{enforced.unavailable})
-		sendDecideError(w, enforceCauseMessages[enforced.unavailable], http.StatusServiceUnavailable, decisionID, traceID)
+		unavailableMessage, unavailableReasons := enforceCauseMessages[enforced.unavailable], []string{enforced.unavailable}
+		// ADR-075: a voice intake decision that could not be recorded names
+		// why (decision_not_recorded), never the generic cause.
+		if reason := voiceIntakeFailure(ctx); reason != "" {
+			unavailableMessage, unavailableReasons = reason, append(unavailableReasons, reason)
+		}
+		auditEarlyDeny(AuditVerdictError, stage, []string{"decision_enforcement_unavailable"}, unavailableReasons)
+		sendDecideError(w, unavailableMessage, http.StatusServiceUnavailable, decisionID, traceID)
 		return
 	}
 	decisionAudit.decisionPolicyBundle = enforced.policyBundle
@@ -1510,6 +1537,9 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 	if held.pending != nil && verdict == VerdictDeny {
 		verdict = VerdictNeedsApproval
 	}
+	if held.pending != nil && verdict == VerdictNeedsApproval {
+		decisionAudit.heldApprovalID = held.pending.ApprovalID
+	}
 	// #4707: a voice risk signal's no-block that stood on an approval past its
 	// signal's expiry spends that approval's ONE replay here, on the final
 	// allow and not before: a retry the approval hold or a gate refused leaves
@@ -1572,6 +1602,7 @@ func handleDecide(w http.ResponseWriter, r *http.Request) {
 		LegacyValidators:  decisionAudit.decisionLegacyValidators,
 		PendingApproval:   held.pending,
 		ApprovalID:        spentApprovalID(held),
+		VoiceIntake:       voiceIntakeAnswerFor(ctx),
 	})
 	recordDecideMetrics(verdict, stage, origin, startTime)
 	recordDecideOutcomeMetrics(verdict, stage, origin, obligations, blockingPolicyID, blockingPolicyTier, evaluatedPolicies, seamFallback)
@@ -2340,6 +2371,9 @@ type decisionAuditInput struct {
 	// code, at policy_details->>'policy_bundle' and ->>'decision_reason'.
 	decisionPolicyBundle string
 	decisionReasonCode   string
+	// packRecord is a fact-deciding pack's own record of this decision (K3),
+	// stored in policy_details under its key; the zero value records nothing.
+	packRecord decisionPackRecord
 	// decisionPolicyPacks are the installed policy packs that bound, at
 	// policy_details->'policy_packs' (PRD v11 §1.9).
 	decisionPolicyPacks []string
@@ -2357,6 +2391,14 @@ type decisionAuditInput struct {
 	// the exact durable human approval without trusting the workflow body.
 	approvalID            string
 	approvalBindingDigest string
+	// heldApprovalID names the pending approval a HELD decision (verdict
+	// needs_approval) was queued under, at policy_details->'held_approval_id'.
+	// Deliberately a key of its own: approval_id above means "the grant this
+	// allow SPENT", and a held row spent nothing. Without it a held row could
+	// not be joined to the approval queue (hitl_approval_queue.request_id) by
+	// any reader of the audit trail: the Korean AI governance view (#4706)
+	// listed every live hold as not_queued.
+	heldApprovalID string
 	// fincrimeRiskScore is what the pass stated for the Engine B risk score and
 	// why (#3330), at policy_details->'fincrime_risk_score'; nil - so omitted -
 	// when no control read the score.
@@ -2533,6 +2575,10 @@ func writeDecisionAuditLog(ctx context.Context, db *sql.DB, decisionID, orgID, t
 	// #3564: an MCP response pass writes through this writer too; which engine
 	// authored its verdict rides the context. A field set above wins.
 	details = mergeEnforcementPosture(ctx, details)
+	// ADR-075 section 5: a voice intake decision's row names the mode, the
+	// detector, the model, the clip's keyed reference, the score and the
+	// disposition. Nothing that identifies the audio.
+	details = mergeVoiceIntakeAudit(ctx, details)
 	// #3365: id-keyed policy_versions for the row's ids, best-effort,
 	// missing-only add (an entry the row already carries wins). Acted rows
 	// only: an allow write must not pay the RLS-scoped batch read per request.
@@ -2659,12 +2705,18 @@ func buildDecisionAuditDetails(decisionID, stage string, policyIDs, reasons []st
 	if len(audit.decisionPolicyPacks) > 0 {
 		details["policy_packs"] = audit.decisionPolicyPacks
 	}
+	if audit.packRecord.key != "" && audit.packRecord.value != nil {
+		details[audit.packRecord.key] = audit.packRecord.value
+	}
 	if len(audit.hostedModuleApprovalScope) > 0 {
 		details["hosted_module_approval_scope"] = audit.hostedModuleApprovalScope
 	}
 	if audit.approvalID != "" {
 		details["approval_id"] = audit.approvalID
 		details["approval_binding_digest"] = audit.approvalBindingDigest
+	}
+	if audit.heldApprovalID != "" {
+		details["held_approval_id"] = audit.heldApprovalID
 	}
 	if audit.fincrimeRiskScore != nil {
 		details[riskScoreAuditKey] = audit.fincrimeRiskScore

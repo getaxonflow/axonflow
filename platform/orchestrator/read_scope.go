@@ -58,6 +58,12 @@ var tenantWideAuditExportPaths = []string{
 	// route is admin-facing by design. Whole-prefix, with no carve-out: unlike
 	// the facade there is no viewer-facing poll under it.
 	usSecuritiesBasePath,
+	// K3: the Korean AI governance evidence reads. Gated on the same
+	// reasoning as the two US modules above: they return aggregates and
+	// per-hold rows over audit_logs and the approval queue, the routes are
+	// admin-facing, and the fail-safe direction costs nothing. Whole-prefix,
+	// no carve-out.
+	kraiBasePath,
 }
 
 // usBankingBasePath is the US banking module's route prefix.
@@ -79,6 +85,15 @@ const usBankingBasePath = "/api/v1/usbanking"
 // TestUSSecurities_BasePathMatchesTheModuleSource asserts it still agrees with
 // the route ussecurities/wire.go actually registers.
 const usSecuritiesBasePath = "/api/v1/ussecurities"
+
+// kraiBasePath is the Korean AI governance evidence module's route prefix.
+//
+// Declared here rather than imported from the krai package because that
+// package is Enterprise-tagged and this file compiles in BOTH editions.
+// TestKRAI_BasePathMatchesTheExportClassConstant pins this copy against the
+// literal, and (Enterprise-only) TestKRAI_BasePathMatchesTheModuleSource
+// asserts it still agrees with the routes krai/wire.go registers.
+const kraiBasePath = "/api/v1/krai"
 
 // complianceReportBasePath is the compliance report facade's collection route.
 // Declared here rather than imported from the compliancereport package because

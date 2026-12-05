@@ -269,10 +269,27 @@ func ValidateAadhaar(match string, context string) (bool, float64) {
 	return true, 0.95
 }
 
+// panLabelInMatchRe is the label the seed pattern's `(?i)PAN[:\s]+<10 chars>`
+// alternative puts INSIDE the matched span. That alternative is leftmost on
+// "PAN: ABCPE1234F", so the regex hands the validator "PAN: ABCPE1234F", never
+// the bare value its first alternative would have matched four characters
+// later (#5061).
+var panLabelInMatchRe = regexp.MustCompile(`(?i)^\s*pan[:\s]+`)
+
 // ValidatePAN validates Indian Permanent Account Numbers (tax ID).
+//
+// A match that starts with the PAN label is validated on the value after it,
+// with exactly the checks a bare value gets: before #5061 the label made the
+// span longer than 10 characters, so every "PAN: <pan>" and "PAN <pan>" was
+// refused and the most common written form was never detected.
 func ValidatePAN(match string, context string) (bool, float64) {
+	pan := strings.TrimSpace(match)
+	labelled := false
+	if loc := panLabelInMatchRe.FindStringIndex(pan); loc != nil {
+		pan, labelled = pan[loc[1]:], true
+	}
 	// Must be exactly 10 characters
-	pan := strings.ToUpper(strings.TrimSpace(match))
+	pan = strings.ToUpper(pan)
 	if len(pan) != 10 {
 		return false, 0
 	}
@@ -312,6 +329,9 @@ func ValidatePAN(match string, context string) (bool, float64) {
 
 	// Calculate confidence
 	confidence := 0.8
+	if labelled {
+		confidence = 0.95
+	}
 
 	lowerContext := strings.ToLower(context)
 	positiveIndicators := []string{"pan", "income tax", "tax id", "permanent account"}

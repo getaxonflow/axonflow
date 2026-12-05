@@ -105,6 +105,13 @@ const (
 	// authoring surface. What the member adds is the ability of ONE consumer to
 	// ask a question it cannot ask today - see EnforcesConstructBoundary.
 	EstablishedByTransition Establishment = "established_by_transition"
+	// EstablishedByProcessLicence: no licence key, and the tier came from a
+	// licence this process resolved at boot from a non-key source - the AWS
+	// Marketplace entitlement (ADR-076). It is established for the same
+	// reason a verified key is: the tier is this deployment's tier, stated by
+	// the source the deployment is licensed through, so the boundary is the
+	// tier's and no second approver is added.
+	EstablishedByProcessLicence Establishment = "established_by_process_licence"
 )
 
 // Established reports whether e is one of the two established outcomes.
@@ -115,7 +122,8 @@ const (
 // name; that is the same burden-of-proof inversion deploymode.IsCommunityPosture
 // applies to the Community posture, for the same reason.
 func (e Establishment) Established() bool {
-	return e == EstablishedByKey || e == EstablishedByMode || e == EstablishedByTransition
+	return e == EstablishedByKey || e == EstablishedByMode || e == EstablishedByTransition ||
+		e == EstablishedByProcessLicence
 }
 
 // InTransition reports whether the deployment DECLARED that its licence has
@@ -269,6 +277,11 @@ func establishmentFor(read license.TierRead, modeIsEnterpriseEntitled, inLicence
 		return UnestablishedKeyRejected
 	case read.KeyPresent:
 		return EstablishedByKey
+	case read.Resolved:
+		// ADR-076: the Marketplace entitlement, verified by the licence
+		// source at boot. Not "key absent": the deployment holds no key by
+		// design, and telling it to set one would be refused at boot.
+		return EstablishedByProcessLicence
 	case modeIsEnterpriseEntitled:
 		return UnestablishedKeyAbsent
 	case inLicenceTransition:

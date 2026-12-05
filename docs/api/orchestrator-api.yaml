@@ -51,7 +51,7 @@ info:
   # 1.1.0 through 139 commits between them. Kept true by
   # tests/regression-test-required/api_spec_coverage_test.sh, and WRITTEN by
   # scripts/docs/stamp-docs-versions.py.
-  version: 11.7.0
+  version: 11.9.0
   contact:
     name: AxonFlow Support
     url: https://getaxonflow.com/support
@@ -171,6 +171,15 @@ tags:
       supervised population is DERIVED from the framework a report requests, so
       the same evidence is cited against the adviser's instruments, the
       broker-dealer's, or both under Regulation S-P. **Enterprise** feature.
+  - name: Korean AI Governance Evidence
+    description: |
+      What the kr-ai-governance policy pack (ADR-071) records: the flows its
+      installed profile activates it for, the decisions it covered, and the
+      decisions it held for a person. Three reads for the portal's Korea view;
+      the report is produced by the compliance report facade with
+      `regulator=krai`. Governance evidence only: it makes no determination
+      that any Korean law applies or is satisfied, and every response carries
+      the pack's disclaimer. **Enterprise** feature.
   - name: Decisions & Overrides
     description: |
       Decision explainability (ADR-043) and session-scoped policy overrides
@@ -5975,6 +5984,198 @@ paths:
             server fault, so it is not behind a Retry button that can never
             clear.
 
+  /api/v1/krai/dashboard:
+    get:
+      tags:
+        - Korean AI Governance Evidence
+      summary: Korean AI governance evidence summary
+      description: |
+        Counts for the period: flows activated, decisions the pack covered by
+        pack outcome and final verdict, refusals, and holds by state. States
+        from when the pack's records are complete (the organization's first
+        published activation). Rows written before the decide row recorded the
+        pack's own decision are counted as `not_recorded`.
+        Organization-wide; visible to organization administrators. Gated on
+        tenant-wide read authority, the same gate as the compliance exports: a
+        tenant user without it is refused 403.
+
+        **Enterprise Feature**. Community builds register no route (404).
+      operationId: getKRAIDashboard
+      parameters:
+        - name: from
+          in: query
+          required: false
+          description: Period start, RFC 3339 or YYYY-MM-DD. Defaults to 30 days before `to`.
+          schema:
+            type: string
+        - name: to
+          in: query
+          required: false
+          description: Period end, RFC 3339 or YYYY-MM-DD (a date is the end of that day, UTC). Defaults to now. A period longer than 366 days is refused.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Korean AI governance evidence summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KRAIDashboard'
+        '400':
+          description: The period is malformed, ends before it starts, or is longer than 366 days (`INVALID_PERIOD`).
+        '401':
+          description: |
+            No organization or tenant scope on the request (`SCOPE_REQUIRED`).
+        '403':
+          description: The caller does not hold tenant-wide read authority.
+        '405':
+          description: Method not allowed; these routes are GET-only.
+        '409':
+          description: |
+            `MODULE_NOT_PROVISIONED`: this deployment mode does not apply the
+            table the module reads (enterprise/182; Hosted and Community apply
+            no enterprise migrations). `MODULE_NOT_ENABLED`: no agent has ever
+            published an activation of the pack for this organization. Both are
+            states, not failures, and are not retried.
+        '500':
+          description: |
+            The evidence could not be read (`INTERNAL_ERROR`). The body carries
+            a fixed sentence; the cause is in the orchestrator log.
+        '503':
+          description: |
+            The module is not initialized (`KRAI_NOT_AVAILABLE`: the
+            orchestrator has no database connection).
+
+
+  /api/v1/krai/flows:
+    get:
+      tags:
+        - Korean AI Governance Evidence
+      summary: Flows the Korean AI governance pack is activated for
+      description: |
+        The activations the agent published for the organization whose
+        publication window overlaps the period: each flow's target, preset, AI
+        role, classification status and review dates as the installed profile
+        declares them. The reviewer's name and the classification reference
+        text are never published. An empty list means no activation was
+        recorded for the period, not that no flow was governed.
+        Organization-wide; visible to organization administrators. Gated on
+        tenant-wide read authority, the same gate as the compliance exports: a
+        tenant user without it is refused 403.
+
+        **Enterprise Feature**. Community builds register no route (404).
+      operationId: getKRAIFlows
+      parameters:
+        - name: from
+          in: query
+          required: false
+          description: Period start, RFC 3339 or YYYY-MM-DD. Defaults to 30 days before `to`.
+          schema:
+            type: string
+        - name: to
+          in: query
+          required: false
+          description: Period end, RFC 3339 or YYYY-MM-DD (a date is the end of that day, UTC). Defaults to now. A period longer than 366 days is refused.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Flows the Korean AI governance pack is activated for
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KRAIFlows'
+        '400':
+          description: The period is malformed, ends before it starts, or is longer than 366 days (`INVALID_PERIOD`).
+        '401':
+          description: |
+            No organization or tenant scope on the request (`SCOPE_REQUIRED`).
+        '403':
+          description: The caller does not hold tenant-wide read authority.
+        '405':
+          description: Method not allowed; these routes are GET-only.
+        '409':
+          description: |
+            `MODULE_NOT_PROVISIONED`: this deployment mode does not apply the
+            table the module reads (enterprise/182; Hosted and Community apply
+            no enterprise migrations). `MODULE_NOT_ENABLED`: no agent has ever
+            published an activation of the pack for this organization. Both are
+            states, not failures, and are not retried.
+        '500':
+          description: |
+            The evidence could not be read (`INTERNAL_ERROR`). The body carries
+            a fixed sentence; the cause is in the orchestrator log.
+        '503':
+          description: |
+            The module is not initialized (`KRAI_NOT_AVAILABLE`: the
+            orchestrator has no database connection).
+
+
+  /api/v1/krai/oversight:
+    get:
+      tags:
+        - Korean AI Governance Evidence
+      summary: Decisions the Korean AI governance pack held for a person
+      description: |
+        The most recent 5000 held decisions in the period (`truncated` says
+        when there are more; `holds_by_state` and the median count every
+        hold, not only those listed), each with what
+        the approval queue says became of it: pending, approved, rejected,
+        expired, overridden, `not_queued` (an AuthZEN evaluation that queued
+        nothing) or `unknown` (the approval id names no queue row this
+        organization can read). A hold is never reported as a pass.
+        Organization-wide; visible to organization administrators. Gated on
+        tenant-wide read authority, the same gate as the compliance exports: a
+        tenant user without it is refused 403.
+
+        **Enterprise Feature**. Community builds register no route (404).
+      operationId: getKRAIOversight
+      parameters:
+        - name: from
+          in: query
+          required: false
+          description: Period start, RFC 3339 or YYYY-MM-DD. Defaults to 30 days before `to`.
+          schema:
+            type: string
+        - name: to
+          in: query
+          required: false
+          description: Period end, RFC 3339 or YYYY-MM-DD (a date is the end of that day, UTC). Defaults to now. A period longer than 366 days is refused.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Decisions the Korean AI governance pack held for a person
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KRAIOversight'
+        '400':
+          description: The period is malformed, ends before it starts, or is longer than 366 days (`INVALID_PERIOD`).
+        '401':
+          description: |
+            No organization or tenant scope on the request (`SCOPE_REQUIRED`).
+        '403':
+          description: The caller does not hold tenant-wide read authority.
+        '405':
+          description: Method not allowed; these routes are GET-only.
+        '409':
+          description: |
+            `MODULE_NOT_PROVISIONED`: this deployment mode does not apply the
+            table the module reads (enterprise/182; Hosted and Community apply
+            no enterprise migrations). `MODULE_NOT_ENABLED`: no agent has ever
+            published an activation of the pack for this organization. Both are
+            states, not failures, and are not retried.
+        '500':
+          description: |
+            The evidence could not be read (`INTERNAL_ERROR`). The body carries
+            a fixed sentence; the cause is in the orchestrator log.
+        '503':
+          description: |
+            The module is not initialized (`KRAI_NOT_AVAILABLE`: the
+            orchestrator has no database connection).
+
+
   /api/v1/ojk/dashboard:
     get:
       tags:
@@ -8579,6 +8780,8 @@ paths:
         Returns RBI FREE-AI Framework compliance dashboard with module health status.
       operationId: getRBIDashboard
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Dashboard data
           content:
@@ -8614,6 +8817,8 @@ paths:
             type: string
             enum: [development, sandbox, canary, production, deprecated]
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: List of AI systems
           content:
@@ -8635,6 +8840,8 @@ paths:
             schema:
               $ref: '#/components/schemas/RBIAISystemCreate'
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '201':
           description: AI system created
           content:
@@ -8655,6 +8862,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: AI system details
           content:
@@ -8687,6 +8896,8 @@ paths:
             schema:
               $ref: '#/components/schemas/RBIAISystemCreate'
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: AI system updated
     delete:
@@ -8701,6 +8912,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '204':
           description: AI system deleted
 
@@ -8712,6 +8925,8 @@ paths:
       description: List model validation records per RBI FREE-AI Section 3.2.
       operationId: listValidations
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: List of validations
     post:
@@ -8720,6 +8935,8 @@ paths:
       summary: Create validation record
       operationId: createValidation
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '201':
           description: Validation created
 
@@ -8731,6 +8948,8 @@ paths:
       description: List AI incidents per RBI FREE-AI incident management requirements.
       operationId: listIncidents
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: List of incidents
     post:
@@ -8739,6 +8958,8 @@ paths:
       summary: Report AI incident
       operationId: createIncident
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '201':
           description: Incident created
 
@@ -8750,6 +8971,8 @@ paths:
       description: List active and inactive kill switches for emergency AI disable.
       operationId: listKillSwitches
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: List of kill switches
     post:
@@ -8761,6 +8984,8 @@ paths:
         Immediately halts all AI operations for specified scope.
       operationId: activateKillSwitch
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '201':
           description: Kill switch activated
 
@@ -8777,6 +9002,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Kill switch deactivated
 
@@ -8788,6 +9015,8 @@ paths:
       description: List board reports per RBI FREE-AI Section 6.1 requirements.
       operationId: listBoardReports
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: List of reports
     post:
@@ -8796,6 +9025,8 @@ paths:
       summary: Generate board report
       operationId: createBoardReport
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '201':
           description: Report generation started
 
@@ -8823,6 +9054,8 @@ paths:
         - $ref: '#/components/parameters/LimitParam'
         - $ref: '#/components/parameters/OffsetParam'
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: List of exports
           content:
@@ -8876,6 +9109,8 @@ paths:
               requested_by: "compliance-officer"
               purpose: "Quarterly RBI audit"
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '201':
           description: Export created
           content:
@@ -8917,6 +9152,8 @@ paths:
             type: string
           example: "travel-us"
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Export details
           content:
@@ -8956,6 +9193,8 @@ paths:
             type: string
           example: "travel-us"
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '204':
           description: Export deleted
         '401':
@@ -8992,6 +9231,8 @@ paths:
             type: string
           example: "travel-us"
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Export processed
           content:
@@ -10806,6 +11047,23 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ComplianceReportError'
+        '409':
+          description: |
+            `REGULATOR_NOT_AVAILABLE` (`report_state: not_available`): no report
+            can be generated for this regulator here, and `reason` says why
+            (#5049). `not_provisioned`: this deployment does not carry the
+            module or the tables it reads. `not_enabled`: this organization has
+            not enabled what the module reads. A state, not a failure: it is
+            not retried, and it consumes no rate-limit slot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ComplianceReportError'
+              example:
+                error: "No activation of the kr-ai-governance pack has been recorded for this organization, so no Korean AI governance evidence report can be generated yet."
+                error_code: "REGULATOR_NOT_AVAILABLE"
+                report_state: "not_available"
+                reason: "not_enabled"
         '503':
           description: The compliance report module is not available on this deployment
           content:
@@ -11044,6 +11302,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: Registry summary
           content:
@@ -11074,6 +11334,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: The model validation
           content:
@@ -11124,6 +11386,8 @@ paths:
                 left as they are.
               additionalProperties: true
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: The updated model validation
           content:
@@ -11157,6 +11421,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: The AI incident
           content:
@@ -11205,6 +11471,8 @@ paths:
                 left as they are.
               additionalProperties: true
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: The updated AI incident
           content:
@@ -11264,6 +11532,8 @@ paths:
                   minLength: 1
                   description: How the incident was resolved. Stored as `resolution_summary`.
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: The resolved AI incident
           content:
@@ -11296,6 +11566,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: The kill switch
           content:
@@ -11334,6 +11606,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: The board report
           content:
@@ -11371,6 +11645,8 @@ paths:
               type: object
               additionalProperties: true
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: The submitted board report
           content:
@@ -11409,6 +11685,8 @@ paths:
           schema:
             type: string
       responses:
+        '409':
+          $ref: '#/components/responses/ModuleNotProvisioned'
         '200':
           description: The export file, streamed inline
           headers:
@@ -11984,12 +12262,12 @@ components:
             type: string
           description: Per-plugin version this platform was tested against.
           example:
-            openclaw: "2.11.0"
+            openclaw: "2.12.0"
             claude-code: "1.15.0"
             cursor: "1.11.0"
             codex: "1.11.0"
             claude-desktop: "0.4.1"
-            n8n: "1.2.1"
+            n8n: "1.3.0"
             google-adk: "1.4.0"
 
     PlanStatusResponse:
@@ -14465,6 +14743,22 @@ components:
         healthy:
           type: boolean
 
+    ModuleNotProvisionedError:
+      type: object
+      description: |
+        The provisioning gate's refusal (platform/orchestrator/moduleprovision,
+        #5035): a flat `{error, error_code}` body, written before the module's
+        own handler runs, so it is the same shape on every module it guards.
+      properties:
+        error:
+          type: string
+          description: The module's fixed sentence.
+        error_code:
+          type: string
+          enum: [MODULE_NOT_PROVISIONED]
+      required:
+        - error
+        - error_code
     ComplianceReportError:
       type: object
       description: |
@@ -14490,6 +14784,16 @@ components:
           type: string
           enum: ["", not_available, enabled_empty, populated]
           description: Omitted when the refusal does not depend on report state.
+        reason:
+          type: string
+          enum: [not_provisioned, not_enabled]
+          description: |
+            Present on `REGULATOR_NOT_AVAILABLE` only (#5049), and omitted on
+            every other refusal. `not_provisioned`: this deployment (its mode or
+            its build) does not carry the regulator's module or the tables it
+            reads. `not_enabled`: the deployment carries the module and this
+            organization has not enabled what it reads. A platform older than
+            this field sends no `reason`.
       required:
         - error
         - error_code
@@ -17264,7 +17568,43 @@ components:
           description: Index of the media item in the request
         sha256_hash:
           type: string
-          description: SHA-256 hash of the image data
+          description: SHA-256 hash of the image data. Empty for an audio item, which carries `audio_ref` instead (a plain digest identifies a recording).
+        modality:
+          type: string
+          enum: [image, audio]
+          description: The item's modality, from its declared type. Omitted for an image.
+        audio_ref:
+          type: string
+          pattern: '^audio:[A-Za-z0-9_-]+:[0-9a-f]{64}$'
+          description: |
+            Audio only (Enterprise, ADR-077): the keyed reference of the
+            clip's canonical samples under AXONFLOW_VOICE_AUDIO_REF_KEY, the
+            same reference the agent's voice intake writes for the same clip.
+        transcript:
+          type: object
+          description: |
+            Audio only (Enterprise, ADR-077): what transcribed the clip. The
+            transcript text is never returned; `has_pii` and `pii_types` are
+            the findings over it, and the forwarded text is redacted.
+          properties:
+            transcriber_id:
+              type: string
+            language:
+              type: string
+              description: The detected language, a lowercase primary tag (e.g. `en`).
+            model_id:
+              type: string
+            model_version:
+              type: string
+            duration_ms:
+              type: integer
+              format: int64
+            normalized:
+              type: boolean
+              description: Whether spoken numbers or addresses were rewritten before the second PII scan.
+            transcript_length:
+              type: integer
+              description: The transcript's length in characters. The text itself is never returned.
         has_faces:
           type: boolean
           description: Whether faces were detected
@@ -17382,15 +17722,24 @@ components:
           description: How the media is provided
         base64_data:
           type: string
-          description: Base64-encoded image data (required when source=base64)
+          description: Base64-encoded image or audio data (required when source=base64)
         url:
           type: string
           format: uri
-          description: URL to image (required when source=url)
+          description: URL to image (required when source=url; audio is accepted as base64 only)
         mime_type:
           type: string
-          enum: [image/jpeg, image/png, image/gif, image/webp]
-          description: Media content type
+          enum: [image/jpeg, image/png, image/gif, image/webp, audio/wav, audio/x-wav, audio/wave]
+          description: |
+            Media content type. Audio (one WAV clip per request, 1 to 120
+            seconds, at most 4 MiB) is governed only on Enterprise with a
+            transcriber configured (ADR-077); anywhere else a request
+            carrying audio is refused with 403 `media_audio_requires_enterprise`
+            or `media_audio_not_governed`, never forwarded ungoverned. Where
+            audio is governed, a request is answered 503 with `Retry-After`
+            and `transcriber_busy` when the per-process transcription bound is
+            full, and 503 `transcript_record_failed` when its transcript
+            record cannot be written.
 
     MediaGovernanceConfig:
       type: object
@@ -18862,6 +19211,81 @@ components:
             them. A note beginning `NOT REPORTED` means the generated package
             will carry an INCOMPLETE section.
 
+    KRAIPeriod:
+      type: object
+      properties:
+        from: {type: string, format: date-time}
+        to: {type: string, format: date-time}
+    KRAICount:
+      type: object
+      properties:
+        key: {type: string}
+        count: {type: integer}
+    KRAIDashboard:
+      type: object
+      properties:
+        period: {$ref: '#/components/schemas/KRAIPeriod'}
+        flows_activated: {type: integer}
+        flows_published_now: {type: integer, description: Activations the agent published within the last 15 minutes.}
+        last_published_at: {type: string, format: date-time}
+        records_complete_from: {type: string, format: date-time, description: The organization's first published activation; the pack's records are complete from here.}
+        decisions_governed: {type: integer}
+        by_pack_outcome: {type: array, items: {$ref: '#/components/schemas/KRAICount'}}
+        by_verdict: {type: array, items: {$ref: '#/components/schemas/KRAICount'}}
+        holds_by_state: {type: array, items: {$ref: '#/components/schemas/KRAICount'}}
+        refusals: {type: integer}
+        disclaimer: {type: string}
+    KRAIActivation:
+      type: object
+      properties:
+        use_case_id: {type: string}
+        pack_ref: {type: string}
+        profile_digest: {type: string}
+        classification_status: {type: string}
+        classification_recorded: {type: boolean}
+        tenants: {type: array, items: {type: string}}
+        target_server: {type: string}
+        target_tool: {type: string}
+        preset: {type: string}
+        ai_role: {type: string}
+        generative_ai: {type: boolean}
+        human_review_required: {type: boolean}
+        data_processing_profile: {type: string}
+        reviewed_on: {type: string}
+        reviewed_pack_version: {type: integer}
+        review_expires_on: {type: string}
+        first_published_at: {type: string, format: date-time}
+        last_published_at: {type: string, format: date-time}
+        published_now: {type: boolean}
+    KRAIFlows:
+      type: object
+      properties:
+        period: {$ref: '#/components/schemas/KRAIPeriod'}
+        activations: {type: array, items: {$ref: '#/components/schemas/KRAIActivation'}}
+        disclaimer: {type: string}
+    KRAIHold:
+      type: object
+      properties:
+        approval_id: {type: string}
+        held_at: {type: string, format: date-time}
+        use_case: {type: string}
+        control: {type: string}
+        target: {type: string}
+        state: {type: string, enum: [pending, approved, rejected, expired, overridden, not_queued, unknown]}
+        reviewer_id: {type: string}
+        reviewer_role: {type: string}
+        reviewed_at: {type: string, format: date-time}
+        decision_seconds: {type: integer}
+    KRAIOversight:
+      type: object
+      properties:
+        period: {$ref: '#/components/schemas/KRAIPeriod'}
+        holds: {type: array, items: {$ref: '#/components/schemas/KRAIHold'}}
+        holds_by_state: {type: array, items: {$ref: '#/components/schemas/KRAICount'}}
+        truncated: {type: boolean, description: More holds exist than the 5000 listed; holds lists the most recent.}
+        median_decision_seconds: {type: integer, description: Over every reviewed hold in the period.}
+        approver_pool_note: {type: string}
+        disclaimer: {type: string}
     USSecuritiesExamReadiness:
       type: object
       description: |
@@ -19247,6 +19671,24 @@ components:
   # parity guards in platform/orchestrator compare this document against the
   # types the platform marshals.
   responses:
+    # #5035: a module whose tables this deployment mode does not apply. The
+    # RBI FREE-AI and MAS FEAT tables come from industry/banking, which only
+    # in-vpc-banking and saas apply; on any other mode every table-backed read
+    # answers this instead of a 500 carrying the database's text. It is the
+    # same code /api/v1/krai/* answers.
+    ModuleNotProvisioned:
+      description: |
+        `MODULE_NOT_PROVISIONED`: this deployment mode does not apply the
+        tables the module reads (RBI FREE-AI: `industry/banking/301`; only
+        `in-vpc-banking` and `saas` apply it). A state, not a failure: it is
+        not retried, and the body carries a fixed sentence, never database text.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ModuleNotProvisionedError'
+          example:
+            error: "RBI FREE-AI evidence is not available in this deployment mode: the tables it reads are not applied here."
+            error_code: "MODULE_NOT_PROVISIONED"
     StepRequestTooLarge:
       description: |
         The request body is over 1 MiB (1,048,576 bytes). A route whose body

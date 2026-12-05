@@ -670,6 +670,14 @@ type EvalOptions struct {
 	// Redaction limits
 	MaxRedactions int // Maximum redactions per response (0 = unlimited)
 
+	// NoRecord makes the evaluation a pure measurement: it writes no
+	// policy_violations row and no policy evaluation entry, and moves no
+	// evaluation counter. A caller that scans several readings of one piece
+	// of text (the voice route's transcript forms, ADR-077 section 8) sets it,
+	// because its own decision row is the record and a row per reading would
+	// count one spoken value several times.
+	NoRecord bool
+
 	// Segments is the caller's resolved governance-segment set (ADR-060,
 	// #2989/#3266) — the group/segment IDs the caller is a MEMBER of. It
 	// gates evaluation of segment-scoped static_policies rows (CompiledPolicy

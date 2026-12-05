@@ -33,10 +33,10 @@ RUN mkdir -p /src/minio /src/mc /out/licenses/minio /out/licenses/mc \
 WORKDIR /src/minio
 RUN --mount=type=cache,target=/go/pkg/mod \
   go get \
-    github.com/apache/thrift@v0.24.0 \
+    github.com/apache/thrift@v0.25.0 \
     github.com/buger/jsonparser@v1.1.2 \
     github.com/go-jose/go-jose/v4@v4.1.6 \
-    github.com/klauspost/compress@v1.19.0 \
+    github.com/klauspost/compress@v1.20.2 \
     github.com/prometheus/prometheus@v0.311.3 \
     github.com/rabbitmq/amqp091-go@v1.13.0 \
     go.opentelemetry.io/otel/sdk@v1.44.0 \
@@ -60,7 +60,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
 WORKDIR /src/mc
 RUN --mount=type=cache,target=/go/pkg/mod \
   go get \
-    github.com/klauspost/compress@v1.19.0 \
+    github.com/klauspost/compress@v1.20.2 \
     github.com/prometheus/prometheus@v0.311.3 \
     golang.org/x/crypto@v0.58.0 \
     golang.org/x/net@v0.62.0 \

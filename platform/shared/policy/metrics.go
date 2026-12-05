@@ -115,6 +115,9 @@ func (m *MetricsCollector) RecordEvaluation(
 	blocked bool,
 	processingTimeMs int64,
 ) {
+	if opts.NoRecord {
+		return
+	}
 	// Update counters atomically
 	if phase == "request" {
 		atomic.AddInt64(&m.requestEvaluations, 1)
@@ -201,7 +204,7 @@ func (m *MetricsCollector) RecordViolation(
 	match PolicyMatch,
 	phase Phase,
 ) {
-	if m.auditQueue == nil {
+	if m.auditQueue == nil || opts.NoRecord {
 		return
 	}
 

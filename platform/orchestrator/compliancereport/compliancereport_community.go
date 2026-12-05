@@ -26,6 +26,7 @@ import (
 
 	"axonflow/platform/orchestrator/cloudstorage"
 	"axonflow/platform/orchestrator/euaiact"
+	"axonflow/platform/orchestrator/krai"
 	"axonflow/platform/orchestrator/masfeat"
 	"axonflow/platform/orchestrator/ojk"
 	"axonflow/platform/orchestrator/rbi"
@@ -53,6 +54,7 @@ type ModuleConfig struct {
 	USInsurance  *usinsurance.Module
 	USBanking    *usbanking.Module
 	USSecurities *ussecurities.Module
+	KRAI         *krai.Module
 }
 
 // Module is the community stub for the compliance report facade.

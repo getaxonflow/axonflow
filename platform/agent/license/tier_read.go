@@ -22,6 +22,8 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"axonflow/platform/shared/licence/processlicence"
 )
 
 // This file is the ONE verified read of the deployment's licence tier, shared
@@ -62,6 +64,11 @@ type TierRead struct {
 	Tier Tier
 	// KeyPresent reports whether AXONFLOW_LICENSE_KEY was non-empty.
 	KeyPresent bool
+	// Resolved reports that the tier came from a licence this process
+	// resolved at boot from a non-key source (the AWS Marketplace entitlement,
+	// ADR-076) rather than from the key. A reader that asks "was a licence
+	// verified" treats it like a verified key; it is false on the key path.
+	Resolved bool
 	// Rejected reports that a key was present and did NOT yield its tier.
 	// It is the observable the connector ceiling and the fleet dashboards
 	// read; Tier alone cannot distinguish "no key" from "forged key".
@@ -121,6 +128,12 @@ func TierReadRejectedCollectorForTest() prometheus.Collector { return tierReadRe
 // It is what GetCurrentTier returns the Tier of, and the only thing a package
 // that needs "which tier is this deployment entitled to" should call.
 func ReadCurrentTier(ctx context.Context) TierRead {
+	// A licence resolved at boot from a non-key source (the AWS Marketplace
+	// entitlement, ADR-076) answers first. Unset - every key-source process -
+	// falls through to exactly the read below.
+	if l, ok := processlicence.Get(); ok {
+		return TierRead{Tier: Tier(l.Tier), Resolved: true}
+	}
 	return readTier(ctx, os.Getenv("AXONFLOW_LICENSE_KEY"), time.Now())
 }
 

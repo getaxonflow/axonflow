@@ -51,6 +51,13 @@ func (a *WCPPolicyAdapter) EvaluateStepGate(ctx context.Context, step *workflow_
 	// because nothing was wired is an outage answering as a governance
 	// decision. The request is still built the same way, because the fact
 	// producer reads exactly the fields the dynamic matcher read.
+	// #4786: a step naming a voice-gated tool is denied on this plane, with
+	// no queue row (voiceGateDenial); WCP names a tool and no server.
+	if step.ToolContext != nil {
+		if reason := voiceGateDenial(ctx, step.OrgID, step.TenantID, "", step.ToolContext.ToolName); reason != "" {
+			return stepGateBlocked(reason, []string{voiceGatePlaneUnsupported})
+		}
+	}
 	req := a.convertToOrchestratorRequest(step)
 	evaluation, result := stepGateEvaluationFor(ctx, step, req)
 

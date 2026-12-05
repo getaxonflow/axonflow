@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // FieldRedactor applies redactions to content based on matched policies.
@@ -44,12 +45,11 @@ func NewFieldRedactor() *FieldRedactor {
 func (r *FieldRedactor) registerDefaultStrategies() {
 	// Mask strategy: Replace middle characters with asterisks
 	r.strategies[StrategyMask] = func(value, piiType string) string {
-		length := len(value)
-		if length <= 4 {
-			return strings.Repeat("*", length)
+		if len(value) <= 4 {
+			return strings.Repeat("*", len(value))
 		}
 		// Keep first and last character, mask middle
-		return value[:1] + strings.Repeat("*", length-2) + value[length-1:]
+		return keepEnds(value, 1)
 	}
 
 	// Partial strategy: Show first 2 and last 2 characters
@@ -59,9 +59,9 @@ func (r *FieldRedactor) registerDefaultStrategies() {
 			return strings.Repeat("*", length)
 		}
 		if length <= 6 {
-			return value[:1] + strings.Repeat("*", length-2) + value[length-1:]
+			return keepEnds(value, 1)
 		}
-		return value[:2] + strings.Repeat("*", length-4) + value[length-2:]
+		return keepEnds(value, 2)
 	}
 
 	// Remove strategy: Replace with typed placeholder
@@ -81,6 +81,30 @@ func (r *FieldRedactor) registerDefaultStrategies() {
 		hash := sha256.Sum256([]byte(value))
 		return fmt.Sprintf("TOKEN_%s_%s", strings.ToUpper(piiType), hex.EncodeToString(hash[:])[:6])
 	}
+}
+
+// keepEnds keeps the first and the last n CHARACTERS of value and replaces
+// every byte between them with an asterisk, so the result has the byte length
+// of value (mergedReplacement merges overlapping masks byte by byte) and is
+// valid UTF-8 whatever value holds. The strategies sliced bytes before: a
+// match ending on a multi-byte character (a UPI id followed by an em dash, a
+// danda or a no-break space, #5036 R3) kept only the character's last byte,
+// which is invalid UTF-8. For ASCII the result is what it always was.
+func keepEnds(value string, n int) string {
+	head := 0
+	for i := 0; i < n && head < len(value); i++ {
+		_, size := utf8.DecodeRuneInString(value[head:])
+		head += size
+	}
+	tail := len(value)
+	for i := 0; i < n && tail > head; i++ {
+		_, size := utf8.DecodeLastRuneInString(value[:tail])
+		tail -= size
+	}
+	if tail <= head {
+		return strings.Repeat("*", len(value))
+	}
+	return value[:head] + strings.Repeat("*", tail-head) + value[tail:]
 }
 
 // Apply applies redactions to content based on the redaction plans.

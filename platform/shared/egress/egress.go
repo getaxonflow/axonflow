@@ -50,6 +50,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"sort"
 	"strings"
@@ -139,6 +140,14 @@ const (
 	// RangeIPv6Documentation is 2001:db8::/32 (RFC 3849). Rejected by none of
 	// the nine pre-#3104 classifiers; closed here.
 	RangeIPv6Documentation Range = "ipv6-documentation"
+
+	// RangeIPv6InstanceMetadata is fd00:ec2::254/128, the EC2 instance
+	// metadata service's IPv6 address. It sits inside fc00::/7, so without
+	// its own name it would classify as RangeULA, and every policy that
+	// exempts ULA (VoiceDetectorInNetwork, TranscriberInNetwork) would let a
+	// surface reach the metadata service over IPv6. It precedes RangeULA in
+	// the table and no policy exempts it (#5055 R3 F2).
+	RangeIPv6InstanceMetadata Range = "ipv6-instance-metadata"
 )
 
 // entry binds a CIDR to the Range it is reported as. Order in table matters:
@@ -191,6 +200,7 @@ var table = []entry{
 
 	// IPv6
 	{RangeLinkLocal, mustCIDR("fe80::/10")},
+	{RangeIPv6InstanceMetadata, mustCIDR("fd00:ec2::254/128")},
 	{RangeULA, mustCIDR("fc00::/7")},
 	{RangeLinkLocalMulticast, mustCIDR("ff02::/16")},
 	{RangeMulticast, mustCIDR("ff00::/8")},
@@ -410,6 +420,93 @@ var CallbackEgress = NewPolicy("callback-egress")
 // 64:ff9b::7f00:1), because embeddedIPv4 reports the range of the address
 // actually reached. Exempting a range means exempting it in every encoding.
 var OIDCLiteral = NewPolicy("oidc-literal", RangeLoopback)
+
+// VoiceDetectorInNetwork governs the voice-risk endpoint detector, the one
+// surface that streams call audio to a scoring service (ADR-075 section 4).
+// Its audio_egress is declared_in_network, so the reachable set is the
+// opposite of a callback's: the detector is expected to sit on the agent's own
+// host or private network, and a public address is refused by the surface's
+// allowlist rather than by this table.
+//
+// It exempts exactly the three in-network ranges: RangeLoopback (a sidecar in
+// the same task), RangeRFC1918 and RangeULA (a service in the VPC). Every
+// other named range stays blocked whatever the operator's
+// AXONFLOW_VOICE_DETECTOR_ALLOWED_CIDRS says, most importantly RangeLinkLocal
+// (the instance metadata service) and RangeCGNAT. The operator's list can
+// narrow what this policy permits, never widen it into a blocked range.
+var VoiceDetectorInNetwork = NewPolicy("voice-detector-in-network", RangeLoopback, RangeRFC1918, RangeULA)
+
+// TranscriberInNetwork governs the speech-to-text client of the builtin and
+// endpoint transcribers (ADR-077 section 3, #4976): the clip and its
+// transcript go to a sidecar in the same task or a service in the customer's
+// network, never a public address. Its audio_egress is declared_in_network,
+// like the voice detector's, so it exempts the same three in-network ranges
+// (RangeLoopback, RangeRFC1918, RangeULA); the transcriber's
+// AXONFLOW_TRANSCRIBER_ALLOWED_CIDRS can narrow that set, never widen it into
+// a blocked range. It is a separate policy, not VoiceDetectorInNetwork reused,
+// so `grep egress.TranscriberInNetwork` finds this surface and a change to one
+// surface's reachable set is a visible edit, not a side effect on the other.
+var TranscriberInNetwork = NewPolicy("transcriber-in-network", RangeLoopback, RangeRFC1918, RangeULA)
+
+// InExemptRange reports whether ip falls in a named range this policy exempts.
+// It is the positive half of the policy, for a surface whose default
+// reachable set is "the ranges I exempt" rather than "everything not blocked"
+// (VoiceDetectorInNetwork with no operator allowlist). Fail-closed: a nil,
+// malformed or unnamed (public) address is not in an exempt range.
+func (p Policy) InExemptRange(ip net.IP) bool {
+	if len(ip) != net.IPv4len && len(ip) != net.IPv6len {
+		return false
+	}
+	r, ok := Classify(ip)
+	return ok && p.exempt[r]
+}
+
+// PrefixWithinExempt reports whether EVERY address of pfx is in a range this
+// policy exempts: pfx lies inside one exempt table entry, and no entry of a
+// range the policy does not exempt overlaps it. It is the check an operator
+// allowlist entry must pass on a surface whose allowlist may only narrow the
+// policy's exempt set (VoiceDetectorInNetwork): 128.0.0.0/1, 8.8.8.0/24 or
+// 2000::/3 contain addresses in no exempt range, and an in-network-looking
+// prefix that holds a blocked range (a v6 prefix around the instance metadata
+// service) holds a blocked address.
+//
+// Fail-closed: an invalid prefix, a zoned one, and an IPv4-mapped IPv6 prefix
+// (write it as IPv4) are not within any exempt range.
+func (p Policy) PrefixWithinExempt(pfx netip.Prefix) bool {
+	if !pfx.IsValid() || pfx.Addr().Zone() != "" || pfx.Addr().Is4In6() {
+		return false
+	}
+	pfx = pfx.Masked()
+	inside := false
+	for _, list := range [][]entry{preUnwrap, table} {
+		for _, e := range list {
+			ep, ok := entryPrefix(e)
+			if !ok || ep.Addr().Is4() != pfx.Addr().Is4() {
+				continue
+			}
+			if !p.exempt[e.r] {
+				if ep.Overlaps(pfx) {
+					return false
+				}
+				continue
+			}
+			if ep.Bits() <= pfx.Bits() && ep.Contains(pfx.Addr()) {
+				inside = true
+			}
+		}
+	}
+	return inside
+}
+
+// entryPrefix converts a table entry's CIDR to a netip.Prefix.
+func entryPrefix(e entry) (netip.Prefix, bool) {
+	a, ok := netip.AddrFromSlice(e.cidr.IP)
+	if !ok {
+		return netip.Prefix{}, false
+	}
+	ones, _ := e.cidr.Mask.Size()
+	return netip.PrefixFrom(a.Unmap(), ones), true
+}
 
 // AllowPrivateFromEnv reports whether a per-surface escape hatch is engaged,
 // and emits a loud WARN naming every range the bypass re-permits.

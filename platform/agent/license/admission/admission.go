@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"axonflow/platform/agent/license"
+	"axonflow/platform/shared/licence/processlicence"
 )
 
 // Dimension names what is being admitted. The string is the metric label, the
@@ -528,7 +529,7 @@ func New(ledger Ledger, opts ...Option) *Admitter {
 	a := &Admitter{
 		ledger:  ledger,
 		reader:  license.ReadCurrentTier,
-		limits:  license.GetTierLimits,
+		limits:  limitsWithProcessLicence,
 		seen:    newSeenSet(DefaultSeenSetCap),
 		timeout: DefaultLedgerTimeout,
 		memoTTL: DefaultTierMemoTTL,
@@ -996,6 +997,10 @@ func Editions() []string {
 // licenceState folds a TierRead onto the four named states.
 func licenceState(r license.TierRead) string {
 	switch {
+	case r.Resolved:
+		// ADR-076: a licence resolved at boot from the AWS Marketplace
+		// entitlement is a valid licence, not an absent one.
+		return LicenceValid
 	case !r.KeyPresent:
 		return LicenceAbsent
 	case r.Rejected && r.ReasonClass == license.TierReadRejectedExpired:
@@ -1339,3 +1344,27 @@ func (a *Admitter) Close(ctx context.Context) int {
 // unlimited-tier record, a refusal audit row) has finished. For tests and a
 // graceful shutdown; production never waits on telemetry.
 func (a *Admitter) WaitForRecording() { a.recording.Wait() }
+
+// limitsWithProcessLicence is license.GetTierLimits, except that a licence
+// resolved at boot from a non-key source (the AWS Marketplace entitlement,
+// ADR-076 §2) carries its own node ceiling: Marketplace resolves to
+// TierEnterprise, whose tier default is unlimited, and the purchased tier's
+// 4/10/50 replaces it. With no such licence this is GetTierLimits exactly.
+func limitsWithProcessLicence(tier license.Tier) license.TierLimits {
+	l := license.GetTierLimits(tier)
+	if pl, ok := processlicence.Get(); ok && pl.MaxNodes > 0 && license.Tier(pl.Tier) == tier {
+		l.MaxNodes = pl.MaxNodes
+	}
+	return l
+}
+
+// ProcessLicenceFingerprint is the licence fingerprint both wirings (agent and
+// orchestrator) stamp into the one ledger: the resolved non-key licence's own
+// fingerprint when one is set (ADR-076), otherwise LicenceFingerprint of the
+// key exactly as before. Never the key itself.
+func ProcessLicenceFingerprint(key string) string {
+	if pl, ok := processlicence.Get(); ok {
+		return pl.Fingerprint
+	}
+	return LicenceFingerprint(key)
+}

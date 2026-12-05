@@ -195,6 +195,16 @@ func TestValidatePAN(t *testing.T) {
 		{"Too short", "ABCPD123E", "", false, 0},
 		{"Too long", "ABCPD12345E", "", false, 0},
 		{"Letter in digits", "ABCPDABCDE", "", false, 0},
+
+		// #5061: the seed pattern's label alternative hands the validator the
+		// label with the value. The value after it gets the bare checks.
+		{"Labelled with a colon", "PAN: ABCPE1234F", "", true, 0.95},
+		{"Labelled with a space", "PAN ABCPE1234F", "", true, 0.95},
+		{"Labelled, no space", "PAN:ABCPE1234F", "", true, 0.95},
+		{"Labelled, lower case", "pan: abcpe1234f", "", true, 0.95},
+		{"Labelled, invalid 4th char", "PAN: ABCXE1234F", "", false, 0},
+		{"Labelled, digits only", "PAN: 1234567890", "", false, 0},
+		{"Labelled, too short", "PAN: ABCPE123F", "", false, 0},
 	}
 
 	for _, tt := range tests {

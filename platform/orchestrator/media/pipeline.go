@@ -5,6 +5,7 @@ package media
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -91,6 +92,17 @@ func (p *Pipeline) AnalyzeMedia(ctx context.Context, requestID string, media []M
 		return nil, nil
 	}
 
+	// Audio samples are not kept past this call, on ANY path out of it: a
+	// validation failure after an audio item was decoded, a registry error,
+	// an earlier item's fail-closed error, a panic (ADR-077 section 8).
+	defer func() {
+		for i := range media {
+			if media[i].Modality() == ModalityAudio {
+				media[i].WipeAudio()
+			}
+		}
+	}()
+
 	// Validate all media items first
 	if err := ValidateMediaList(media); err != nil {
 		return nil, err
@@ -104,7 +116,7 @@ func (p *Pipeline) AnalyzeMedia(ctx context.Context, requestID string, media []M
 		if err != nil {
 			p.logger.Printf("Failed to get analyzers: %v", err)
 			// Fail-open: continue with empty analyzer list
-			if p.validator.GetEnforcementStrategy(ctx) == EnforcementFailOpen {
+			if p.validator.GetEnforcementStrategy(ctx) == EnforcementFailOpen && !carriesAudio(media) {
 				return p.buildEmptyResults(media), nil
 			}
 			return nil, fmt.Errorf("failed to get analyzers: %w", err)
@@ -113,7 +125,7 @@ func (p *Pipeline) AnalyzeMedia(ctx context.Context, requestID string, media []M
 
 	if len(analyzers) == 0 {
 		p.logger.Println("No analyzers registered")
-		if p.validator.GetEnforcementStrategy(ctx) == EnforcementFailClosed {
+		if p.validator.GetEnforcementStrategy(ctx) == EnforcementFailClosed || carriesAudio(media) {
 			return nil, &MediaError{Code: ErrMediaAnalysisFailed, Message: "no analyzers available and enforcement is fail-closed"}
 		}
 		return p.buildEmptyResults(media), nil
@@ -122,9 +134,13 @@ func (p *Pipeline) AnalyzeMedia(ctx context.Context, requestID string, media []M
 	results := make([]*AggregatedMediaResult, len(media))
 
 	for i := range media {
-		result, err := p.analyzeOne(ctx, i, &media[i], analyzers)
+		result, err := p.analyzeOne(ctx, i, &media[i], analyzersFor(analyzers, media[i].Modality()))
+		if media[i].Modality() == ModalityAudio {
+			// The samples are not kept past their analysis (ADR-077 section 8).
+			media[i].WipeAudio()
+		}
 		if err != nil {
-			if p.validator.GetEnforcementStrategy(ctx) == EnforcementFailOpen {
+			if p.strategyFor(ctx, &media[i]) == EnforcementFailOpen {
 				p.logger.Printf("Analysis failed for media[%d], continuing (fail-open): %v", i, err)
 				results[i] = p.buildEmptyResult(i, &media[i])
 				results[i].AddWarning(WarnMediaAnalysisFailed, fmt.Sprintf("analysis failed: %v", err))
@@ -146,6 +162,10 @@ func (p *Pipeline) AnalyzeMedia(ctx context.Context, requestID string, media []M
 // analyzeOne runs all analyzers against a single media item and aggregates results.
 func (p *Pipeline) analyzeOne(ctx context.Context, index int, mc *MediaContent, analyzers []MediaAnalyzer) (*AggregatedMediaResult, error) {
 	start := time.Now()
+
+	if mc.Modality() == ModalityAudio {
+		return p.analyzeAudio(ctx, index, mc, analyzers, start)
+	}
 
 	// Compute SHA-256 hash (also pre-fetches and caches URL data for URL sources)
 	hash, hashErr := mc.ComputeSHA256()
@@ -409,4 +429,82 @@ func (p *Pipeline) buildEmptyResult(index int, mc *MediaContent) *AggregatedMedi
 	}
 	r.AddWarning(WarnMediaNoAnalyzers, "no analyzers available")
 	return r
+}
+
+// carriesAudio reports whether any item is audio.
+func carriesAudio(media []MediaContent) bool {
+	for i := range media {
+		if media[i].Modality() == ModalityAudio {
+			return true
+		}
+	}
+	return false
+}
+
+// analyzersFor keeps the analyzers that accept a modality.
+func analyzersFor(all []MediaAnalyzer, m Modality) []MediaAnalyzer {
+	out := make([]MediaAnalyzer, 0, len(all))
+	for _, a := range all {
+		if AcceptsModality(a, m) {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// strategyFor is the enforcement strategy for one item: the tier's for an
+// image, and fail-closed for audio in every tier (ADR-077 section 6).
+func (p *Pipeline) strategyFor(ctx context.Context, mc *MediaContent) EnforcementStrategy {
+	if mc.Modality() == ModalityAudio {
+		return EnforcementFailClosed
+	}
+	return p.validator.GetEnforcementStrategy(ctx)
+}
+
+// analyzeAudio governs one audio item. Unlike an image, nothing about it is
+// best-effort: no audio analyzer, any analyzer error, text that was not
+// scanned, a cancelled context, or no reference key is an error, which the
+// caller refuses in every tier. The item carries its keyed reference, never
+// its plain SHA-256.
+func (p *Pipeline) analyzeAudio(ctx context.Context, index int, mc *MediaContent, analyzers []MediaAnalyzer, start time.Time) (*AggregatedMediaResult, error) {
+	if len(analyzers) == 0 {
+		return nil, audioFailure(ReasonAudioNotGoverned)
+	}
+	pcm, ok := mc.AudioPCM()
+	if !ok {
+		return nil, audioFailure(ReasonAudioRejected)
+	}
+	ref, err := AudioRef(pcm)
+	if err != nil {
+		return nil, audioFailure(ReasonAudioReferenceUnavailable)
+	}
+	result := &AggregatedMediaResult{MediaIndex: index, Modality: ModalityAudio, AudioRef: ref, ContentSafe: true}
+	for _, a := range analyzers {
+		if err := ctx.Err(); err != nil {
+			return nil, audioFailure(ReasonTranscriberTimeout)
+		}
+		ar, err := a.Analyze(ctx, *mc)
+		if err != nil {
+			var me *MediaError
+			if errors.As(err, &me) && me.Code == ErrMediaAnalysisFailed {
+				return nil, err
+			}
+			return nil, audioFailure(ReasonTranscriberMalformed)
+		}
+		if ar == nil || textUnscanned(ar) || !ar.PIIScanned {
+			return nil, audioFailure(ReasonTranscriptPIIScanNotRun)
+		}
+		result.AnalyzerResults = append(result.AnalyzerResults, *ar)
+		result.EstimatedCostUSD += ar.EstimatedCostUSD
+		if ar.Transcript != nil && result.Transcript == nil {
+			t := *ar.Transcript
+			result.Transcript = &t
+		}
+	}
+	sort.Slice(result.AnalyzerResults, func(i, j int) bool {
+		return result.AnalyzerResults[i].AnalyzerName < result.AnalyzerResults[j].AnalyzerName
+	})
+	p.aggregateSignals(result)
+	result.AnalysisTimeMs = time.Since(start).Milliseconds()
+	return result, nil
 }

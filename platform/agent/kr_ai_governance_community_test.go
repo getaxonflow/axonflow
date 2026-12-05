@@ -25,10 +25,11 @@ func TestACommunityBuildCarriesNoKoreanPack(t *testing.T) {
 		t.Fatalf("installKRAIGovernance(nil) = %v", err)
 	}
 	obs := &sharedpolicy.Observation{Rows: []sharedpolicy.DetectorFact{{PolicyID: "kr_ai_applicability_review", Ran: true, Matched: false}}}
+	var rec decisionPackRecord
 	packs, resolved, got, err := resolveKRAIGovernancePolicy(context.Background(), "org", "tenant", DecisionStageTool,
 		DecisionTarget{Type: "tool", Server: "payments-service", Tool: "payments-service.authorize_top_up"},
-		map[string]interface{}{"kr_ai_governance": map[string]interface{}{"jurisdiction": "KR"}}, obs)
-	if packs != nil || resolved || got != obs || err != nil {
+		map[string]interface{}{"kr_ai_governance": map[string]interface{}{"jurisdiction": "KR"}}, obs, &rec)
+	if packs != nil || resolved || got != obs || err != nil || rec != (decisionPackRecord{}) {
 		t.Fatalf("resolveKRAIGovernancePolicy = %v, %v, %v, %v; want nothing resolved and the observation untouched", packs, resolved, got, err)
 	}
 }

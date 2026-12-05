@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import datetime
 import contextlib
 import hashlib
 import importlib.util
@@ -244,7 +245,23 @@ def validate_native_scanner_platform(script: str) -> None:
             "unset SYFT_REGISTRY_AUTH_AUTHORITY SYFT_REGISTRY_AUTH_USERNAME SYFT_REGISTRY_AUTH_PASSWORD",
         )
     )
-    if trivy < 0 or syft < 0 or not syft_auth:
+    grype = script.find(
+        '"$GRYPE_IMAGE" \\\n    "registry:${repository}@${child_digest}" --platform '
+        + platform
+    )
+    grype_auth = all(
+        token in script
+        for token in (
+            'export GRYPE_REGISTRY_AUTH_AUTHORITY="$registry"',
+            "export GRYPE_REGISTRY_AUTH_USERNAME=AWS",
+            'GRYPE_REGISTRY_AUTH_PASSWORD="$(aws ecr get-login-password)"',
+            "-e GRYPE_REGISTRY_AUTH_PASSWORD -e GRYPE_DB_CACHE_DIR=/cache",
+            "unset GRYPE_REGISTRY_AUTH_AUTHORITY GRYPE_REGISTRY_AUTH_USERNAME GRYPE_REGISTRY_AUTH_PASSWORD",
+            '--grype-report "$root/grype-raw.json"',
+            '--grype-exceptions "$PWD/infrastructure/ci-down-release/grype-exceptions.json"',
+        )
+    )
+    if trivy < 0 or syft < 0 or grype < 0 or not syft_auth or not grype_auth:
         raise AssertionError(
             "native scanners do not bind the remote image to the native platform and registry auth"
         )
@@ -269,6 +286,14 @@ def validate(
         "source_location": (
             "https://github.com/getaxonflow/axonflow-enterprise.git"
         ),
+        "grype_image": (
+            "ghcr.io/anchore/grype@sha256:"
+            "661583704a253c0448ed63998b5ea2cd9d5a76ee71eedc4aed439b8ce3e93a1c"
+        ),
+        "grype_release_url": (
+            "https://github.com/anchore/grype/releases/tag/v0.122.1"
+        ),
+        "grype_version": "0.122.1",
         "stack_name": "axonflow-v115-ci-down-release-builders",
         "syft_image": (
             "docker.io/anchore/syft@sha256:"
@@ -295,6 +320,7 @@ def validate(
         "SourceLocation": "source_location",
         "TrivyImage": "trivy_image",
         "SyftImage": "syft_image",
+        "GrypeImage": "grype_image",
     }
     for parameter, packet_key in parameter_pins.items():
         value = packet[packet_key]
@@ -557,6 +583,7 @@ def validate(
     native_script = (ROOT / "infrastructure/ci-down-release/run-native-phase.sh").read_text()
     validate_native_scanner_platform(native_script)
     validate_native_child_digest_is_the_platform_manifest(native_script)
+    validate_native_build_args_refuse_the_test_transcriber(native_script)
     promoter = (
         ROOT / "infrastructure/ci-down-release/run-promoter-phase.sh"
     ).read_text()
@@ -584,6 +611,36 @@ def validate(
             "promotion does not retain signed reservation evidence before registry mutation"
         )
     validate_promoter_keeps_sealed_index(promoter)
+
+
+REFUSE_TEST_TAGS_START = '  for arg in "${args[@]}"; do\n'
+REFUSE_TEST_TAGS_END = "  done\n"
+
+
+def validate_native_build_args_refuse_the_test_transcriber(native: str) -> None:
+    """ADR-077 T3a-3: the native build refuses any build arg that would link
+    the test transcriber (EXTRA_GO_TAGS, transcribe_testtranscriber), checked
+    after the last arg is added and before the build, and the check works."""
+    start = native.find(REFUSE_TEST_TAGS_START)
+    last_arg = native.rfind("args+=(")
+    build = native.find("docker buildx build --builder ci-down-native")
+    if start < 0 or not (0 <= last_arg < start < build):
+        raise AssertionError(
+            "the native build does not refuse the test transcriber's build args after the last args+= and before the build"
+        )
+    end = native.find(REFUSE_TEST_TAGS_END, start)
+    block = native[start : end + len(REFUSE_TEST_TAGS_END)]
+    for needle in ("*EXTRA_GO_TAGS*", "*transcribe_testtranscriber*", "exit 1"):
+        if needle not in block:
+            raise AssertionError(f"the test transcriber refusal does not carry {needle}")
+    def run(*args: str) -> int:
+        script = "args=(" + " ".join(repr(a) for a in args) + ")\n" + block
+        return subprocess.run(["bash", "-c", script], capture_output=True).returncode
+    if run("--build-arg", "SOURCE_DATE_EPOCH=1", "--build-arg", "EDITION=enterprise") != 0:
+        raise AssertionError("the test transcriber refusal refuses an ordinary release build")
+    for bad in ("EXTRA_GO_TAGS=transcribe_testtranscriber", "EXTRA_GO_TAGS=", "GOFLAGS=-tags=transcribe_testtranscriber"):
+        if run("--build-arg", "EDITION=enterprise", "--build-arg", bad) == 0:
+            raise AssertionError(f"the test transcriber refusal lets --build-arg {bad} through")
 
 
 def validate_native_child_digest_is_the_platform_manifest(native: str) -> None:
@@ -649,6 +706,133 @@ def validate_promoter_keeps_sealed_index(promoter: str) -> None:
         )
 
 
+def grype_fixture(child_digest: str, matches: list, version: str = "0.122.1") -> dict:
+    return {
+        "descriptor": {
+            "name": "grype",
+            "version": version,
+            "db": {"status": {"built": "2026-12-01T06:28:10Z", "schemaVersion": "v6.1.10", "valid": True}},
+        },
+        "matches": matches,
+        "source": {
+            "type": "image",
+            "target": {
+                "architecture": "amd64",
+                "layers": [{"digest": "sha256:" + "5" * 64}],
+                "manifestDigest": child_digest,
+                "os": "linux",
+            },
+        },
+    }
+
+
+def grype_match(vid: str, severity: str, purl: str, state: str = "fixed", related: tuple = ()) -> dict:
+    name, version = purl.split("/", 1)[1].rsplit("@", 1)
+    return {
+        "artifact": {"name": name, "purl": purl, "version": version},
+        "relatedVulnerabilities": [{"id": r} for r in related],
+        "vulnerability": {"fix": {"state": state}, "id": vid, "severity": severity},
+    }
+
+
+class GrypeGateTest(unittest.TestCase):
+    """#5016: the second release scanner refuses HIGH/CRITICAL with a published fix."""
+
+    child = "sha256:" + "2" * 64
+    now = __import__("datetime").datetime(2026, 12, 2, tzinfo=__import__("datetime").timezone.utc)
+
+    def gate(self, matches, exceptions=None, report=None):
+        provider = load_provider()
+        return provider.grype_gate(
+            report or grype_fixture(self.child, matches),
+            {"exceptions": exceptions or []},
+            "amd64",
+            self.child,
+            self.now,
+        )
+
+    def test_real_v1170_agent_shape_is_refused(self) -> None:
+        brotli = grype_match("GO-2026-6888", "Critical", "pkg:golang/github.com/andybalholm/brotli@v1.2.0", related=("CVE-2026-111497",))
+        with self.assertRaisesRegex(ValueError, "1 CRITICAL, 0 HIGH and 0 UNKNOWN"):
+            self.gate([brotli])
+
+    def test_unfixed_is_listed_not_gated(self) -> None:
+        report, _, _ = self.gate([grype_match("CVE-2026-1", "High", "pkg:golang/x/y@v1.0.0", state="not-fixed")])
+        self.assertEqual(report["unfixed"], [{"id": "CVE-2026-1", "package": "x/y", "severity": "High", "version": "v1.0.0"}])
+        self.assertEqual((report["critical_fixable"], report["high_fixable"], report["status"]), (0, 0, "clean"))
+
+    def test_reviewed_exception_by_alias_applies_until_it_expires(self) -> None:
+        purl = "pkg:golang/github.com/openfga/openfga@v1.18.3"
+        match = grype_match("GHSA-xxxx", "High", purl, related=("CVE-2026-137181",))
+        entry = {"id": "CVE-2026-137181", "purl": purl, "expires": "2026-12-31", "statement": "reviewed"}
+        report, _, _ = self.gate([match], [entry])
+        self.assertEqual(report["excepted"][0]["expires"], "2026-12-31")
+        with self.assertRaisesRegex(ValueError, "0 CRITICAL, 1 HIGH"):
+            self.gate([match], [{**entry, "expires": "2026-12-01"}])
+        with self.assertRaisesRegex(ValueError, "0 CRITICAL, 1 HIGH"):
+            self.gate([match], [{**entry, "purl": "pkg:golang/github.com/openfga/openfga@v1.18.4"}])
+
+    def test_binding_version_and_database_are_required(self) -> None:
+        with self.assertRaisesRegex(ValueError, "not bound"):
+            self.gate([], report=grype_fixture("sha256:" + "9" * 64, []))
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            self.gate([], report=grype_fixture(self.child, [], version="0.120.0"))
+        stale = grype_fixture(self.child, [])
+        stale["descriptor"]["db"]["status"]["valid"] = False
+        with self.assertRaisesRegex(ValueError, "valid vulnerability database"):
+            self.gate([], report=stale)
+        empty = grype_fixture(self.child, [])
+        empty["source"]["target"]["layers"] = []
+        with self.assertRaisesRegex(ValueError, "no image layers"):
+            self.gate([], report=empty)
+
+    def test_severity_is_the_highest_of_the_match_and_its_aliases(self) -> None:
+        purl = "pkg:golang/github.com/andybalholm/brotli@v1.2.0"
+        unknown_primary = grype_match("GHSA-c9gr-gmg4-2vqv", "Unknown", purl)
+        unknown_primary["relatedVulnerabilities"] = [{"id": "CVE-2026-111497", "severity": "Critical"}]
+        with self.assertRaisesRegex(ValueError, "1 CRITICAL, 0 HIGH and 0 UNKNOWN"):
+            self.gate([unknown_primary])
+        medium_primary = grype_match("GHSA-x", "Medium", "pkg:golang/x/y@v1.0.0")
+        medium_primary["relatedVulnerabilities"] = [{"id": "CVE-2026-2", "severity": "High"}]
+        with self.assertRaisesRegex(ValueError, "0 CRITICAL, 1 HIGH"):
+            self.gate([medium_primary])
+
+    def test_a_fixable_unknown_is_refused_and_an_unfixed_one_listed(self) -> None:
+        with self.assertRaisesRegex(ValueError, "1 UNKNOWN-severity"):
+            self.gate([grype_match("GHSA-u", "Unknown", "pkg:golang/x/y@v1.0.0")])
+        report, _, _ = self.gate([grype_match("GHSA-u", "Unknown", "pkg:golang/x/y@v1.0.0", state="not-fixed")])
+        self.assertEqual(report["unfixed"][0]["severity"], "Unknown")
+
+    def test_platform_binding_is_each_required(self) -> None:
+        for key, value in (("os", "windows"), ("architecture", "arm64"), ("manifestDigest", "sha256:" + "8" * 64)):
+            report = grype_fixture(self.child, [])
+            report["source"]["target"][key] = value
+            with self.assertRaisesRegex(ValueError, "not bound"):
+                self.gate([], report=report)
+
+    def test_exceptions_need_id_purl_statement_and_a_short_lifetime(self) -> None:
+        entry = {"id": "CVE-1", "purl": "pkg:golang/x/y@v1.0.0", "expires": "2026-12-31", "statement": "reviewed"}
+        for missing in ("id", "purl", "statement"):
+            with self.assertRaisesRegex(ValueError, "lacks id, purl or statement"):
+                self.gate([], [{k: v for k, v in entry.items() if k != missing}])
+        with self.assertRaisesRegex(ValueError, "more than 90 days"):
+            self.gate([], [{**entry, "expires": "2027-03-03"}])
+        self.gate([], [{**entry, "expires": "2027-03-02"}])
+
+    def test_database_must_be_recent_and_parseable(self) -> None:
+        for built, message in (("2026-11-29T00:00:00Z", "stale"), ("yesterday", "unparseable"), ("2026-12-03T00:00:00Z", "future")):
+            report = grype_fixture(self.child, [])
+            report["descriptor"]["db"]["status"]["built"] = built
+            with self.assertRaisesRegex(ValueError, message):
+                self.gate([], report=report)
+
+    def test_repository_exceptions_file_is_reviewed(self) -> None:
+        data = json.loads((ROOT / "infrastructure/ci-down-release/grype-exceptions.json").read_text())
+        for entry in data["exceptions"]:
+            self.assertTrue(entry["statement"] and entry["purl"].startswith("pkg:") and entry["id"])
+            __import__("datetime").date.fromisoformat(entry["expires"])
+
+
 class ProviderInfrastructureTest(unittest.TestCase):
     def test_template_and_trust_policy_are_exactly_enabled(self) -> None:
         validate(load_template())
@@ -678,6 +862,27 @@ class ProviderInfrastructureTest(unittest.TestCase):
                 self.assertNotEqual(planted, script)
                 with self.assertRaisesRegex(AssertionError, "native platform"):
                     validate_native_scanner_platform(planted)
+
+    def test_the_native_build_refuses_the_test_transcriber(self) -> None:
+        script = (
+            ROOT / "infrastructure/ci-down-release/run-native-phase.sh"
+        ).read_text()
+        validate_native_build_args_refuse_the_test_transcriber(script)
+        start = script.find(REFUSE_TEST_TAGS_START)
+        end = script.find(REFUSE_TEST_TAGS_END, start) + len(REFUSE_TEST_TAGS_END)
+        block = script[start:end]
+        mutations = {
+            "removed": script.replace(block, "", 1),
+            "pattern weakened": script.replace("*EXTRA_GO_TAGS*|*transcribe_testtranscriber*)", "*transcribe_testtranscriber*)", 1),
+            "moved before the args": script.replace(block, "", 1).replace(
+                '  args=(--build-arg "SOURCE_DATE_EPOCH=$source_epoch")\n',
+                block + '  args=(--build-arg "SOURCE_DATE_EPOCH=$source_epoch")\n', 1),
+        }
+        for name, planted in mutations.items():
+            with self.subTest(plant=name):
+                self.assertNotEqual(planted, script)
+                with self.assertRaisesRegex(AssertionError, "test transcriber"):
+                    validate_native_build_args_refuse_the_test_transcriber(planted)
 
     def test_cross_signer_grant_is_rejected(self) -> None:
         planted = copy.deepcopy(load_template())
@@ -1202,6 +1407,11 @@ class ProviderInfrastructureTest(unittest.TestCase):
                 self.assertEqual([item["phase"] for item in jobs], ["child-build", "child-build", "index-seal", "post-index-receipt", "post-index-receipt"])
 
     def test_provider_emits_exact_bound_evidence_set(self) -> None:
+        # The evidence subcommand checks the grype database against the REAL
+        # clock (at most MAX_GRYPE_DB_AGE, 48 hours, old), unlike the gate tests,
+        # which pass a fixed `now`. A literal date here goes stale two days after
+        # it is written, so the scanner databases are dated an hour ago.
+        fresh = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             child_digest = f"sha256:{'2' * 64}"
@@ -1219,12 +1429,14 @@ class ProviderInfrastructureTest(unittest.TestCase):
                 )
             )
             (root / "trivy-version.json").write_text('{"Version":"0.70.0"}\n')
-            (root / "trivy-db.json").write_text(
-                '{"UpdatedAt":"2026-11-10T00:00:00Z"}\n'
-            )
+            (root / "trivy-db.json").write_text(json.dumps({"UpdatedAt": fresh}) + "\n")
             (root / "sbom.json").write_text(
                 '{"spdxVersion":"SPDX-2.3","packages":[]}\n'
             )
+            grype_report = grype_fixture(child_digest, [])
+            grype_report["descriptor"]["db"]["status"]["built"] = fresh
+            (root / "grype.json").write_text(json.dumps(grype_report))
+            (root / "grype-exceptions.json").write_text('{"exceptions": []}\n')
             out = root / "evidence"
             subprocess.run(
                 [
@@ -1248,7 +1460,11 @@ class ProviderInfrastructureTest(unittest.TestCase):
                     "--trivy-db",
                     str(root / "trivy-db.json"),
                     "--trivy-db-updated-at",
-                    "2026-11-10T00:00:00Z",
+                    fresh,
+                    "--grype-report",
+                    str(root / "grype.json"),
+                    "--grype-exceptions",
+                    str(root / "grype-exceptions.json"),
                     "--sbom",
                     str(root / "sbom.json"),
                     "--out-dir",
@@ -1260,6 +1476,9 @@ class ProviderInfrastructureTest(unittest.TestCase):
             self.assertEqual(
                 {item["type"] for item in manifest["evidence"]},
                 {
+                    "grype-db",
+                    "grype-report",
+                    "grype-version",
                     "provenance",
                     "quarantine-disposition",
                     "sbom",

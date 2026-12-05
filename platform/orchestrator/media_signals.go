@@ -33,23 +33,39 @@ var mediaSignalKeys = map[string][]string{
 // image with no analyzer registered - every shipped image - stated has_pii
 // false, nsfw_score 0 and the rest, and the five shipped sys_media_* controls
 // were decided on values no detector produced.
+//
+// Content safety, faces and document describe a picture: they APPLY to image
+// items only (ADR-077; #4976). They are decided over the image items alone, and
+// a request that carries no image item at all states them as "no image" (no
+// unsafe picture, no face, no document), exactly what a request with no media
+// states: an audio clip has no picture for them to be unknown about. An image
+// item they did not run on still leaves them UNKNOWN, beside audio or not.
+// PII and text apply to every item (an audio item's are its transcript's).
 func mediaSignalsFromResults(results []*media.AggregatedMediaResult) map[string]interface{} {
 	signals := map[string]interface{}{}
 	if len(results) == 0 {
 		return signals
 	}
-	ranOnAll := func(capability string) bool {
-		for _, r := range results {
+	images := make([]*media.AggregatedMediaResult, 0, len(results))
+	for _, r := range results {
+		if r == nil || r.Modality != media.ModalityAudio {
+			images = append(images, r)
+		}
+	}
+	ranOn := func(items []*media.AggregatedMediaResult, capability string) bool {
+		for _, r := range items {
 			if r == nil || !slices.Contains(r.Scanned, capability) {
 				return false
 			}
 		}
 		return true
 	}
+	ranOnAll := func(capability string) bool { return ranOn(results, capability) }
+	ranOnImages := func(capability string) bool { return ranOn(images, capability) }
 
-	if ranOnAll(media.ScanContentSafety) {
+	if ranOnImages(media.ScanContentSafety) {
 		nsfw, violence, safe := 0.0, 0.0, true
-		for _, r := range results {
+		for _, r := range images {
 			if r.NSFWScore > nsfw {
 				nsfw = r.NSFWScore
 			}
@@ -62,18 +78,18 @@ func mediaSignalsFromResults(results []*media.AggregatedMediaResult) map[string]
 		}
 		stateSignals(signals, media.ScanContentSafety, nsfw, violence, safe)
 	}
-	if ranOnAll(media.ScanFaces) {
+	if ranOnImages(media.ScanFaces) {
 		hasFaces, count, biometric := false, 0, false
-		for _, r := range results {
+		for _, r := range images {
 			hasFaces = hasFaces || r.HasFaces
 			count += r.FaceCount
 			biometric = biometric || r.HasBiometricData
 		}
 		stateSignals(signals, media.ScanFaces, hasFaces, count, biometric)
 	}
-	if ranOnAll(media.ScanDocument) {
+	if ranOnImages(media.ScanDocument) {
 		docType, sensitive := "", false
-		for _, r := range results {
+		for _, r := range images {
 			if r.DocumentType != "" {
 				docType = r.DocumentType
 			}

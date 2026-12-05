@@ -276,7 +276,7 @@ ARG PROMETHEUS_PLUGIN_VERSION=13.2.6
 ARG POSTGRES_PLUGIN_VERSION=13.0.5
 ENV GF_PLUGINS_PREINSTALL_DISABLED=true GF_PLUGINS_PREINSTALL_AUTO_UPDATE=false GF_PLUGINS_PLUGIN_ADMIN_ENABLED=false GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS=grafana-postgresql-datasource,prometheus GF_PLUGIN_CANVAS_AS_EXTERNAL=false
 USER root
-RUN apk upgrade --no-cache libssl3 libcrypto3
+RUN apk upgrade --no-cache libssl3 libcrypto3 zlib busybox busybox-binsh ssl_client
 RUN set -eux; case "${TARGETARCH}" in amd64) prometheus_sha="1384e582886998c505be71e33a7e6ab05eebb45aae5dd997a4bcfab478e6f503"; postgres_sha="094c42befc67a484381b78d385bf759b9166f27d27cdcc620503c0964b3ba270" ;; arm64) prometheus_sha="524b5825594ab292f09ea55bc005ad59ce9c51847725d5fdbc5ad3e23fb6c06c"; postgres_sha="7c1569c906d99b2ad49ef6ab8abe8b0bb3b679577c6f8a72bbc8b06b1460d4f0" ;; *) echo "unsupported release architecture: ${TARGETARCH}" >&2; exit 1 ;; esac; prometheus_archive="/tmp/prometheus.zip"; postgres_archive="/tmp/postgres.zip"; wget -q -O "${prometheus_archive}" "https://github.com/grafana/grafana-prometheus-datasource/releases/download/v${PROMETHEUS_PLUGIN_VERSION}/prometheus-${PROMETHEUS_PLUGIN_VERSION}.linux_${TARGETARCH}.zip"; wget -q -O "${postgres_archive}" "https://github.com/grafana/grafana-postgresql-datasource/releases/download/v${POSTGRES_PLUGIN_VERSION}/grafana-postgresql-datasource-${POSTGRES_PLUGIN_VERSION}.linux_${TARGETARCH}.zip"; echo "${prometheus_sha} ${prometheus_archive}" | sha256sum -c -; echo "${postgres_sha} ${postgres_archive}" | sha256sum -c -; unzip -q "${prometheus_archive}" -d /usr/share/grafana/data/plugins-bundled; unzip -q "${postgres_archive}" -d /usr/share/grafana/data/plugins-bundled; test -x "/usr/share/grafana/data/plugins-bundled/prometheus/gpx_grafana-prometheus-datasource_linux_${TARGETARCH}"; test -x "/usr/share/grafana/data/plugins-bundled/grafana-postgresql-datasource/gpx_grafana_postgresql_datasource_linux_${TARGETARCH}"; rm -f /usr/share/grafana/data/plugins-bundled/grafana-postgresql-datasource/MANIFEST.txt; rm -f /usr/share/grafana/data/plugins-bundled/grafana-postgresql-datasource/go_plugin_build_manifest; rm -f /usr/share/grafana/data/plugins-bundled/prometheus/MANIFEST.txt; rm -f /usr/share/grafana/data/plugins-bundled/prometheus/go_plugin_build_manifest; chown -R root:root /usr/share/grafana/data/plugins-bundled; chmod -R a-w /usr/share/grafana/data/plugins-bundled; rm -f "${prometheus_archive}" "${postgres_archive}"
 COPY --from=plugin-builder --chown=root:root --chmod=0555 /out/postgres/ /usr/share/grafana/data/plugins-bundled/grafana-postgresql-datasource/
 COPY --from=plugin-builder --chown=root:root --chmod=0555 /out/prometheus/ /usr/share/grafana/data/plugins-bundled/prometheus/
@@ -295,6 +295,10 @@ test "$(stage_text runtime-base)" = "${expected_runtime_base}" \
 expected_release="$(cat <<'GOLDEN'
 FROM runtime-base AS release
 COPY --from=plugin-builder --chown=root:root /out/modules/ /usr/share/grafana/modules/
+ARG AXONFLOW_VERSION
+ARG GIT_COMMIT=unknown
+ARG BUILD_DATE=unknown
+LABEL org.opencontainers.image.revision="${GIT_COMMIT}" org.opencontainers.image.version="${AXONFLOW_VERSION}" org.opencontainers.image.created="${BUILD_DATE}" org.opencontainers.image.source="https://github.com/getaxonflow/axonflow-enterprise"
 GOLDEN
 )"
 test "$(stage_text release)" = "${expected_release}" \

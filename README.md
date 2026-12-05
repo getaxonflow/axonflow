@@ -383,7 +383,7 @@ AxonFlow offers three tiers. Community is free with no license key. Evaluation i
 
 Org-wide policy authoring is an Enterprise capability, so the ceiling is 0 on Community and on Evaluation. Human principals, service principals and nodes are per-organization scale limits read from the licence key: a request that would admit a principal past the ceiling is refused with HTTP 402 and its own error code, and principals already admitted keep working. See [Licensing and Tier Limits](https://docs.getaxonflow.com/docs/deployment/licensing/?utm_source=readme_eval).
 
-[Get a free Evaluation license](https://getaxonflow.com/evaluation-license?utm_source=readme_eval) · [Run a paid production program](https://getaxonflow.com/design-partner?utm_source=readme_eval) · [Full feature matrix](https://docs.getaxonflow.com/docs/features/community-vs-enterprise/?utm_source=readme_eval)
+[Get a free Evaluation license](https://getaxonflow.com/evaluation-license?utm_source=readme_eval) · [Full feature matrix](https://docs.getaxonflow.com/docs/features/community-vs-enterprise/?utm_source=readme_eval)
 
 ### Stay on Community if:
 - Single team prototyping AI features
@@ -397,19 +397,6 @@ Org-wide policy authoring is an Enterprise capability, so the ceiling is 0 on Co
 - Need organization-wide policies (up to 5) and 14-day audit retention
 
 **Get your free Evaluation license:** https://getaxonflow.com/evaluation-license
-
-### Need a sponsored production decision?
-
-If you have one real workflow, a dated security or business requirement, written controls, and an executive sponsor, use the paid [Design Partner Program](https://getaxonflow.com/design-partner?utm_source=readme_eval). It is a bounded production path rather than another open-ended evaluation:
-
-- **Core:** 60 days, $2,000 public track or $4,000 confidential track
-- **Core + Fraud & Risk:** 75 days, $3,000 public track or $6,000 confidential track
-- Enterprise access for the single workflow and footprint agreed in the signed program plan
-- Weekly founder session, next-business-day acknowledgment and triage for production-impacting issues, and a fixed evidence readout
-- Expected production footprint, indicative conversion price, and procurement path established before the program begins
-- 100% of the fee credited against the first quarterly invoice when a commercial licence is signed within 30 days of program end
-
-The public track includes deployment-story collaboration subject to mutual written approval. The confidential paid pilot has no marketing obligations. All prices are subject to eligibility and a signed agreement.
 
 ### You need Enterprise when:
 
@@ -639,11 +626,8 @@ AxonFlow SDKs, plugins, and platform binaries (agent + orchestrator) emit an ano
 
 > **Evaluating AxonFlow for a real deployment?**
 >
-> Choose the path that fits:
 > - **Self-serve:** free 90-day [Evaluation License](https://getaxonflow.com/evaluation-license?utm_source=readme_platform_eval)
-> - **Sponsored production decision:** paid [Design Partner Program](https://getaxonflow.com/design-partner?utm_source=readme_platform)  -  one scoped workflow over 60 or 75 days, founder-led rollout support, upfront conversion pricing, and a fixed decision date; public track from $2,000 or confidential track from $4,000
->
-> Programs require a dated forcing event, written control requirements, a named executive sponsor, and a technical owner. Prices are subject to eligibility and a signed agreement. We reply within two business days.
+> - **Contact us:** email [sales@getaxonflow.com](mailto:sales@getaxonflow.com). We reply within two business days.
 
 > **Questions or feedback?**
 >
