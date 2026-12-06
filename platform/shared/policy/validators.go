@@ -389,47 +389,69 @@ func ValidateEmail(match string, context string) (bool, float64) {
 	return true, confidence
 }
 
-// ValidatePhone validates phone numbers.
-func ValidatePhone(match string, context string) (bool, float64) {
-	// Extract digits
-	digits := extractDigits(match)
+// phonePositiveContext is the words near a match that make it a phone number,
+// anywhere in the context window. phoneNegativeWord is the words that say the
+// number is something else; one counts only as the word directly before or
+// after the number ("Order 0412 345 678", "94105-1234 ZIP"), so a sentence
+// that names an order and then gives a phone number ("Order 7 shipped;
+// questions to +1 555-0142") still masks it. Both are whole words: as
+// substrings, "id" matched "paid", "said" and "video" (#5108).
+var (
+	phonePositiveContext = regexp.MustCompile(`(?i)\b(?:phone|tel|telephone|mobile|cell|contact|call(?:ed|ing|s)?|ring|whatsapp|fax|hp|handy|reach)\b`)
+	phoneNegativeWord    = regexp.MustCompile(`(?i)^(?:zip|postal|postcode|year|amount|price|cost|total|balance|id|guid|uuid|code|order|invoice|inv|tracking|reference|ref|serial|sku|account|acct|isbn|build|version)$`)
+	phoneWordBefore      = regexp.MustCompile(`([A-Za-z]+)[^A-Za-z]*$`)
+	phoneWordAfter       = regexp.MustCompile(`^[^A-Za-z]*([A-Za-z]+)`)
+)
 
-	// Must be 7-15 digits
+// phoneNeighbourIsNegative reports whether the word directly before or after
+// match in context says the number is not a phone number. Digits between the
+// word and the match are skipped: a pattern can match the tail of a longer
+// number ("105-1234" in "ZIP 94105-1234"), and the word names that number.
+func phoneNeighbourIsNegative(match, context string) bool {
+	i := strings.Index(context, match)
+	if i < 0 {
+		return false
+	}
+	before, after := context[:i], context[i+len(match):]
+	if m := phoneWordBefore.FindStringSubmatch(before); m != nil && phoneNegativeWord.MatchString(m[1]) {
+		return true
+	}
+	if m := phoneWordAfter.FindStringSubmatch(after); m != nil && phoneNegativeWord.MatchString(m[1]) {
+		return true
+	}
+	return false
+}
+
+// ValidatePhone validates phone numbers.
+//
+// A match is refused when its digits are not 7-15 (E.164 allows at most 15),
+// when every digit is the same, or when the word directly before or after it
+// says it is something else (a ZIP code, a price, a balance, an id, an order,
+// invoice or build number) and no word near it says it is a phone. An
+// international prefix (+CC) does not override that word: "price +1 234 567"
+// is a price.
+// The rule is a decision, not a score threshold: it was a 0.6-0.2 < 0.4 float
+// comparison, which held only because 0.6-0.2 is 0.39999999999999997 in
+// binary floating point (#5108).
+func ValidatePhone(match string, context string) (bool, float64) {
+	digits := extractDigits(match)
 	if len(digits) < 7 || len(digits) > 15 {
 		return false, 0
 	}
-
-	// Check for repeated digits (likely not a real phone number)
 	if allSameDigit(digits) {
 		return false, 0
 	}
-
-	// Calculate confidence
-	confidence := 0.6
-
-	lowerContext := strings.ToLower(context)
-	positiveIndicators := []string{"phone", "tel", "mobile", "cell", "contact", "call"}
-	for _, indicator := range positiveIndicators {
-		if strings.Contains(lowerContext, indicator) {
-			confidence = 0.85
-			break
-		}
-	}
-
-	// Negative indicators
-	negativeIndicators := []string{"zip", "postal", "year", "amount", "price", "id", "code"}
-	for _, indicator := range negativeIndicators {
-		if strings.Contains(lowerContext, indicator) {
-			confidence -= 0.2
-			break
-		}
-	}
-
-	if confidence < 0.4 {
+	positive := phonePositiveContext.MatchString(context)
+	negative := phoneNeighbourIsNegative(match, context)
+	switch {
+	case negative && !positive:
 		return false, 0
+	case positive && negative:
+		return true, 0.65
+	case positive:
+		return true, 0.85
 	}
-
-	return true, confidence
+	return true, 0.6
 }
 
 // ValidateIPAddress validates IPv4 addresses.

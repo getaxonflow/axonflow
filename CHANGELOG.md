@@ -10,6 +10,67 @@ community mirror, **Enterprise** changes are EE-only.
 
 ---
 
+## [11.9.1] - 2026-12-05: Patched performance-testing and case-workflows images, whole phone-number masking, and connector discovery on AxonFlow Hosted
+
+> **Patch over v11.9.0.** The reason for it: the `performance-testing` image, which in-VPC and AWS Marketplace installs run every 5 minutes, carried curl and busybox packages with HIGH and CRITICAL findings, and the `case-workflows` image carried an SQLite library with four HIGH findings. Both images are rebuilt on fixed packages. See Security.
+>
+> **AWS Marketplace workflow modules (Enterprise), groundwork only:** the agent can read the workflow-module dimensions of an AWS Marketplace contract and renew a contract-based module receipt. In 11.9.1 the AWS Marketplace template still refuses a stack that names a module, no signed module bundle ships, and the `support_refund` and `payment_exception` modules stay seller-assisted.
+>
+> **AxonFlow Hosted connector:** an MCP client can list the connector's tools before it signs in, a completed sign-in offers three first requests to try, each tool's description says when it fits, and `review_agent_setup` finds a password inside a database connection string.
+>
+> **Phone numbers (every edition):** the system PII rule masks international and national phone numbers whole. See Community, Fixed.
+>
+> **Migrations:** one core migration (198), which every deployment applies, and one Community SaaS migration (215), which AxonFlow Hosted applies. See Migration.
+
+### Security
+
+- **The `performance-testing` image runs on Alpine 3.25 (Enterprise).** Its runtime stage moves from a floating `alpine:3.22` to `alpine:3.25`, pinned by digest. On 3.22 the image carried curl 8.14.1-r4, with 35 HIGH and CRITICAL findings (9 CRITICAL), and busybox 1.37 with one MEDIUM finding, none of them fixable on that Alpine branch. 3.25 ships curl 8.23.0-r0 and busybox 1.38.0-r9. In-VPC and AWS Marketplace installs run this image every 5 minutes as their heartbeat, and the v11.8.x and v11.9.0 images carry the same curl findings, so those installs should upgrade.
+- **The `case-workflows` image carries `sqlite-libs` 3.54.1-r0 or later (Enterprise).** This fixes four HIGH findings (CVE-2026-119373, CVE-2026-119374, CVE-2026-119379 and CVE-2026-119586). The library comes with Python's runtime; the case-workflows service does not use SQLite itself. The image's build prints the installed version beside the floor, as it does for its other package floors.
+
+### Community
+
+#### Fixed
+
+- **The system phone rule masks international and national numbers whole.** `sys_pii_phone` read North American numbers and a `+` country code followed by one unbroken run of digits, so other groupings were missed or masked only on their tail (`+44 20 7946 0958` became `+44 20 7[PHONE]`, and `+91 98765 43210` was missed). It now also reads `+1` with ten unbroken digits or as `+1.ddd.ddd.dddd`; any other `+` country code (starting 2-9) with an optional `(0)` trunk and area code, followed by one to six digit groups split by a single space or dash; a national number with a trunk `0`, split by spaces or dashes; and an Indian mobile number written as five and five digits without its prefix. A date such as `05.12.2026` or `05-12-2026` is not read as a number. The phone validator still requires 7 to 15 digits, and now refuses a match only when the word directly before or after it calls it something else (a ZIP code, price, balance, id, order, invoice, tracking, reference, serial or build number, and similar) and no nearby word such as phone, call or contact says it is a phone. Words now match whole, so "paid" no longer counts as "id". `core/198` rewrites only the system row that still carries the previous pattern; an organization's own copy is untouched. This changes the system policy bundle digest. (#5108)
+
+### Enterprise
+
+#### Added
+
+- **AWS Marketplace workflow modules: groundwork for contract-based eligibility.** The agent can read the `support_refund` and `payment_exception` module dimensions from the buyer's AWS Marketplace licence in AWS License Manager (per-tier case caps are compiled in), and the module authority accepts an AWS Marketplace contract as a module's eligibility, recorded with a 72-hour receipt instead of a licence file. FinCrime is unchanged.
+  - When `AXONFLOW_MARKETPLACE_OUTCOME_MODULE`, `AXONFLOW_MARKETPLACE_OUTCOME_TENANT` and `AXONFLOW_MARKETPLACE_ELIGIBILITY_REF` are set, the agent renews the receipt daily from the contract. A refusal confirmed by two reads at least 65 minutes apart, or a lapsed core licence, revokes it; when License Manager does not answer, the current receipt runs out on its own. When the variables are unset, nothing changes. The renewal lives in `platform/agent/marketplace_modules.go`, which the Community build also carries; there it has no Marketplace licence client, so it renews nothing.
+  - The agent image carries a `marketplace-module-bootstrap` task for a later release to run. **In 11.9.1 the AWS Marketplace template still refuses a stack that names a module** (`OutcomeModules` must stay empty on a Marketplace stack), no signed module bundle ships, and the modules stay seller-assisted.
+- **AxonFlow Hosted: an MCP client can list the connector's tools before it signs in.** On the public connector route, a request with no `Authorization` header and no `Mcp-Session-Id` gets an answer to `tools/list` (the four connector tools with their titles and annotations, offering only the `baseline` policy set) and to `ping`. Such a request resolves no tenant, writes no audit record and is not metered. It spends one global per-minute budget, `AXONFLOW_CONNECTOR_DISCOVERY_MINUTE_LIMIT` (default 300); over it, the answer is a JSON-RPC 429 with `Retry-After`. Every other method without a token, `initialize` included, still gets the 401 that starts sign-in, so how Claude Code, Cursor and claude.ai connect is unchanged. A request that presents a credential is authenticated as before, and the plugins' `/api/v1/mcp-server` endpoint still requires credentials for every method.
+- **AxonFlow Hosted: three first requests after a connector sign-in.** After an approved sign-in, the completion page and the Portal's connector page offer three requests to paste, one per main connector tool: reviewing an MCP configuration for risky tools and secrets, redacting personal data in a text, and asking whether an agent may run a given command. The Portal page has a Copy button for each. Nothing is shown after a Deny, and the completion pages still run no script.
+
+#### Changed
+
+- **AxonFlow Hosted: each connector tool's description says when it fits.** The four tool descriptions keep their text and gain one closing sentence that describes the user's situation the tool is for: `review_agent_setup` when the user shares an MCP configuration, permission settings or tool definitions, or asks whether a setup is risky; `redact_sensitive_text` when the user wants emails, phone numbers, ID or card numbers, or secrets masked before sharing a text (it does not recognise names or street addresses); `check_action` when the user asks whether a command, SQL statement, prompt or tool call is dangerous or would be blocked; `describe_policy_sets` when the user asks which rule sets AxonFlow checks against. Tool names, inputs and results are unchanged.
+- **AxonFlow Hosted logs why a connector sign-in is refused.** A refused `POST /oauth/register` writes one Customer Portal log line with the refusal code and reason and a reduced copy of the request. A refused `/oauth/authorize` (an unknown client, a client metadata URL that is not on the allowlist or could not be fetched or validated, or a redirect the client did not register or the server does not allow) writes one line with a fixed reason, the client id and the redirect. Each redirect URI is logged as scheme and host only, values are cut to a fixed length, and every client-supplied value is restricted to a safe character set, so a client can neither start a new log line nor write a phrase that a log alarm matches. What the client or the person sees is unchanged.
+
+#### Fixed
+
+- **AxonFlow Hosted: `review_agent_setup` finds a password inside a connection string.** It found a database password in an `env` value, but not the same connection string in `args`, the form the reference Postgres MCP server documents. Every string the review walks (`args`, `url`, header values and others) is now checked for a password in URI userinfo (`postgres://user:pw@...`, also inside a flag such as `--dsn=...`) and for a `password`, `passwd` or `pwd` key with a value (libpq, JDBC, ADO.NET, `--password=`). A reference (`${VAR}`, `$VAR`, `<...>`, `{{...}}`), an empty or masked value and the usual documentation placeholders are not reported, and `--password-file=` is a path. The finding is `secret_in_config` at the value's path, and the password is never repeated. An `http(s)` URL with userinfo stays with `secret_in_url`. The review's `ruleset_version` moves to `2026-12-05.1`. (#5109)
+
+### Compatibility
+
+- No SDK floor or SDK recommendation changes: recommended SDK 9.5.1 (Go/Python/TypeScript/Java) and Rust 0.12.1.
+- No plugin or integration recommendation changes: OpenClaw 2.12.0, Claude Code 1.15.0, Cursor 1.11.0, Codex 1.11.0, Claude Desktop 0.4.1, n8n 1.3.0 and Google ADK 1.4.0 stay recommended. Every minimum is unchanged.
+
+### Migration
+
+- ⚠️ **HAS MIGRATIONS.**
+
+| Migration | What it adds | Applied by |
+|---|---|---|
+| `core/198_phone_detection_international_formats` | the international and national phone pattern on the system `sys_pii_phone` row, where it still carries the previous pattern; the down restores the previous pattern | every deployment, AxonFlow Hosted included |
+| `community-saas/215_self_hosted_outcome_marketplace_eligibility` | `eligibility_source` (`licence` or `aws_marketplace`, default `licence`) on module grants and eligibility receipts, and the two functions that renew and revoke a Marketplace receipt | AxonFlow Hosted, and a self-hosted deployment with `AXONFLOW_BACKEND_PROFILE=self-hosted-outcomes` |
+
+- The change is additive: existing rows read as `licence`, and the licence path and AxonFlow Hosted keep their current rules.
+- **Rollback:** the `core/198` down restores the previous pattern on the system row. The `community-saas/215` down refuses while any row records `aws_marketplace` eligibility; revoke and archive those grants first. It counts with row security off, and a role that cannot do that is refused rather than counting zero.
+- **No new required environment variable.** `AXONFLOW_CONNECTOR_DISCOVERY_MINUTE_LIMIT` and the three `AXONFLOW_MARKETPLACE_OUTCOME_*` / `AXONFLOW_MARKETPLACE_ELIGIBILITY_REF` variables are optional.
+- **No CloudFormation change in any template.** The AxonFlow Hosted template and the AWS Marketplace template (which also deploys Production US) are unchanged since v11.9.0.
+
 ## [11.9.0] - 2026-12-05: Korean AI governance evidence, audio refused unless governed, and compliance views that name why they are unavailable
 
 > **Korean AI governance (Enterprise):** a decision the `kr-ai-governance` pack covers now records what the pack decided, and every agent with the pack publishes the flows its profile activates. The orchestrator serves the evidence and the `krai` compliance report renders it. The Portal's Compliance page gains a Korea tab.
@@ -100,6 +161,33 @@ community mirror, **Enterprise** changes are EE-only.
 - **No new required environment variable.** Upgrade order does not matter for this release's migrations.
 - **AWS Marketplace / Production US template** (`ee/platform/aws-marketplace/cloudformation-ecs-fargate.yaml`, which also deploys Production US): the next change set adds 4 resources (`EcsServiceLinkedRoleFunctionLogGroup`, `EcsServiceLinkedRoleFunctionRole`, `EcsServiceLinkedRoleFunction`, `EcsServiceLinkedRole`) and changes only the `DependsOn` of `AxonFlowCluster`, which does not modify the cluster. It also modifies `High4XXErrorAlarm` (same name, now a metric-math alarm). Where the role already exists, the function reads it and creates nothing. The database is unchanged: `DBDeletionProtection` defaults to `true`, its current value.
 - **AxonFlow Hosted template:** the orchestrator task gains `AXONFLOW_HOSTED_PUBLIC_BASE_URL` (the agent's value), so a Hosted orchestrator refuses to start audio governance. The release's change-set review should expect one modified orchestrator task definition from this. The alarms change adds two metric filters on the agent log group, changes `High4XXErrorAlarm` to a metric-math alarm and adds `RateLimitRefusalAlarm`.
+
+## [11.8.2] - 2026-12-05: AxonFlow Hosted connector sign-in from Cursor
+
+> **Patch over v11.8.1. One fix; no schema, API or configuration change and
+> no migration.** It rebuilds the customer portal image only. Every other
+> image is unchanged from 11.8.1.
+>
+> AxonFlow Hosted is upgraded by AxonFlow. Self-hosted deployments do not
+> serve the Hosted connector sign-in and need not upgrade.
+
+### Enterprise
+
+#### Fixed
+
+- **Connector sign-in from Cursor completes.** After a user approved (or
+  denied) access on the Hosted connector consent page, the portal answered
+  with a redirect to the client. Cursor's callback address redirects to
+  another host, and the consent page's Content Security Policy
+  (`form-action`) governs every hop of a form submission, so the browser
+  blocked that hop and Cursor waited for a callback that never came. The
+  consent submission now answers with a page of the portal's own origin
+  that continues to the client: a refresh plus a link for an `https` or
+  loopback `http` address, and the existing hand-off link for a
+  private-use scheme such as `cursor://`, on both approve and deny. The
+  consent page's `form-action` is `'self'` for every client, and the
+  continuation pages send no referrer. Claude.ai and Claude Code sign-ins
+  are unaffected. (#5101)
 
 ## [11.8.1] - 2026-12-03: PAN detection after a label, and AWS Marketplace licence checkout on a real licence
 

@@ -1326,6 +1326,10 @@ func Run() {
 			if mpRuntime != nil {
 				marketplaceDeploymentDB(migrationDB, mpRuntime.OrgID)
 			}
+			// ADR-076 rev 7 §9a: a stack running a workflow module renews its
+			// eligibility from the contract, after migrations (215) ran. A
+			// no-op unless AXONFLOW_MARKETPLACE_OUTCOME_MODULE is set.
+			startMarketplaceModuleRenewal(context.Background(), os.Getenv, mpRuntime)
 		}
 	}
 

@@ -33,6 +33,12 @@ func connectorToolAllowed(string) bool { return false }
 
 func connectorProtocolVersionSupported(*http.Request, string) bool { return false }
 
+// serveConnectorPublicDiscovery never answers in the Community build: there is
+// no connector route.
+func serveConnectorPublicDiscovery(http.ResponseWriter, *http.Request, *jsonRPCRequest) bool {
+	return false
+}
+
 // connectorTrialAllowance: the Community build has no connector, so no trial.
 func connectorTrialAllowance(context.Context, *sql.DB, string) (int64, bool, error) {
 	return 0, false, nil

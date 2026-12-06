@@ -748,6 +748,15 @@ func handleMCPPost(w http.ResponseWriter, r *http.Request) {
 
 	log.Printf("[MCP-Server] → %s (id=%v, session=%s)", logutil.Sanitize(req.Method), req.ID, logutil.MaskSecret(logutil.Sanitize(r.Header.Get(mcpSessionHeaderKey)), 8))
 
+	// On the public connector route a request with no Authorization header
+	// is decided here (#5076): tools/list and ping are answered, every other
+	// method gets the 401 whose challenge starts sign-in. Every other route,
+	// and any request carrying a credential, goes on to the dispatch below
+	// exactly as before.
+	if serveConnectorPublicDiscovery(w, r, &req) {
+		return
+	}
+
 	switch req.Method {
 	case "initialize":
 		handleMCPInitialize(w, r, &req)
@@ -988,7 +997,8 @@ func handleMCPToolsList(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 	})
 }
 
-// handleMCPPing requires authentication to prevent endpoint discovery.
+// handleMCPPing requires authentication to prevent endpoint discovery. The
+// public connector route answers it before dispatch (handleMCPPost, #5076).
 func handleMCPPing(w http.ResponseWriter, r *http.Request, req *jsonRPCRequest) {
 	session, _ := requireMCPAuth(w, r, req)
 	if session == nil {

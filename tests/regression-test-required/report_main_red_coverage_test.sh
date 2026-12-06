@@ -94,8 +94,10 @@ relevance_exemption = _gen.relevance_exemption
 # hosted-orchestrator-audit-rls-e2e.yml (#4932), the same shape; 111 -> 112
 # with voice-intake-route-e2e.yml (#4957), the same shape; 112 -> 113 with
 # process-audio-e2e.yml (#4976), the same shape; 113 -> 114 with
-# krai-compliance-view-e2e.yml (#4706), the same shape.
-SELECTED_ENTERPRISE = 114
+# krai-compliance-view-e2e.yml (#4706), the same shape; 114 -> 113 when
+# rotate-ip-hash-salt.yml lost both crons (its heartbeat and annual
+# rotation moved to AWS EventBridge Scheduler; it is dispatch-only now).
+SELECTED_ENTERPRISE = 113
 SELECTED_MIRROR = 5
 SYNC_WORKFLOW = os.path.join(ROOT, ".github/workflows/sync-community-repo.yml")
 ON_ENTERPRISE = os.path.isfile(SYNC_WORKFLOW)
