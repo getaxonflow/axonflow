@@ -121,7 +121,7 @@ const BackendProfileHostedCommercial = "hosted-commercial"
 
 // BackendProfileSelfHostedOutcomes installs the durable schema used by the
 // independently entitled payment_exception and support_refund modules on an
-// Enterprise self-hosted deployment.  It selects only the eight reviewed
+// Enterprise self-hosted deployment.  It selects only the reviewed
 // outcome migrations that make up the current schema and its tenant-isolation
 // boundary; it does not import the
 // rest of the AxonFlow-operated community-SaaS category and it grants no
@@ -144,6 +144,7 @@ var selfHostedOutcomeMigrations = []string{
 	"community-saas/206_hosted_billing_app_role_boundary.sql",
 	"community-saas/207_self_hosted_outcome_authority_references.sql",
 	"community-saas/208_hosted_outcome_investigation_receipts.sql",
+	"community-saas/215_self_hosted_outcome_marketplace_eligibility.sql",
 }
 
 type backendProfile struct {

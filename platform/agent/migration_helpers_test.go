@@ -635,6 +635,7 @@ func TestGetMigrationPathsSelfHostedOutcomeProfileAddsOnlyExactMigrations(t *tes
 				"/test/migrations/community-saas/206_hosted_billing_app_role_boundary.sql",
 				"/test/migrations/community-saas/207_self_hosted_outcome_authority_references.sql",
 				"/test/migrations/community-saas/208_hosted_outcome_investigation_receipts.sql",
+				"/test/migrations/community-saas/215_self_hosted_outcome_marketplace_eligibility.sql",
 			}
 			if !reflect.DeepEqual(paths, want) {
 				t.Fatalf("profile paths = %v, want %v", paths, want)
@@ -675,6 +676,7 @@ func TestCollectMigrationsSelfHostedOutcomeProfileDoesNotImportCommunitySaasSibl
 		"206_hosted_billing_app_role_boundary.sql",
 		"207_self_hosted_outcome_authority_references.sql",
 		"208_hosted_outcome_investigation_receipts.sql",
+		"215_self_hosted_outcome_marketplace_eligibility.sql",
 	}
 	if !reflect.DeepEqual(hostedFiles, want) {
 		t.Fatalf("community-saas files selected by self-hosted outcome profile = %v, want %v", hostedFiles, want)
@@ -743,6 +745,7 @@ func TestOutcomeRuntimeE2EUsesProductionMigrationProfile(t *testing.T) {
 		`< "$ROOT/migrations/community-saas/206_hosted_billing_app_role_boundary.sql"`,
 		`< "$ROOT/migrations/community-saas/207_self_hosted_outcome_authority_references.sql"`,
 		`< "$ROOT/migrations/community-saas/208_hosted_outcome_investigation_receipts.sql"`,
+		`< "$ROOT/migrations/community-saas/215_self_hosted_outcome_marketplace_eligibility.sql"`,
 	} {
 		if bytes.Contains(script, []byte(forbidden)) {
 			t.Fatalf("runtime E2E still repairs the schema manually with %q", forbidden)

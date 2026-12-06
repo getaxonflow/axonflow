@@ -20,7 +20,7 @@ ARG EXTRA_GO_TAGS=
 # — the SAME source as the org.opencontainers.image.version label below, so the
 # baked binary version and the image label never drift. Re-declared here in the
 # builder stage (ARG scope is per-stage); the final stage declares it again.
-ARG AXONFLOW_VERSION=11.9.0
+ARG AXONFLOW_VERSION=11.9.1
 
 # Install git for go modules
 RUN apk add --no-cache git ca-certificates tzdata
@@ -162,6 +162,37 @@ RUN --mount=type=bind,source=.,target=/src \
       done; \
     fi
 
+# AWS Marketplace module bootstrap (ADR-076 revision 7, §9a). An Enterprise
+# image carries the one-off bootstrap binary the Marketplace stack runs, and the
+# release's signed module bundle WHEN the release step produced one
+# (ee/platform/hostedmoduleauthority/cmd/acceptance-authority/release-bundle.sh
+# writes ee/module-bundle before this build). The bundle is OPTIONAL: without it
+# the image builds unchanged and the bootstrap refuses with "no signed module
+# bundle for <version>". A Community image gets two empty directories.
+# Its -tags is the one literal `enterprise`, never $EXTRA_GO_TAGS: the
+# transcriber guard (orchestrator_test_transcriber_never_ships_test.sh) admits
+# exactly that line besides the agent's own build.
+FROM public.ecr.aws/docker/library/golang:1.26.10-alpine AS module-bootstrap
+ARG EDITION=community
+ARG AXONFLOW_VERSION=11.9.1
+RUN --mount=type=bind,source=.,target=/ctx \
+    mkdir -p /out/bin /out/module-bundle && \
+    if [ "$EDITION" = "enterprise" ] && [ -d /ctx/ee/platform/hostedmoduleauthority/cmd/marketplace-bootstrap ]; then \
+      mkdir -p /build && \
+      tar -C /ctx --exclude='node_modules' --exclude='.git' --exclude='ee/module-bundle' -cf - platform ee | tar -C /build -xf - && \
+      cd /build/ee && \
+      CGO_ENABLED=0 GOOS=linux go build -trimpath \
+        -ldflags="-s -w -X axonflow/platform/shared/version.Version=${AXONFLOW_VERSION}" \
+        -tags enterprise -o /out/bin/marketplace-module-bootstrap \
+        ./platform/hostedmoduleauthority/cmd/marketplace-bootstrap && \
+      if [ -f /ctx/ee/module-bundle/bundle.json ]; then \
+        cp -R /ctx/ee/module-bundle/. /out/module-bundle/ && \
+        echo "  Staged the signed module bundle"; \
+      else \
+        echo "  No signed module bundle in this build (modules refuse on Marketplace until a release carries one)"; \
+      fi; \
+    fi
+
 # Migration preparation stage (ADR-011: Multi-Edition Migration Architecture)
 # Directory structure: migrations/core/, migrations/enterprise/, migrations/industry/
 #
@@ -202,7 +233,7 @@ FROM public.ecr.aws/docker/library/alpine:3.24
 # base image carries the fix (then this line is a no-op and can go).
 RUN apk upgrade --no-cache libssl3 libcrypto3 zlib busybox busybox-binsh ssl_client
 
-ARG AXONFLOW_VERSION=11.9.0
+ARG AXONFLOW_VERSION=11.9.1
 ENV AXONFLOW_VERSION=${AXONFLOW_VERSION}
 
 # AWS Marketplace metadata
@@ -248,6 +279,12 @@ COPY --from=migrations-prep /migrations/ /app/migrations/
 # The add-on policy packs (empty on a Community image), where
 # platform/agent/policy_packs.go reads them.
 COPY --from=builder /policy-packs/ /opt/axonflow/policy-packs/
+
+# The Marketplace module bootstrap and the release's signed module bundle
+# (both empty on a Community image; the bundle is empty on a release built
+# without module signing).
+COPY --from=module-bootstrap /out/bin/ /app/bin/
+COPY --from=module-bootstrap /out/module-bundle/ /app/module-bundle/
 
 # Create audit fallback directory (used by AuditQueue for persistent fallback)
 RUN mkdir -p /var/lib/axonflow/audit

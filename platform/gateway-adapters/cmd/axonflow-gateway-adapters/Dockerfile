@@ -31,7 +31,7 @@ ARG TARGETARCH
 # emitter contract is to swallow a non-2xx. The adapter's startup ping would
 # therefore have been dropped with HTTP 400, silently, forever — the exact
 # invisibility this train is closing.
-ARG AXONFLOW_VERSION=11.9.0
+ARG AXONFLOW_VERSION=11.9.1
 
 RUN apk add --no-cache git ca-certificates
 
@@ -104,7 +104,7 @@ FROM public.ecr.aws/docker/library/alpine:3.24
 # base image carries the fix (then this line is a no-op and can go).
 RUN apk upgrade --no-cache libssl3 libcrypto3 zlib busybox busybox-binsh ssl_client
 
-ARG AXONFLOW_VERSION=11.9.0
+ARG AXONFLOW_VERSION=11.9.1
 ENV AXONFLOW_VERSION=${AXONFLOW_VERSION}
 
 LABEL name="AxonFlow Gateway Adapters" \

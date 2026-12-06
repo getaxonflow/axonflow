@@ -45,3 +45,11 @@ func Boot(_ context.Context, env Env) (*Runtime, error) {
 func TaskIdentity(context.Context, Env) (string, error) {
 	return "", &Error{Class: ClassConfiguration, Reason: "community_build", Message: "the AWS Marketplace licence source requires the Enterprise build"}
 }
+
+// ReadModules is never reached on a Community build.
+func (r *Runtime) ReadModules(context.Context) (*ModuleEntitlements, error) {
+	return nil, &Error{Class: ClassConfiguration, Reason: "community_build", Message: "the AWS Marketplace licence source requires the Enterprise build"}
+}
+
+// Lapsed is never reached on a Community build.
+func (r *Runtime) Lapsed() bool { return false }

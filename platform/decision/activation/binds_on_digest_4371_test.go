@@ -54,6 +54,15 @@ import (
 // no digest but the pack's own. Only those eight .tsv rows were rewritten; the
 // committed base artifacts are the base's bytes and were not.
 //
+// THE 86 ROWS OF THE SCOPES sys_pii_phone BINDS ON WERE RE-KEYED FOR #5108,
+// which rewrites that row's pattern (migrations/core/198). The system corpus
+// quotes the pattern in its two variants' descriptions, so the system bundle
+// and the PolicyBundle digests move on exactly the scopes those variants bind
+// on (decide, gateway_request, mcp:request, openai_compatible, proxy_request;
+// cowork_ingest, mcp:response, orchestrator_response) and nowhere else: in
+// all 86 the organization bundle digest is the base's, and the other 25 rows
+// did not move. Only those 86 .tsv rows were rewritten.
+//
 // This file must therefore compile on the base: it names no symbol #4371 adds.
 // The scopes are written out; TestTheDigestScopesAreTheEnforcingScopes
 // (binds_on_4371_test.go) holds them to legacycompile.EnforcingScopes.

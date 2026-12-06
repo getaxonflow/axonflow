@@ -2,7 +2,7 @@
   "schema_version": 1,
   "provenance": {
     "derived_by": "platform/decision/activation TestTheShippedPostureArtifactIsDerivedFromTheCorpus",
-    "system_corpus_digest": "sha256:a3d1f1d6d8021aa7d5f869fd9da66c7841626a16279badd9db8ef7d8329dfe3f",
+    "system_corpus_digest": "sha256:4730a8fc98f439e5b7afc485d82575fffbd6e2d8dff778fae5c45b9750e72ca7",
     "inputs": [
       {
         "path": "platform/decision/legacycompile/legacy_call_sites.tsv",
@@ -10,7 +10,7 @@
       },
       {
         "path": "platform/decision/pdp/system_corpus.json",
-        "sha256": "0de84e8b3e22930399278851c8e4b1fca8c8d7450db818dfd82ca7af48ef4406"
+        "sha256": "aa7e03198516a55e349d40beae65facad444724496c02d9457e810f05bcad429"
       },
       {
         "path": "platform/decision/registry/detectors_census.tsv",

@@ -313,6 +313,7 @@ func TestSelfHostedOutcomeBackendProfileIsNarrowAndModeBound(t *testing.T) {
 		"community-saas/206_hosted_billing_app_role_boundary.sql",
 		"community-saas/207_self_hosted_outcome_authority_references.sql",
 		"community-saas/208_hosted_outcome_investigation_receipts.sql",
+		"community-saas/215_self_hosted_outcome_marketplace_eligibility.sql",
 	}
 	for _, mode := range append(RecognisedModes(), "") {
 		locations, ok := BackendProfileMigrationLocations(BackendProfileSelfHostedOutcomes, mode)

@@ -59,6 +59,10 @@ DF_REFUSE='*) echo "EXTRA_GO_TAGS=$EXTRA_GO_TAGS: only transcribe_testtranscribe
 df_tags_base() { printf 'TAGS="$(if [ "$EDITION" = "enterprise" ]; then echo %s; fi)" && \\' "$1"; }
 DF_TAGS_EXTRA='if [ -n "$EXTRA_GO_TAGS" ]; then TAGS="${TAGS:+$TAGS,}$EXTRA_GO_TAGS"; fi && \'
 DF_TAGS_FLAG='${TAGS:+-tags "$TAGS"} \'
+# The agent image's second build, the AWS Marketplace module bootstrap (ADR-076
+# rev 7 §9a): one fixed literal tag, never a variable, so it can carry neither
+# $EXTRA_GO_TAGS nor the test transcriber. Admitted in the agent Dockerfile only.
+DF_BOOTSTRAP_FLAG='-tags enterprise -o /out/bin/marketplace-module-bootstrap \'
 check_dockerfile() { # check_dockerfile <file> <the edition's base tags>
   local body got DF_TAGS_BASE
   DF_TAGS_BASE="$(df_tags_base "$2")"
@@ -79,6 +83,10 @@ check_dockerfile() { # check_dockerfile <file> <the edition's base tags>
   got="$(grep -E '(^|[^A-Za-z_])TAGS=' <<<"$body")"
   [ "$got" = "$DF_TAGS_BASE"$'\n'"$DF_TAGS_EXTRA" ] || { echo "TAGS is assembled from something other than enterprise and \$EXTRA_GO_TAGS: $(tr '\n' '|' <<<"$got")"; return 1; }
   got="$(grep -iE -- '-tags' <<<"$body")"
+  if [ "$1" = platform/agent/Dockerfile ] || [ "${3:-}" = agent ]; then
+    # Exactly one bootstrap line is admitted, removed once before comparing.
+    got="$(awk -v admit="$DF_BOOTSTRAP_FLAG" '$0 == admit && !seen { seen = 1; next } { print }' <<<"$got")"
+  fi
   [ "$got" = "$DF_TAGS_FLAG" ] || { echo "-tags is passed other than as \${TAGS:+-tags \"\$TAGS\"}: $(tr '\n' '|' <<<"$got")"; return 1; }
   return 0
 }
@@ -102,7 +110,9 @@ if why="$(check_dockerfile "$DOCKERFILE" "$BASE")"; then ok "$DOCKERFILE"; else 
 plant() { # plant <name> <awk program>: the check must refuse the planted copy
   awk "$2" "$DOCKERFILE" > "$WORK/Dockerfile"
   if cmp -s "$WORK/Dockerfile" "$DOCKERFILE"; then bad "$DOCKERFILE: plant '$1' changed nothing"; return; fi
-  if check_dockerfile "$WORK/Dockerfile" "$BASE" >/dev/null; then bad "$DOCKERFILE: plant '$1' passed the Dockerfile check"; else ok "$DOCKERFILE: plant '$1' is refused"; fi
+  local role=""
+  [ "$DOCKERFILE" = platform/agent/Dockerfile ] && role=agent
+  if check_dockerfile "$WORK/Dockerfile" "$BASE" "$role" >/dev/null; then bad "$DOCKERFILE: plant '$1' passed the Dockerfile check"; else ok "$DOCKERFILE: plant '$1' is refused"; fi
 }
 plant "a default tag" '/^ARG EXTRA_GO_TAGS=$/ { print "ARG EXTRA_GO_TAGS=transcribe_testtranscriber"; next } { print }'
 plant "a default with extra whitespace" '/^ARG EXTRA_GO_TAGS=$/ { print "ARG  EXTRA_GO_TAGS=x"; next } { print }'
@@ -115,6 +125,11 @@ plant "the tag in the base TAGS" '{ sub(/; then echo enterprise/, "; then echo e
 # These two never name the tag, so only rule 4 can refuse them.
 plant "another tag in the base TAGS" '{ sub(/; then echo enterprise/, "; then echo enterprise,othertag"); print }'
 plant "another source for -tags" '{ sub(/\$\{TAGS:\+-tags "\$TAGS"\}/, "-tags \"$TAGS,othertag\""); print }'
+if [ "$DOCKERFILE" = platform/agent/Dockerfile ]; then
+  plant "another tag on the bootstrap build" '{ sub(/-tags enterprise -o \/out\/bin\/marketplace-module-bootstrap/, "-tags enterprise,othertag -o /out/bin/marketplace-module-bootstrap"); print }'
+  plant "the bootstrap's tags from a variable" '{ sub(/-tags enterprise -o \/out\/bin\/marketplace-module-bootstrap/, "-tags \"$EXTRA\" -o /out/bin/marketplace-module-bootstrap"); print }'
+  plant "a second bootstrap build line" '{ print } /-tags enterprise -o \/out\/bin\/marketplace-module-bootstrap/ { print }'
+fi
 done
 
 echo "== 2. nothing outside the allowlist names EXTRA_GO_TAGS or ${TAG}"

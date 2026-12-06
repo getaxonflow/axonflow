@@ -19,6 +19,11 @@ ZFLOOR=1.4-r0
 # fixed in 1.37.0-r31 on alpine 3.23. OpenSSL: 3.5.9-r1, fixed in 3.5.10-r0 (v11.8.0).
 BFLOOR=1.37.0-r31
 SFLOOR=3.5.10-r0
+# sqlite-libs: 3.53.4-r0 (alpine 3.23 and 3.24) carries four HIGH CVEs, fixed in
+# 3.54.1-r0, which only alpine 3.25 main ships; fetched from that repository
+# until python:3.12-alpine3.25 exists (#5136).
+QFLOOR=3.54.1-r0
+QREPO=https://dl-cdn.alpinelinux.org/alpine/v3.25/main
 
 fail() {
   echo "FAIL: $*" >&2
@@ -83,6 +88,10 @@ sexpected="RUN apk add --no-cache --upgrade 'libssl3>=${SFLOOR}' 'libcrypto3>=${
 srun_line="$(grep -F "apk add --no-cache --upgrade 'libssl3" <<<"$joined" || true)"
 test "$srun_line" = "$sexpected" \
   || fail "libssl3 is not upgraded to >=${SFLOOR} with a printing, positively floor-comparing readback in one exact && chain, got: ${srun_line}"
+qexpected="RUN apk add --no-cache --upgrade --repository ${QREPO} 'sqlite-libs>=${QFLOOR}' && v=\"\$(apk list -I sqlite-libs | sed -n 's/^sqlite-libs-\\([^ ]*\\) .*/\\1/p')\" && c=\"\$(apk version -t \"\$v\" ${QFLOOR} 2>/dev/null || true)\" && echo \"sqlite-libs installed=\${v:-none} floor=${QFLOOR} compare=\${c:-unparseable}\" && case \"\$c\" in '='|'>') true ;; *) false ;; esac"
+qrun_line="$(grep -F "'sqlite-libs>=" <<<"$joined" || true)"
+test "$qrun_line" = "$qexpected" \
+  || fail "sqlite-libs is not upgraded to >=${QFLOOR} from ${QREPO} with a printing, positively floor-comparing readback in one exact && chain, got: ${qrun_line}"
 # The upgrade must run as root, before the switch to the unprivileged user.
 upgrade_line="$(grep -n "apk add --no-cache --upgrade 'krb5-libs" <<<"$joined" | cut -d: -f1 | head -1)"
 user_line="$(grep -n '^USER ' <<<"$joined" | cut -d: -f1 | head -1)"
@@ -97,6 +106,9 @@ test -n "$bupgrade_line" && test "$bupgrade_line" -lt "$user_line" \
 supgrade_line="$(grep -n "apk add --no-cache --upgrade 'libssl3" <<<"$joined" | cut -d: -f1 | head -1)"
 test -n "$supgrade_line" && test "$supgrade_line" -lt "$user_line" \
   || fail "the libssl3 upgrade must run as root, before USER"
+qupgrade_line="$(grep -n "'sqlite-libs>=" <<<"$joined" | cut -d: -f1 | head -1)"
+test -n "$qupgrade_line" && test "$qupgrade_line" -lt "$user_line" \
+  || fail "the sqlite-libs upgrade must run as root, before USER"
 
 # The whole normalised Dockerfile, pinned: this image is twelve instructions plus the #5069 provenance block,
 # so the durable guard is equality, and a path the shell spells or an extra
@@ -107,6 +119,7 @@ RUN apk add --no-cache --upgrade 'krb5-libs>=1.22.3-r0' && v="$(apk list -I krb5
 RUN apk add --no-cache --upgrade 'zlib>=1.4-r0' && v="$(apk list -I zlib | sed -n 's/^zlib-\([^ ]*\) .*/\1/p')" && c="$(apk version -t "$v" 1.4-r0 2>/dev/null || true)" && echo "zlib installed=${v:-none} floor=1.4-r0 compare=${c:-unparseable}" && case "$c" in '='|'>') true ;; *) false ;; esac
 RUN apk add --no-cache --upgrade 'busybox>=1.37.0-r31' 'busybox-binsh>=1.37.0-r31' 'ssl_client>=1.37.0-r31' && v="$(apk list -I busybox | sed -n 's/^busybox-\([^ ]*\) .*/\1/p')" && c="$(apk version -t "$v" 1.37.0-r31 2>/dev/null || true)" && echo "busybox installed=${v:-none} floor=1.37.0-r31 compare=${c:-unparseable}" && case "$c" in '='|'>') true ;; *) false ;; esac
 RUN apk add --no-cache --upgrade 'libssl3>=3.5.10-r0' 'libcrypto3>=3.5.10-r0' && v="$(apk list -I libssl3 | sed -n 's/^libssl3-\([^ ]*\) .*/\1/p')" && c="$(apk version -t "$v" 3.5.10-r0 2>/dev/null || true)" && echo "libssl3 installed=${v:-none} floor=3.5.10-r0 compare=${c:-unparseable}" && case "$c" in '='|'>') true ;; *) false ;; esac
+RUN apk add --no-cache --upgrade --repository https://dl-cdn.alpinelinux.org/alpine/v3.25/main 'sqlite-libs>=3.54.1-r0' && v="$(apk list -I sqlite-libs | sed -n 's/^sqlite-libs-\([^ ]*\) .*/\1/p')" && c="$(apk version -t "$v" 3.54.1-r0 2>/dev/null || true)" && echo "sqlite-libs installed=${v:-none} floor=3.54.1-r0 compare=${c:-unparseable}" && case "$c" in '='|'>') true ;; *) false ;; esac
 ARG AXONFLOW_VERSION=unreleased
 ENV AXONFLOW_VERSION=$AXONFLOW_VERSION
 WORKDIR /app
@@ -223,7 +236,20 @@ PY
   sfloor_re="${SFLOOR//./\\.}"
   sed "s/${sfloor_re}/3.5.9-r1/g" "$DOCKERFILE" > "$work/libssl3-lower-floor.Dockerfile"
   expect_mutant_fails libssl3-lower-floor "libssl3 is not upgraded"
-  echo "PASS: case-workflows keeps krb5-libs >= ${FLOOR}, zlib >= ${ZFLOOR}, busybox >= ${BFLOOR} and libssl3 >= ${SFLOOR} with a printing, floor-comparing readback; ${mutations} mutations caught"
+  # 23. the sqlite-libs upgrade removed entirely
+  awk '/^RUN apk add --no-cache --upgrade --repository .* .sqlite-libs/ { skip = 1 } skip { if ($0 !~ /\\$/) skip = 0; next } { print }' "$DOCKERFILE" > "$work/no-sqlite.Dockerfile"
+  expect_mutant_fails no-sqlite "sqlite-libs is not upgraded"
+  # 24. the sqlite-libs floor lowered to the vulnerable version, everywhere it appears
+  qfloor_re="${QFLOOR//./\\.}"
+  sed "s/${qfloor_re}/3.53.4-r0/g" "$DOCKERFILE" > "$work/sqlite-lower-floor.Dockerfile"
+  expect_mutant_fails sqlite-lower-floor "sqlite-libs is not upgraded"
+  # 25. the repository moved to plain http (apk would fetch the index unauthenticated by TLS)
+  sed "s|--repository https://dl-cdn|--repository http://dl-cdn|" "$DOCKERFILE" > "$work/sqlite-http-repo.Dockerfile"
+  expect_mutant_fails sqlite-http-repo "sqlite-libs is not upgraded"
+  # 26. the repository widened to edge (a rolling branch, not a release)
+  sed "s|alpine/v3.25/main|alpine/edge/main|" "$DOCKERFILE" > "$work/sqlite-edge-repo.Dockerfile"
+  expect_mutant_fails sqlite-edge-repo "sqlite-libs is not upgraded"
+  echo "PASS: case-workflows keeps krb5-libs >= ${FLOOR}, zlib >= ${ZFLOOR}, busybox >= ${BFLOOR} and libssl3 >= ${SFLOOR} and sqlite-libs >= ${QFLOOR} (from ${QREPO}) with a printing, floor-comparing readback; ${mutations} mutations caught"
 else
   echo "PASS (mutant run)"
 fi
