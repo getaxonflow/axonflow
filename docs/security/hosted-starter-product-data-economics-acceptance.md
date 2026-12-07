@@ -20,10 +20,17 @@ Starter offer. It does not authorize a dedicated tenant stack at that price.
 - The Portal displays the authoritative monthly case meter and remaining
   allowance. A database trigger, not UI text, rejects the 101st case.
 
-`HostedIncludedEvents=1000` and `HostedBurstPerMinute=25` are the accepted
+`HostedIncludedEvents=100000` and `HostedBurstPerMinute=25` are the accepted
 paid-governance parameters. These values must be applied only with the exact
 module capability string and both #4486/#4488 acceptance markers. Safe-off
 stacks retain zero for both values.
+
+Amendment, 7 December 2026: the operator raised the monthly governed-event
+allowance from 1,000 to 100,000 (ruling of 2026-12-07, shipped in v11.10.0).
+The model token allowance and model cost stay zero, because the Hosted outcome
+workflows use the deterministic investigator, so the added cost is metering
+rows and storage within the 30-day retention, not model spend. The burst limit
+is unchanged at 25 per minute.
 
 ## Admitted data and customer terms
 

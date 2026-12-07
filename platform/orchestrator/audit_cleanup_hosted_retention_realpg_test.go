@@ -49,6 +49,10 @@ func TestHostedRetentionFollowsTheAgentsPaidRuleWithAGraceWindow_RealPostgres(t 
 			t.Fatalf("apply %s: %v", m, err)
 		}
 	}
+	// #4922: Hosted's audit_logs posture (FORCE RLS, both policies, from the
+	// migration). Without it this test passed while production deleted nothing.
+	approletest.ApplyHostedAuditLogsPosture(t, master, "../../migrations")
+	assertRoles(t, app, admin)
 	// tenant -> "kind|status-or-revoked|days from now the paid period ends".
 	tenants := map[string]string{
 		"cs_paid":        "sub|active|30",
@@ -93,6 +97,15 @@ func TestHostedRetentionFollowsTheAgentsPaidRuleWithAGraceWindow_RealPostgres(t 
 
 	t.Setenv("DEPLOYMENT_MODE", "community-saas")
 	t.Setenv("AXONFLOW_HOSTED_RETENTION_DAYS", "30")
+	t.Setenv(hostedAuditRetentionModeEnv, hostedAuditRetentionEnforce)
+	// #4931 R3: the default bucket is floored at 30 days, so the unpaid tenants
+	// here (all registered) are told apart by the Free retention, 3 days.
+	t.Setenv(hostedFreeRetentionDaysEnv, "3")
+	// PREMISE (#4922): the application pool sees none of the seeded rows.
+	var visible int
+	if err := app.QueryRow(`SELECT count(*) FROM audit_logs`).Scan(&visible); err != nil || visible != 0 {
+		t.Fatalf("the application pool sees %d audit rows (%v); under the Hosted posture it sees none", visible, err)
+	}
 	svc := NewAuditCleanupService(app, &mockLicenseChecker{tier: license.TierCommunity, auditRetentionDays: 3})
 	svc.SetRetentionAdminDB(admin)
 	if _, err := svc.CleanupExpiredAuditLogs(context.Background()); err != nil {

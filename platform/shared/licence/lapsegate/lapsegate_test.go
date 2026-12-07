@@ -42,7 +42,7 @@ func TestLapsedRefusesGovernedWorkWithTheObjectShape(t *testing.T) {
 		{http.MethodPost, "/api/policy/pre-check"},
 		{http.MethodPost, "/v1/chat/completions"},
 		{http.MethodPost, "/api/v1/some/route/added/later"},
-		{http.MethodGet, "/api/v1/policies"},
+		{http.MethodGet, "/api/v1/connectors"},       // a read outside the exempt prefixes
 		{http.MethodPost, "/api/v1/audit/tool-call"}, // an audit WRITE is governed work
 	} {
 		rr := serve(true, c.method, c.path, `{}`)

@@ -26,14 +26,7 @@ scrape_configs:
     metrics_path: '/prometheus'
     scheme: http
 
-  # Customer Portal metrics
-  - job_name: 'axonflow-customer-portal'
-    static_configs:
-      - targets: ['axonflow-customer-portal:8080']
-        labels:
-          service: 'customer-portal'
-    metrics_path: '/prometheus'
-    scheme: http
+  # No customer-portal job (#5140): the portal serves no /prometheus endpoint.
 
   # Prometheus self-monitoring
   - job_name: 'prometheus'
