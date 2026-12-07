@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,11 @@ import (
 
 // #4840 R3 (2): every audit read clamps its window to the CALLER TENANT's
 // retention, the one the cleanup keeps its rows for: a paid Hosted Starter
-// tenant reads its plan's 30 days, any other tenant the deployment's 3.
+// tenant reads its plan's 30 days. Since #4931 a registered tenant without a
+// paid subscription reads the Free retention (3 days) only once that retention
+// is ENFORCED; with it unset, or in report mode, the cleanup deletes nothing
+// at 3 days, so the read reaches back to the 30-day default floor
+// (hostedDefaultRetentionDays).
 
 // recordTimes is a sqlmock value converter that records every time argument a
 // handler sends to the database.
@@ -99,33 +104,69 @@ func readsFromDaysBack(seen []time.Time, days int) bool {
 	return false
 }
 
-func withHostedRetentionReads(t *testing.T, paid ...string) {
+// hostedFreeArm is one state of the Free retention (#4931) and the window an
+// unpaid, registered tenant's read must then reach back to.
+type hostedFreeArm struct {
+	name     string
+	mode     string // AXONFLOW_HOSTED_AUDIT_RETENTION_MODE
+	freeDays string // AXONFLOW_HOSTED_FREE_RETENTION_DAYS; "" leaves it unset
+	wantFree int
+}
+
+var hostedFreeArms = []hostedFreeArm{
+	// (a) enforced, set, with the admin pool and a registration row: 3 days.
+	{name: "free retention enforced", mode: hostedAuditRetentionEnforce, freeDays: "3", wantFree: 3},
+	// (b) not in force: the cleanup keeps the rows to the 30-day floor.
+	{name: "free retention unset", mode: hostedAuditRetentionEnforce, freeDays: "", wantFree: hostedRetentionCeilingDays},
+	{name: "report mode", mode: "report", freeDays: "3", wantFree: hostedRetentionCeilingDays},
+}
+
+// withHostedRetentionReads installs a Hosted cleanup service (deployment
+// retention 3, an admin pool) as the one audit reads consult, with paid as the
+// paid set and cs_free registered.
+func withHostedRetentionReads(t *testing.T, arm hostedFreeArm, paid ...string) {
 	t.Helper()
 	withEnterpriseProxyValidator(t)
 	t.Setenv("AXONFLOW_HOSTED_RETENTION_DAYS", "30")
+	t.Setenv(hostedAuditRetentionModeEnv, arm.mode)
+	t.Setenv(hostedFreeRetentionDaysEnv, arm.freeDays)
 	svc, _, admin := hostedCleanup(t, 3, true) // sets DEPLOYMENT_MODE=community-saas
 	admin.MatchExpectationsInOrder(false)
 	for i := 0; i < 4; i++ {
 		expectPaid(admin, paid)
+		admin.ExpectQuery(regexp.QuoteMeta(registeredHostedTenantSQL)).WithArgs("cs_free").
+			WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
 	}
 	prev := auditCleanupService
 	auditCleanupService = svc
 	t.Cleanup(func() { auditCleanupService = prev })
 }
 
+// assertReadWindows checks a read for the paid tenant (always 30 days) and the
+// unpaid registered one (the arm's window, and not the other one).
+func assertReadWindows(t *testing.T, what string, arm hostedFreeArm, read func(http.ResponseWriter, string)) {
+	t.Helper()
+	paid := auditReadsFrom(t, "cs_paid", read)
+	if !readsFromDaysBack(paid, 30) || readsFromDaysBack(paid, 3) {
+		t.Fatalf("%s: the paid tenant's %s was bounded at %v; want 30 days back", arm.name, what, paid)
+	}
+	other := 30
+	if arm.wantFree == 30 {
+		other = 3
+	}
+	free := auditReadsFrom(t, "cs_free", read)
+	if !readsFromDaysBack(free, arm.wantFree) || readsFromDaysBack(free, other) {
+		t.Fatalf("%s: an unpaid tenant's %s was bounded at %v; want %d days back", arm.name, what, free, arm.wantFree)
+	}
+}
+
 func TestEveryAuditReadReachesBackAsFarAsTheCallerTenantKeepsRows(t *testing.T) {
-	for name, route := range auditReads {
-		t.Run(name, func(t *testing.T) {
-			withHostedRetentionReads(t, "cs_paid")
-			read := route(t)
-			paid := auditReadsFrom(t, "cs_paid", read)
-			if !readsFromDaysBack(paid, 30) || readsFromDaysBack(paid, 3) {
-				t.Fatalf("the paid tenant's %s was bounded at %v; want 30 days back", name, paid)
-			}
-			free := auditReadsFrom(t, "cs_free", read)
-			if !readsFromDaysBack(free, 3) || readsFromDaysBack(free, 30) {
-				t.Fatalf("an unpaid tenant's %s was bounded at %v; want 3 days back", name, free)
-			}
-		})
+	for _, arm := range hostedFreeArms {
+		for name, route := range auditReads {
+			t.Run(arm.name+"/"+name, func(t *testing.T) {
+				withHostedRetentionReads(t, arm, "cs_paid")
+				assertReadWindows(t, name, arm, route(t))
+			})
+		}
 	}
 }

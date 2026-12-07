@@ -6,6 +6,7 @@ package orchestrator
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -151,6 +152,11 @@ func (s *AuditCleanupService) CleanupExpiredAuditLogs(ctx context.Context) (int6
 	if s.db == nil {
 		return 0, nil
 	}
+	// #4922 / #4870: Community SaaS deletes through the platform-admin pool,
+	// by bucket, in report or enforce mode (audit_cleanup_hosted.go).
+	if isCommunitySaasMode() {
+		return s.cleanupHostedAuditLogs(ctx)
+	}
 
 	perTenantBuckets, paidKnown := s.hostedRetentionBuckets(ctx)
 
@@ -260,9 +266,19 @@ const hostedRetentionGraceDays = 30
 // still retrying (past_due), a cancellation or a lapse deletes nothing at
 // once. The retired Plugin Pro licence (plugin_user_licenses) earns nothing
 // here or in the agent (#4821).
+//
+// A row with NO paid_until counts as paid while it was updated within the
+// grace window (#4931 R3). checkout.session.completed writes a new
+// subscription as pending with paid_until NULL, and that upsert REPLACES a
+// canceled, past_due, disputed or lapsed row of the same tenant
+// (billing/webhook.go applyHostedSubscription). Without this, a customer in
+// their grace who starts a new checkout would fall to the Free retention
+// until invoice.paid arrives. The rule errs toward keeping: an abandoned
+// pending checkout also keeps the plan retention for the grace window.
 const paidHostedSubscriptionsSQL = `
 		SELECT tenant_id FROM hosted_subscriptions
-		 WHERE paid_until > NOW() - make_interval(days => $1)`
+		 WHERE paid_until > NOW() - make_interval(days => $1)
+		    OR (paid_until IS NULL AND updated_at > NOW() - make_interval(days => $1))`
 
 // hostedRetentionBuckets is the per-tenant retention of paid Hosted Starter
 // tenants, and whether the paid tenants are known. A deployment that is not
@@ -291,6 +307,10 @@ func (s *AuditCleanupService) hostedRetentionBuckets(ctx context.Context) (map[i
 	return buckets, true
 }
 
+// errHostedSubscriptionsMissing is paidHostedTenants' answer when
+// hosted_subscriptions does not exist. The Hosted cleanup deletes nothing on it.
+var errHostedSubscriptionsMissing = errors.New("hosted_subscriptions does not exist")
+
 // paidHostedTenants lists the tenants with a paid Hosted Starter subscription,
 // through the platform-admin pool: hosted_subscriptions is FORCE RLS per
 // tenant, so the app-role pool reads none of another tenant's rows. A
@@ -305,7 +325,10 @@ func (s *AuditCleanupService) paidHostedTenants(ctx context.Context) ([]string, 
 		rows, err := s.retentionAdminDB.QueryContext(ctx, q, hostedRetentionGraceDays)
 		if err != nil {
 			if isRelationDoesNotExist(err) {
-				continue
+				// #4931 R3: on Community SaaS the table is part of the schema;
+				// without it no tenant can be told paid from free, so callers
+				// fail closed (errHostedSubscriptionsMissing).
+				return nil, fmt.Errorf("%w: %v", errHostedSubscriptionsMissing, err)
 			}
 			return nil, err
 		}
@@ -355,7 +378,12 @@ func (s *AuditCleanupService) retentionDaysFor(ctx context.Context, tenantID str
 			return hostedRetentionCeilingDays
 		}
 	}
-	return deployment
+	// #4870: a registered tenant without a paid subscription reads back as far
+	// as the Free retention keeps its rows, once that retention is enforced.
+	if days, ok := s.freeHostedRetentionFor(ctx, tenantID); ok {
+		return days
+	}
+	return hostedDefaultRetentionDays(deployment)
 }
 
 // RetentionCutoffFor is the earliest timestamp tenantID's audit reads reach:

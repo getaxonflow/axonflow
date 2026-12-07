@@ -23,7 +23,7 @@ func setLiveHostedLaunchValues(t *testing.T) {
 	t.Setenv("AXONFLOW_HOSTED_PAID_GATE", "enforce")
 	t.Setenv(hostedPublicBaseURLEnv, "https://try.getaxonflow.com")
 	t.Setenv(hostedPortalPublicBaseURLEnv, "https://portal.try.getaxonflow.com")
-	t.Setenv("AXONFLOW_HOSTED_INCLUDED_EVENTS", "1000")
+	t.Setenv("AXONFLOW_HOSTED_INCLUDED_EVENTS", "100000")
 	t.Setenv("AXONFLOW_HOSTED_INCLUDED_CASES", "100")
 	t.Setenv("AXONFLOW_HOSTED_INCLUDED_SEATS", "2")
 	t.Setenv("AXONFLOW_HOSTED_INCLUDED_INTEGRATIONS", "1")

@@ -13,7 +13,7 @@
 
 # Cross-compile on the build platform (CGO_ENABLED=0 → no emulation needed for
 # the compile step; TARGETOS/TARGETARCH are provided by buildx per platform leg).
-FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.26.10-alpine AS builder
+FROM --platform=$BUILDPLATFORM public.ecr.aws/docker/library/golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -31,7 +31,7 @@ ARG TARGETARCH
 # emitter contract is to swallow a non-2xx. The adapter's startup ping would
 # therefore have been dropped with HTTP 400, silently, forever — the exact
 # invisibility this train is closing.
-ARG AXONFLOW_VERSION=11.9.1
+ARG AXONFLOW_VERSION=11.10.0
 
 RUN apk add --no-cache git ca-certificates
 
@@ -104,7 +104,7 @@ FROM public.ecr.aws/docker/library/alpine:3.24
 # base image carries the fix (then this line is a no-op and can go).
 RUN apk upgrade --no-cache libssl3 libcrypto3 zlib busybox busybox-binsh ssl_client
 
-ARG AXONFLOW_VERSION=11.9.1
+ARG AXONFLOW_VERSION=11.10.0
 ENV AXONFLOW_VERSION=${AXONFLOW_VERSION}
 
 LABEL name="AxonFlow Gateway Adapters" \

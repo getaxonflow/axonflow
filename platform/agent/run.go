@@ -1305,6 +1305,14 @@ func Run() {
 			// next boot, and nothing any engine enforces depends on it.
 			importPolicyOverrideDrafts(migrationDB)
 
+			// #5130: a stack that provisions the two database roles itself
+			// (AXONFLOW_DB_PROVISION_APP_ROLES=true) has their passwords set
+			// here, after migration 098 created them and before any pool
+			// opens as either role. A no-op when the variable is unset.
+			provisionAppRoleLoginsAtBoot(migrationDB, roleDBTarget{
+				host: dbHost, port: dbPort, name: dbName, sslmode: dbSSLMode,
+			}, os.Getenv)
+
 			// #2535: sync the validated license tier into the deployment org's
 			// organizations.tier row. Runs here — after migrations, on the
 			// migrationDB connection on which the promote helpers were just

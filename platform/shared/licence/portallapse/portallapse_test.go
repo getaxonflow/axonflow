@@ -90,12 +90,12 @@ func TestReadOnlyMiddleware(t *testing.T) {
 		served       bool
 	}{
 		{http.MethodGet, "/api/v1/audit/search", true},
-		{http.MethodGet, "/api/v1/policies", true},
+		{http.MethodGet, "/api/v1/users", true},
 		{http.MethodPost, "/api/v1/auth/login", true},
 		{http.MethodPost, "/api/v1/auth/logout", true},
 		{http.MethodPost, "/api/v1/audit/export", true},
 		{http.MethodPost, "/api/v1/evidence/export", true},
-		{http.MethodPost, "/api/v1/policies", false},
+		{http.MethodPost, "/api/v1/users", false},
 		{http.MethodPost, "/api/v1/keys", false},
 		{http.MethodPost, "/api/v1/keys/bootstrap/rearm", false},
 		// R3 #4993 S1: access-reducing writes are never blocked by a lapse.

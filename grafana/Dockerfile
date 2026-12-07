@@ -25,7 +25,7 @@
 # server binary embeds x/net v0.62.0 (13.3.0 embedded v0.61.0).
 FROM mirror.gcr.io/grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream
 
-FROM public.ecr.aws/docker/library/golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder
+FROM public.ecr.aws/docker/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS plugin-builder
 
 ARG TARGETOS
 ARG TARGETARCH

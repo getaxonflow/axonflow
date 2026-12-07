@@ -1663,6 +1663,7 @@ func initializeComponents() {
 	if usageDB != nil {
 		auditCleanupService = NewAuditCleanupService(usageDB, tierChecker)
 		WarnIfHostedRetentionUnset()
+		WarnIfHostedFreeRetentionUnset()
 
 		// #2590: config-governed retention executor for the six audit tables
 		// that had a retention config row but no executing prune branch

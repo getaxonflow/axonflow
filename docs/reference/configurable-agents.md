@@ -2,7 +2,7 @@
 
 **Last Updated:** February 2026
 
-**Platform Version:** 11.9.1
+**Platform Version:** 11.10.0
 
 Configure Multi-Agent Planning (MAP) agents using YAML files instead of hardcoded templates.
 

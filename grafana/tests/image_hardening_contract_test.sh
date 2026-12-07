@@ -78,7 +78,7 @@ fi
 # while every presence check in this file still passed.
 expected_froms="$(printf '%s\n' \
   'FROM mirror.gcr.io/grafana/grafana:13.3.1-slim@sha256:49221b454a407632e47e6d4bbc2bb1585c462bf68c6fb9ebed4aa072b027595a AS grafana-upstream' \
-  'FROM public.ecr.aws/docker/library/golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder' \
+  'FROM public.ecr.aws/docker/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS plugin-builder' \
   'FROM grafana-upstream AS runtime-base' \
   'FROM runtime-base AS otel' \
   'FROM runtime-base AS release')"
@@ -113,7 +113,7 @@ for checksum in \
 done
 
 # --- the from-source backends ---------------------------------------------------
-grep -Fxq 'FROM public.ecr.aws/docker/library/golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder' "${DOCKERFILE}" \
+grep -Fxq 'FROM public.ecr.aws/docker/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS plugin-builder' "${DOCKERFILE}" \
   || fail "plugin builder must be patched and digest-pinned"
 grep -Fxq 'ARG POSTGRES_PLUGIN_SOURCE_COMMIT=975580aadf51fa075e0181026abd0dcfb9f366dd' "${DOCKERFILE}" \
   || fail "PostgreSQL backend source commit is not pinned"
@@ -243,7 +243,7 @@ stage_text() {
   ' <<<"${canon}"
 }
 expected_plugin_builder="$(cat <<'GOLDEN'
-FROM public.ecr.aws/docker/library/golang:1.27.3-alpine3.24@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb AS plugin-builder
+FROM public.ecr.aws/docker/library/golang:1.27.4-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS plugin-builder
 ARG TARGETOS
 ARG TARGETARCH
 ARG XNET_VERSION=v0.62.0
