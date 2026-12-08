@@ -1,6 +1,6 @@
 {
   "schema": "1.1",
-  "platform_version": "11.10.0",
+  "platform_version": "11.11.0",
   "generated": "2026-11-06",
   "scan_roots": [
     "platform/agent",

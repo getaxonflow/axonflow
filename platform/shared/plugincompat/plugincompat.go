@@ -97,6 +97,20 @@ var minVersion = map[string]string{
 //
 // Release-train history, newest first:
 //
+//   - the v11.11.0 train recommends Claude Code 1.16.2 (published 2026-12-08
+//     on the GitHub marketplace, release v1.16.2), Cursor 1.12.0 (published
+//     2026-12-08, release v1.12.0) and Codex 1.12.0 (published 2026-12-08,
+//     release v1.12.0 with its install tarball). When the plugin cannot
+//     govern a call for a reason the user can fix (unlinked, over a Hosted
+//     limit, no active plan), the call runs with a warning instead of being
+//     denied, and a local seatbelt keeps blocking catastrophic commands in
+//     every mode. Claude Code 1.16.1 and 1.16.2 close two fail-opens in
+//     1.16.0: a command too long to check is asked at once instead of timing
+//     the hook out, and without jq a line break can no longer hide a second
+//     command from the seatbelt. The first v11.11.0 cut recommended Claude
+//     Code 1.16.0 with Cursor and Codex at 1.11.0; the re-cut folds these
+//     releases in. Every other recommendation and every minimum is unchanged.
+//
 //   - the v11.8.0 train recommends OpenClaw 2.12.0 (published 2026-12-01 on
 //     npm): a failed policy check now asks for approval instead of running
 //     the tool, plain http:// to a remote host is refused unless
@@ -205,9 +219,9 @@ var minVersion = map[string]string{
 //     zero-rows fallback until upgraded.
 var recommendedVersion = map[string]string{
 	"openclaw":       "2.12.0",
-	"claude-code":    "1.15.0",
-	"cursor":         "1.11.0",
-	"codex":          "1.11.0",
+	"claude-code":    "1.16.2",
+	"cursor":         "1.12.0",
+	"codex":          "1.12.0",
 	"claude-desktop": "0.4.1",
 	"n8n":            "1.3.0",
 	"google-adk":     "1.4.0",

@@ -355,8 +355,8 @@ func TestRateLimitDifferentClients(t *testing.T) {
 	count1, _, _ := getRateLimitStatus(client1)
 	count2, _, _ := getRateLimitStatus(client2)
 
-	if count1 != limit+1 { // limit + 1 failed attempt
-		t.Errorf("Client1 count should be %d, got %d", limit+1, count1)
+	if count1 != limit { // the refused attempt is not counted
+		t.Errorf("Client1 count should be %d, got %d", limit, count1)
 	}
 
 	if count2 != 1 {

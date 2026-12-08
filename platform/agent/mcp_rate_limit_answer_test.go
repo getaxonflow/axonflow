@@ -180,6 +180,7 @@ func TestEnforceMCPSessionDailyCap_ASessionBuiltForTheRequestIsCountedOnce(t *te
 	stubDailyChecker(t, func(context.Context, string, int, *sql.DB) error { return nil })
 	key := "cs_4261_counted_once"
 	useRateLimitKey(t, key)
+	useRateLimitKey(t, tierMinuteKey(key))
 
 	for call := 1; call <= 26; call++ {
 		// What Authenticate's pre-credential limiter does on this request.
@@ -192,6 +193,10 @@ func TestEnforceMCPSessionDailyCap_ASessionBuiltForTheRequestIsCountedOnce(t *te
 
 		if got := rateLimitCount(key); got != call {
 			t.Fatalf("after call %d the count is %d, want %d: each call is counted once", call, got, call)
+		}
+		// The tier counts on its own key, and only what it admitted (#5183).
+		if got, want := rateLimitCount(tierMinuteKey(key)), min(call, 25); got != want {
+			t.Fatalf("after call %d the tier key counts %d, want %d", call, got, want)
 		}
 		if call <= 25 {
 			if blocked {
@@ -213,14 +218,18 @@ func TestEnforceMCPSessionDailyCap_ACachedSessionIsCountedByTheCap(t *testing.T)
 	stubDailyChecker(t, func(context.Context, string, int, *sql.DB) error { return nil })
 	key := "cs_4261_cached_session"
 	useRateLimitKey(t, key)
+	useRateLimitKey(t, tierMinuteKey(key))
 
 	for call := 1; call <= 26; call++ {
 		rr := httptest.NewRecorder()
 		session := &mcpSession{tenantID: key, tier: "Free"}
 		blocked := enforceMCPSessionDailyCap(rr, &jsonRPCRequest{ID: call}, session)
 
-		if got := rateLimitCount(key); got != call {
-			t.Fatalf("after call %d the count is %d, want %d: the cap counts a cached session's call", call, got, call)
+		// Every admitted call is counted; the refused 26th is not, so a
+		// throttled client's retries do not keep its window full.
+		want := min(call, 25)
+		if got := rateLimitCount(tierMinuteKey(key)); got != want {
+			t.Fatalf("after call %d the count is %d, want %d: the cap counts a cached session's admitted calls", call, got, want)
 		}
 		if call <= 25 {
 			if blocked {
@@ -244,8 +253,8 @@ func TestEnforceMCPSessionDailyCap_TheMinuteBranchAnswersPerMinute(t *testing.T)
 		return nil
 	})
 	key := "cs_4261_minute_branch"
-	useRateLimitKey(t, key)
-	seedRateLimitCount(key, 100)
+	useRateLimitKey(t, tierMinuteKey(key))
+	seedRateLimitCount(tierMinuteKey(key), 100) // the tier's own key (#5183)
 
 	rr := httptest.NewRecorder()
 	if !enforceMCPSessionDailyCap(rr, &jsonRPCRequest{ID: "m"}, &mcpSession{tenantID: key, tier: "Free", authenticatedThisRequest: true}) {
@@ -388,8 +397,9 @@ func TestHandleMCPToolsCall_ALimitRefusalIsAuditedAsTheLimitThatRefused(t *testi
 			t.Setenv("DEPLOYMENT_MODE", "community-saas")
 			key := "cs_4261_audit_" + tc.name
 			useRateLimitKey(t, key)
+			useRateLimitKey(t, tierMinuteKey(key))
 			if tc.seedCount > 0 {
-				seedRateLimitCount(key, tc.seedCount)
+				seedRateLimitCount(tierMinuteKey(key), tc.seedCount) // the tier's own key (#5183)
 			}
 			stubDailyChecker(t, func(context.Context, string, int, *sql.DB) error { return tc.daily })
 
@@ -498,6 +508,7 @@ func TestRateLimitCount_ReadsTheInMemoryCountWhileRedisFails(t *testing.T) {
 	t.Cleanup(func() { redisClient = orig })
 	key := "cs_4261_redis_down"
 	useRateLimitKey(t, key)
+	useRateLimitKey(t, tierMinuteKey(key))
 
 	for call := 1; call <= 26; call++ {
 		// Authenticate's pre-credential limiter, falling back to memory.

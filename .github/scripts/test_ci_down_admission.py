@@ -1228,5 +1228,155 @@ class ReleaseBuildPlanTest(unittest.TestCase):
             self.generator.build_plan(self.root, "enterprise", {"attacker-image"})
 
 
+
+class KeyFormatTest(unittest.TestCase):
+    """#5190: the admission names the key format, so OpenSSL and LibreSSL agree."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="ci-down-keyformat-")
+        self.root = pathlib.Path(self.temporary.name)
+        self.private = self.root / "key.pem"
+        self.public_pem = self.root / "public.pem"
+        self.public_der = self.root / "public.der"
+        run = lambda *a: subprocess.run(a, check=True, capture_output=True)
+        run("openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(self.private))
+        run("openssl", "pkey", "-in", str(self.private), "-pubout", "-out", str(self.public_pem))
+        run("openssl", "pkey", "-in", str(self.private), "-pubout", "-outform", "DER", "-out", str(self.public_der))
+        self.der_sha256 = hashlib.sha256(self.public_der.read_bytes()).hexdigest()
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def test_der_and_pem_give_the_same_fingerprint(self) -> None:
+        self.assertEqual(admission._public_key_fingerprint(self.public_der.read_bytes()), self.der_sha256)
+        self.assertEqual(admission._public_key_fingerprint(self.public_pem.read_bytes()), self.der_sha256)
+        self.assertEqual(admission._public_key_fingerprint(self.public_der), self.der_sha256)
+
+    def test_the_format_is_named_on_every_openssl_call(self) -> None:
+        seen: list[list[str]] = []
+        real = subprocess.check_output
+
+        def spy(command, **kwargs):
+            seen.append(list(command))
+            return real(command, **kwargs)
+
+        with mock.patch.object(admission.subprocess, "check_output", side_effect=spy):
+            admission._public_key_fingerprint(self.public_der.read_bytes())
+            admission._public_key_fingerprint(self.public_pem.read_bytes())
+        self.assertEqual([c[c.index("-inform") + 1] for c in seen], ["DER", "PEM"])
+
+    def test_empty_openssl_output_is_refused_never_hashed(self) -> None:
+        with mock.patch.object(admission.subprocess, "check_output", return_value=b""):
+            with self.assertRaisesRegex(admission.AdmissionError, "openssl wrote nothing"):
+                admission._public_key_fingerprint(self.public_der.read_bytes())
+
+    def test_empty_key_is_refused(self) -> None:
+        with self.assertRaises(admission.AdmissionError):
+            admission._public_key_fingerprint(b"")
+
+    def test_the_empty_sha256_constant_is_the_hash_of_nothing(self) -> None:
+        self.assertEqual(admission.EMPTY_SHA256, hashlib.sha256(b"").hexdigest())
+
+    def _envelope(self, payload: bytes, fingerprint: str, private: pathlib.Path | None = None,
+                  flip_byte: int | None = None) -> pathlib.Path:
+        body = self.root / "payload"
+        body.write_bytes(payload)
+        signature = self.root / "signature.der"
+        subprocess.run(["openssl", "dgst", "-sha256", "-sign", str(private or self.private), "-out", str(signature), str(body)],
+                       check=True, capture_output=True)
+        if flip_byte is not None:
+            raw = bytearray(signature.read_bytes())
+            raw[flip_byte] ^= 0x01
+            signature.write_bytes(bytes(raw))
+        envelope = {
+            "kms_key_arn": "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000",
+            "kms_public_key_sha256": fingerprint,
+            "payload_sha256": hashlib.sha256(payload).hexdigest(),
+            "schema_version": admission.SCHEMA_VERSION,
+            "signature_base64": base64.b64encode(signature.read_bytes()).decode(),
+            "signing_algorithm": "ECDSA_SHA_256",
+            "trust_mode": admission.TRUST_MODE,
+        }
+        path = self.root / "envelope.json"
+        path.write_bytes(admission.canonical(envelope))
+        return path
+
+    def test_signature_verifies_with_a_der_key_and_a_pem_key(self) -> None:
+        payload = b'{"x":1}'
+        envelope = self._envelope(payload, self.der_sha256)
+        arn = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000"
+        for key in (self.public_der.read_bytes(), self.public_pem.read_bytes()):
+            admission._verify_signature(payload, envelope, key, arn, self.der_sha256)
+        with self.assertRaises(admission.AdmissionError):
+            admission._verify_signature(b'{"x":2}', envelope, self.public_der.read_bytes(), arn, self.der_sha256)
+
+    def test_a_signature_openssl_rejects_is_refused(self) -> None:
+        # These envelopes pass every identity check (payload sha256, key ARN, fingerprint),
+        # so the refusal can come only from openssl's verdict (R3 M4: ignoring it must fail here).
+        payload = b'{"x":1}'
+        arn = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000"
+        other = self.root / "other-key.pem"
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(other)],
+                       check=True, capture_output=True)
+        cases = {
+            "signed by another private key": self._envelope(payload, self.der_sha256, private=other),
+            "one flipped byte in the signature": self._envelope(payload, self.der_sha256, flip_byte=-1),
+        }
+        for label, envelope in cases.items():
+            for key in (self.public_der.read_bytes(), self.public_pem.read_bytes()):
+                with self.subTest(case=label, key_format=admission._key_format(key)):
+                    with self.assertRaisesRegex(admission.AdmissionError, "KMS signature verification failed"):
+                        admission._verify_signature(payload, envelope, key, arn, self.der_sha256)
+
+    def test_exit_zero_without_verified_ok_is_refused(self) -> None:
+        # #5195 R3: every real bad signature already fails on openssl's exit code, so the
+        # "Verified OK" stdout check had no test of its own; a mutant dropping it survived.
+        # Here openssl "exits 0" without printing the verdict: the stdout check alone refuses.
+        payload = b'{"x":1}'
+        arn = "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000"
+        envelope = self._envelope(payload, self.der_sha256)
+        key = self.public_der.read_bytes()
+        real = subprocess.run
+        seen: list[list[str]] = []
+
+        def openssl_says(stdout: str):
+            def fake(command, *args, **kwargs):
+                if list(command[:2]) == ["openssl", "dgst"]:
+                    seen.append(list(command))
+                    return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+                return real(command, *args, **kwargs)
+            return fake
+
+        for stdout in ("", "Verification Failure\n", "Verified OK, probably\n"):
+            with self.subTest(stdout=stdout):
+                with mock.patch.object(admission.subprocess, "run", side_effect=openssl_says(stdout)):
+                    with self.assertRaisesRegex(admission.AdmissionError, "KMS signature verification failed"):
+                        admission._verify_signature(payload, envelope, key, arn, self.der_sha256)
+        # Positive control: the same fake printing the verdict passes, so the refusals above
+        # came from the stdout check and not from the fake itself.
+        with mock.patch.object(admission.subprocess, "run", side_effect=openssl_says("Verified OK\n")):
+            admission._verify_signature(payload, envelope, key, arn, self.der_sha256)
+        self.assertEqual(len(seen), 4, "the fake never saw the openssl dgst call")
+
+    def test_a_pem_with_leading_junk_is_refused_not_guessed(self) -> None:
+        with self.assertRaises(admission.AdmissionError):
+            admission._public_key_fingerprint(b"\xef\xbb\xbf" + self.public_pem.read_bytes())
+
+    @unittest.skipUnless(
+        pathlib.Path("/usr/bin/openssl").exists()
+        and "LibreSSL" in subprocess.run(["/usr/bin/openssl", "version"], capture_output=True, text=True).stdout,
+        "no LibreSSL at /usr/bin/openssl (macOS only)",
+    )
+    def test_libressl_first_on_path_gives_the_same_answers(self) -> None:
+        # The R13 failure (2026-12-07): LibreSSL first on PATH could not read the DER keys.
+        with mock.patch.dict(admission.os.environ, {"PATH": "/usr/bin:/bin"}):
+            self.assertEqual(admission._public_key_fingerprint(self.public_der.read_bytes()), self.der_sha256)
+            payload = b'{"x":1}'
+            envelope = self._envelope(payload, self.der_sha256)
+            admission._verify_signature(payload, envelope, self.public_der.read_bytes(),
+                                        "arn:aws:kms:us-east-1:000000000000:key/00000000-0000-0000-0000-000000000000",
+                                        self.der_sha256)
+
+
 if __name__ == "__main__":
     unittest.main()

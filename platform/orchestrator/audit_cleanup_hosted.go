@@ -13,8 +13,8 @@ package orchestrator
 // Hosted DELETE and COUNT here runs on the platform-admin (BYPASSRLS) pool; with
 // no such pool nothing is deleted, and that is counted and logged.
 //
-// #4870: a tenant with a Community SaaS registration and no paid Hosted Starter
-// subscription (paid, or within the 30-day grace after paid_until) keeps its
+// #4870: a tenant with a Community SaaS registration and no paid Hosted plan
+// (subscription or plan grant; paid, or within the 30-day grace) keeps its
 // audit rows for the Free tier's retention, AXONFLOW_HOSTED_FREE_RETENTION_DAYS
 // (3), not the deployment licence's. The bucket is POSITIVE: system rows
 // (NULL tenant), the deployment's own tenant and any tenant id without a
@@ -212,28 +212,36 @@ func (s *AuditCleanupService) hostedAuditBuckets(ctx context.Context) ([]hostedA
 	}
 	if err != nil {
 		hostedRetentionUnapplied.WithLabelValues("paid_tenants_unreadable").Inc()
-		log.Printf("[AuditCleanup] WARNING: the paid Hosted Starter tenants could not be read (%v); no tenant's rows are deleted before the published %d-day ceiling", err, hostedRetentionCeilingDays)
+		// #5214: no tenant can be excluded and any of them may be on Hosted
+		// Scale, so nothing is deleted before the LONGEST published plan
+		// ceiling (365 days; it was Starter's 30 while Starter was the only
+		// paid plan).
+		log.Printf("[AuditCleanup] WARNING: the paid Hosted tenants could not be read (%v); no tenant's rows are deleted before the longest published %d-day plan ceiling", err, hostedLongestRetentionCeilingDays)
 		days := deployment
-		if days < hostedRetentionCeilingDays {
-			days = hostedRetentionCeilingDays
+		if days <= 0 {
+			// An unlimited deployment retention deletes nothing.
+			return nil, true
+		}
+		if days < hostedLongestRetentionCeilingDays {
+			days = hostedLongestRetentionCeilingDays
 		}
 		return []hostedAuditBucket{{name: hostedAuditBucketDefault, days: days}}, true
 	}
 	var buckets []hostedAuditBucket
 	isPaid := map[string]bool{}
-	for _, t := range paid {
-		isPaid[t] = true
+	explicit := make([]string, 0, len(paid))
+	for _, p := range paid {
+		isPaid[p.tenantID] = true
+		explicit = append(explicit, p.tenantID)
 	}
 	if len(paid) > 0 {
-		days, ok := hostedRetentionDays()
-		if !ok {
-			hostedRetentionUnapplied.WithLabelValues("retention_days_unset").Inc()
-			log.Printf("[AuditCleanup] WARNING: %s is missing or invalid; %d paid Hosted Starter tenant(s) are kept for the published %d-day ceiling", hostedRetentionDaysEnv, len(paid), hostedRetentionCeilingDays)
-			days = hostedRetentionCeilingDays
+		// #5214: one paid bucket per retention, shortest first; each tenant
+		// keeps its plan's days (the longest of its plans).
+		order, byDays := hostedPaidRetentionBuckets(paid)
+		for _, days := range order {
+			buckets = append(buckets, hostedAuditBucket{name: hostedAuditBucketPaid, days: days, tenants: byDays[days]})
 		}
-		buckets = append(buckets, hostedAuditBucket{name: hostedAuditBucketPaid, days: days, tenants: paid})
 	}
-	explicit := append([]string(nil), paid...)
 	if freeDays, ok := hostedFreeRetentionDays(); !ok {
 		hostedRetentionUnapplied.WithLabelValues("free_retention_unset").Inc()
 		log.Printf("[AuditCleanup] WARNING: %s is missing or not 1-%d; tenants without a subscription keep the deployment retention", hostedFreeRetentionDaysEnv, hostedRetentionCeilingDays)

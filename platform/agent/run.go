@@ -732,6 +732,24 @@ type Client struct {
 	// top of the monthly Hosted Starter allowance.
 	HostedPaid bool `json:"hosted_paid,omitempty"`
 
+	// HostedPlan is the paid Hosted plan this request was admitted under
+	// (#5177): its source (subscription or operator grant) and the allowance
+	// it is metered against. Set exactly when HostedPaid is; nil otherwise.
+	// Never serialised: it is resolved per request, not carried by a client.
+	HostedPlan *hostedPlan `json:"-"`
+	// hostedMeteredByAuth: authentication reserved this request's governed
+	// event in the Hosted ledger and checked its burst there (#4839), so the
+	// per-minute check in enforceCommunitySaasDailyCap does not count it again.
+	hostedMeteredByAuth bool
+
+	// hostedFree marks a Hosted Free request (#5215): a tenant with no paid
+	// plan, admitted under the Free daily allowance instead of 402.
+	hostedFree bool
+	// hostedMeteredRoute: the route is a governed event (the Hosted route
+	// census classes it execution or evaluation). A Free tenant's daily
+	// allowance counts only these (#5215).
+	hostedMeteredRoute bool
+
 	// ConnectorGrantID is set when the request authenticated with a public MCP
 	// connector access token (#4766, ADR-074 decision 3): the Hosted Portal
 	// grant the token belongs to. Empty for every other credential. An MCP
@@ -2448,7 +2466,7 @@ func clientRequestHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if authErr.Code == "hosted_monthly_limit_reached" {
-			writeHostedMonthlyLimitReached(w)
+			writeHostedLimitReachedWorkWaits(w, authErr.LimitEnvelope)
 			return
 		}
 		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {

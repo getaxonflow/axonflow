@@ -117,17 +117,36 @@ def _timestamp(value: object, label: str) -> dt.datetime:
     return parsed.astimezone(dt.timezone.utc)
 
 
+# sha256 of zero bytes: what an openssl that parsed nothing and still exited 0 would hash to.
+EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+
+def _key_format(public_key: bytes) -> str:
+    """PEM or DER, from the bytes themselves (#5190).
+
+    The pinned keys are DER; tests and the provider hand over PEM. Naming the format
+    explicitly makes OpenSSL and LibreSSL agree: LibreSSL reads only PEM unless told.
+    Bytes that do not start exactly with a PEM header are treated as DER, so a PEM with
+    leading junk (a BOM, whitespace) fails to parse and is refused.
+    """
+    return "PEM" if public_key.startswith(b"-----BEGIN ") else "DER"
+
+
 def _public_key_fingerprint(public_key: pathlib.Path | bytes) -> str:
-    command = ["openssl", "pkey", "-pubin", "-outform", "DER"]
-    kwargs: dict[str, object] = {"stderr": subprocess.PIPE}
-    if isinstance(public_key, pathlib.Path):
-        command.extend(["-in", str(public_key)])
-    else:
-        kwargs["input"] = public_key
     try:
-        der = subprocess.check_output(command, **kwargs)
+        key = public_key.read_bytes() if isinstance(public_key, pathlib.Path) else public_key
+    except OSError as exc:
+        raise AdmissionError("cannot parse pinned KMS public key") from exc
+    if not key:
+        raise AdmissionError("cannot parse pinned KMS public key: it is empty")
+    command = ["openssl", "pkey", "-pubin", "-inform", _key_format(key), "-outform", "DER"]
+    try:
+        der = subprocess.check_output(command, input=key, stderr=subprocess.PIPE)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise AdmissionError("cannot parse pinned KMS public key") from exc
+    if not der:
+        # #5190: never hash empty output into a "fingerprint" (it would be EMPTY_SHA256).
+        raise AdmissionError("cannot parse pinned KMS public key: openssl wrote nothing")
     return hashlib.sha256(der).hexdigest()
 
 
@@ -450,7 +469,8 @@ def _verify_signature(
         root = pathlib.Path(temporary)
         payload_path = root / "payload"
         signature_path = root / "signature"
-        public_key_path = root / "public-key.pem"
+        key_format = _key_format(public_key)
+        public_key_path = root / f"public-key.{key_format.lower()}"
         payload_path.write_bytes(payload)
         signature_path.write_bytes(signature)
         public_key_path.write_bytes(public_key)
@@ -459,6 +479,8 @@ def _verify_signature(
                 "openssl",
                 "dgst",
                 "-sha256",
+                "-keyform",
+                key_format,
                 "-verify",
                 str(public_key_path),
                 "-signature",
@@ -468,7 +490,8 @@ def _verify_signature(
             capture_output=True,
             text=True,
         )
-    if result.returncode != 0:
+    # Both the exit code and openssl's own verdict line (OpenSSL and LibreSSL print it).
+    if result.returncode != 0 or result.stdout.strip() != "Verified OK":
         raise AdmissionError("KMS signature verification failed")
 
 

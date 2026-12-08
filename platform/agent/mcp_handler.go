@@ -1546,7 +1546,7 @@ func mcpQueryHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if authErr.Code == "hosted_monthly_limit_reached" {
-			writeHostedMonthlyLimitReached(w)
+			writeHostedLimitReachedWorkWaits(w, authErr.LimitEnvelope)
 			return
 		}
 		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
@@ -2054,7 +2054,7 @@ func mcpExecuteHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if authErr.Code == "hosted_monthly_limit_reached" {
-			writeHostedMonthlyLimitReached(w)
+			writeHostedLimitReachedWorkWaits(w, authErr.LimitEnvelope)
 			return
 		}
 		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
@@ -2665,7 +2665,7 @@ func mcpCheckInputHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if authErr.Code == "hosted_monthly_limit_reached" {
-			writeHostedMonthlyLimitReached(w)
+			writeHostedMonthlyLimitReached(w, authErr.LimitEnvelope)
 			return
 		}
 		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {
@@ -3331,7 +3331,7 @@ func mcpCheckOutputHandler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if authErr.Code == "hosted_monthly_limit_reached" {
-			writeHostedMonthlyLimitReached(w)
+			writeHostedMonthlyLimitReached(w, authErr.LimitEnvelope)
 			return
 		}
 		if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {

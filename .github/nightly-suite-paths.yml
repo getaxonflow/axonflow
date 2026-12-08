@@ -866,6 +866,65 @@ suites:
   - docker-compose.enterprise.yml
   - docker-compose.community-saas.yml
   - .github/workflows/hosted-event-replay-e2e.yml
+  csaas-minute-limit-refusals-e2e.yml:
+  - runtime-e2e/5181_csaas_minute_limit_refusals/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/compose_project.sh
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/agent/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - docker-compose.community-saas.yml
+  - .github/workflows/csaas-minute-limit-refusals-e2e.yml
+  csaas-tier-minute-refusals-e2e.yml:
+  - runtime-e2e/5183_csaas_tier_minute_refusals/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/compose_project.sh
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - ee/platform/agent/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - docker-compose.community-saas.yml
+  - .github/workflows/csaas-tier-minute-refusals-e2e.yml
+  heartbeat-warn-posture-e2e.yml:
+  - runtime-e2e/5200_heartbeat_warn_posture/**
+  - runtime-e2e/lib/wait_for_stack.sh
+  - runtime-e2e/lib/compose_project.sh
+  - ee/platform/load-testing/**
+  - ee/platform/performance-testing/**
+  - ee/platform/agent/license/**
+  - platform/agent/**
+  - platform/cmd/agent/**
+  - platform/orchestrator/**
+  - platform/shared/**
+  - platform/common/**
+  - platform/connectors/**
+  - platform/database/**
+  - platform/go.mod
+  - platform/go.sum
+  - platform/decision/**
+  - migrations/**
+  - docker-compose.yml
+  - docker-compose.enterprise.yml
+  - .github/workflows/heartbeat-warn-posture-e2e.yml
   plugin-licence-retired-e2e.yml:
   - runtime-e2e/4821_plugin_licence_retired/**
   - runtime-e2e/lib/wait_for_stack.sh

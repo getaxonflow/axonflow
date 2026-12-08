@@ -145,6 +145,7 @@ var selfHostedOutcomeMigrations = []string{
 	"community-saas/207_self_hosted_outcome_authority_references.sql",
 	"community-saas/208_hosted_outcome_investigation_receipts.sql",
 	"community-saas/215_self_hosted_outcome_marketplace_eligibility.sql",
+	"community-saas/218_hosted_outcome_admit_burst_200.sql",
 }
 
 type backendProfile struct {

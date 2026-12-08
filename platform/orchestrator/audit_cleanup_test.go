@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/lib/pq"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 
 	"axonflow/platform/agent/license"
@@ -226,7 +227,9 @@ func hostedCleanup(t *testing.T, deploymentDays int, admin bool) (*AuditCleanupS
 }
 
 const (
-	paidHostedQuery = `SELECT tenant_id FROM hosted_subscriptions\s+WHERE paid_until > NOW\(\) - make_interval\(days => \$1\)\s+OR \(paid_until IS NULL AND updated_at > NOW\(\) - make_interval\(days => \$1\)\)`
+	paidHostedQuery = `SELECT tenant_id, plan FROM hosted_subscriptions\s+WHERE paid_until > NOW\(\) - make_interval\(days => \$1\)\s+OR \(paid_until IS NULL AND updated_at > NOW\(\) - make_interval\(days => \$1\)\)`
+	// #5177: the second paid source, operator plan grants.
+	paidHostedGrantsQuery = `SELECT tenant_id FROM hosted_plan_grants\s+WHERE LEAST\(expires_at, COALESCE\(revoked_at, expires_at\)\) > NOW\(\) - make_interval\(days => \$1\)`
 	// #4922: every Hosted delete runs on the platform-admin pool, in batches;
 	// #4931 R3: the outer DELETE repeats the bucket's predicate.
 	hostedTenantBatchDelete  = `DELETE FROM audit_logs WHERE id IN \(SELECT id FROM audit_logs WHERE tenant_id = ANY\(\$1\) AND timestamp < \$2 LIMIT 5000\) AND tenant_id = ANY\(\$1\) AND timestamp < \$2$`
@@ -248,15 +251,37 @@ func expectHostedDelete(m sqlmock.Sqlmock, pattern string, n int64, args ...driv
 	m.ExpectCommit()
 }
 
-// expectPaid answers the paid read (subscriptions only since #4821), asked
-// with the grace window. sqlmock refuses any other query, so a licence read
-// coming back fails every test that calls this.
+// expectPaid answers the paid reads (subscriptions since #4821, then operator
+// plan grants since #5177, which this answers with none), each asked with the
+// grace window. sqlmock refuses any other query, so a licence read coming back
+// fails every test that calls this.
 func expectPaid(m sqlmock.Sqlmock, subscriptions []string) {
-	sub := sqlmock.NewRows([]string{"tenant_id"})
+	expectPaidSources(m, subscriptions, nil)
+}
+
+// expectPaidSources is expectPaid with the granted tenants named too. Every
+// subscription is on Hosted Starter (expectPaidPlans names other plans).
+func expectPaidSources(m sqlmock.Sqlmock, subscriptions, grants []string) {
+	plans := make([][2]string, 0, len(subscriptions))
 	for _, t := range subscriptions {
-		sub.AddRow(t)
+		plans = append(plans, [2]string{t, hostedPlanStarter})
+	}
+	expectPaidPlans(m, plans, grants)
+}
+
+// expectPaidPlans answers the paid reads with each subscription's
+// {tenant, plan} (#5214) and the granted tenants.
+func expectPaidPlans(m sqlmock.Sqlmock, subscriptions [][2]string, grants []string) {
+	sub := sqlmock.NewRows([]string{"tenant_id", "plan"})
+	for _, t := range subscriptions {
+		sub.AddRow(t[0], t[1])
 	}
 	m.ExpectQuery(paidHostedQuery).WithArgs(hostedRetentionGraceDays).WillReturnRows(sub)
+	granted := sqlmock.NewRows([]string{"tenant_id"})
+	for _, t := range grants {
+		granted.AddRow(t)
+	}
+	m.ExpectQuery(paidHostedGrantsQuery).WithArgs(hostedRetentionGraceDays).WillReturnRows(granted)
 }
 
 // #4832: a paid Hosted Starter tenant keeps its audit rows for the plan's
@@ -281,6 +306,56 @@ func TestAPaidHostedTenantKeepsAuditRowsForThePlanRetention(t *testing.T) {
 	if err := admin.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// #5177: a tenant on an operator plan grant is paid, and keeps the plan
+// retention exactly as a subscriber does. Its id reaches the per-tenant
+// bucket and is excluded from the default one; a tenant in both sources is
+// counted once.
+func TestAGrantedHostedTenantKeepsAuditRowsForThePlanRetention(t *testing.T) {
+	t.Setenv("AXONFLOW_HOSTED_RETENTION_DAYS", "30")
+	t.Setenv(hostedAuditRetentionModeEnv, hostedAuditRetentionEnforce)
+	svc, mock, admin := hostedCleanup(t, 3, true)
+	expectPaidSources(admin, []string{"cs_paid_a"}, []string{"cs_granted", "cs_paid_a"})
+	tenants := func(want ...string) sqlmock.Argument { return tenantSetArg{want: want} }
+	expectHostedDelete(admin, hostedTenantBatchDelete, 2, tenants("cs_paid_a", "cs_granted"), cutoffDays(30))
+	expectHostedDelete(admin, hostedDefaultBatchDelete, 5, cutoffDays(hostedRetentionCeilingDays), tenants("cs_paid_a", "cs_granted"))
+	n, err := svc.CleanupExpiredAuditLogs(context.Background())
+	if err != nil || n != 7 {
+		t.Fatalf("deleted %d, %v; want 7 (2 at the plan's 30 days + 5 at the floored default)", n, err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	if err := admin.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// tenantSetArg matches a pq string array holding exactly these tenants, in
+// any order.
+type tenantSetArg struct{ want []string }
+
+func (a tenantSetArg) Match(v driver.Value) bool {
+	var got pq.StringArray
+	if err := got.Scan(v); err != nil {
+		if s, ok := v.(string); !ok || got.Scan(s) != nil {
+			return false
+		}
+	}
+	if len(got) != len(a.want) {
+		return false
+	}
+	seen := map[string]bool{}
+	for _, g := range got {
+		seen[g] = true
+	}
+	for _, w := range a.want {
+		if !seen[w] {
+			return false
+		}
+	}
+	return true
 }
 
 // No paid tenant: the deployment retention only, floored at the published 30
@@ -409,8 +484,9 @@ func TestUnappliedHostedRetentionKeepsPaidRowsForThePublishedCeiling(t *testing.
 		before := promtestutil.ToFloat64(hostedRetentionUnapplied.WithLabelValues("paid_tenants_unreadable"))
 		svc, mock, admin := hostedCleanup(t, 3, true)
 		admin.ExpectQuery(paidHostedQuery).WillReturnError(context.DeadlineExceeded)
-		// No tenant can be excluded, so the default delete waits for the ceiling.
-		expectHostedDelete(admin, hostedAllBatchDelete, 5, cutoffDays(hostedRetentionCeilingDays))
+		// No tenant can be excluded and any may be on Hosted Scale, so the
+		// default delete waits for the LONGEST plan ceiling, 365 days (#5214).
+		expectHostedDelete(admin, hostedAllBatchDelete, 5, cutoffDays(hostedLongestRetentionCeilingDays))
 		if _, err := svc.CleanupExpiredAuditLogs(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -427,10 +503,10 @@ func TestUnappliedHostedRetentionKeepsPaidRowsForThePublishedCeiling(t *testing.
 	t.Run("the read failed, the deployment keeps longer than the ceiling", func(t *testing.T) {
 		t.Setenv("AXONFLOW_HOSTED_RETENTION_DAYS", "30")
 		t.Setenv(hostedAuditRetentionModeEnv, hostedAuditRetentionEnforce)
-		svc, mock, admin := hostedCleanup(t, 365, true)
+		svc, mock, admin := hostedCleanup(t, 3650, true)
 		admin.ExpectQuery(paidHostedQuery).WillReturnError(context.DeadlineExceeded)
-		// The longer of the two: the deployment's 365 days.
-		expectHostedDelete(admin, hostedAllBatchDelete, 0, cutoffDays(365))
+		// The longer of the two: the deployment's 3650 days.
+		expectHostedDelete(admin, hostedAllBatchDelete, 0, cutoffDays(3650))
 		if _, err := svc.CleanupExpiredAuditLogs(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -725,9 +801,9 @@ func TestATenantReadsAsFarBackAsItsRowsAreKept(t *testing.T) {
 		expectPaid(admin, []string{"cs_paid"})
 		within(t, svc.RetentionCutoffFor(context.Background(), "cs_paid"), hostedRetentionCeilingDays)
 	})
-	t.Run("the paid set unreadable: what the cleanup keeps", func(t *testing.T) {
+	t.Run("the paid set unreadable: what the cleanup keeps, the longest plan ceiling (#5214)", func(t *testing.T) {
 		svc, _, _ := hostedCleanup(t, 3, false)
-		within(t, svc.RetentionCutoffFor(context.Background(), "cs_free"), hostedRetentionCeilingDays)
+		within(t, svc.RetentionCutoffFor(context.Background(), "cs_free"), hostedLongestRetentionCeilingDays)
 	})
 	t.Run("self-hosted: the deployment retention, nothing read", func(t *testing.T) {
 		t.Setenv("DEPLOYMENT_MODE", "enterprise")

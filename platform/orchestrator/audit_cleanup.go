@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -124,24 +125,32 @@ func (s *AuditCleanupService) StartCleanupWorker(ctx context.Context, interval t
 // applicable retention period. Returns the total number of deleted rows
 // across all tenant buckets.
 //
-// HOSTED STARTER RETENTION (#4832). A tenant with a PAID Hosted Starter
+// PAID HOSTED PLAN RETENTION (#4832, #5214). A tenant with a PAID Hosted
 // subscription (hosted_subscriptions: status active, paid_until in the
-// future, the agent's hasHostedPaidEntitlement rule) keeps its audit rows for
-// the plan's retention, AXONFLOW_HOSTED_RETENTION_DAYS: the number the agent
-// advertises as retention_days in GET /api/v1/billing/status, which the
-// Hosted terms name the source of truth for the account's limits. Every other
-// tenant (and every row of a deployment with no hosted subscriptions) uses
-// the deployment-wide retention from licenseChecker.AuditRetentionDays(). The
-// retired Plugin Pro licence rows are never read (#4821).
+// future, the agent's hasHostedPaidEntitlement rule) or an operator plan
+// grant keeps its audit rows for its plan's retention: Hosted Starter
+// AXONFLOW_HOSTED_RETENTION_DAYS, Hosted Team
+// AXONFLOW_HOSTED_TEAM_RETENTION_DAYS, Hosted Scale
+// AXONFLOW_HOSTED_SCALE_RETENTION_DAYS (the plan is hosted_subscriptions.plan,
+// community-saas 219; a grant keeps the largest configured plan's days). That
+// is the number the agent advertises as retention_days in GET
+// /api/v1/billing/status, which the Hosted terms name the source of truth for
+// the account's limits. A tenant paid by more than one source keeps the
+// longest. Every other tenant (and every row of a deployment with no hosted
+// subscriptions) uses the deployment-wide retention from
+// licenseChecker.AuditRetentionDays(). The retired Plugin Pro licence rows
+// are never read (#4821).
 //
-// WHEN THE PLAN'S DAYS CANNOT BE APPLIED on a Community SaaS deployment, a
+// WHEN A PLAN'S DAYS CANNOT BE APPLIED on a Community SaaS deployment, a
 // paid tenant's rows are never deleted earlier than the plan promises, and
-// never kept beyond the published ceiling (hostedRetentionCeilingDays):
-//   - AXONFLOW_HOSTED_RETENTION_DAYS missing or invalid: paid tenants are kept
-//     for the ceiling;
+// never kept beyond the plan's published ceiling (Starter 30, Team 90, Scale
+// 365 days):
+//   - the plan's variable missing or invalid: its tenants are kept for the
+//     plan's ceiling;
 //   - the paid tenants cannot be read (no platform-admin pool, or the read
 //     failed): the default delete removes only rows older than the longer of
-//     the deployment retention and the ceiling.
+//     the deployment retention and the LONGEST plan ceiling (365 days, since
+//     #5214: any unread tenant may be on Hosted Scale).
 //
 // Each is logged and counted on axonflow_audit_cleanup_hosted_retention_unapplied_total.
 //
@@ -187,11 +196,11 @@ func (s *AuditCleanupService) CleanupExpiredAuditLogs(ctx context.Context) (int6
 	if retentionDays <= 0 {
 		return totalDeleted, nil
 	}
-	if !paidKnown && retentionDays < hostedRetentionCeilingDays {
+	if !paidKnown && retentionDays < hostedLongestRetentionCeilingDays {
 		// The paid tenants are not known, so none is excluded: the default
-		// delete waits for the ceiling, never deleting a paid tenant's row
-		// earlier than the plan promises.
-		retentionDays = hostedRetentionCeilingDays
+		// delete waits for the longest plan ceiling (#5214), never deleting a
+		// paid tenant's row earlier than its plan promises.
+		retentionDays = hostedLongestRetentionCeilingDays
 	}
 	cutoff := now.AddDate(0, 0, -retentionDays)
 
@@ -224,34 +233,176 @@ func (s *AuditCleanupService) CleanupExpiredAuditLogs(ctx context.Context) (int6
 // hostedRetentionCeilingDays is the published Hosted Starter audit retention:
 // "30-day primary case and audit retention" (getaxonflow.com terms of service
 // and privacy policy, Hosted Starter; the community-saas template pins
-// HostedRetentionDays to it). A paid tenant's rows are kept for it when the
-// configured plan retention cannot be applied, and never longer.
+// HostedRetentionDays to it). A Starter tenant's rows are kept for it when the
+// configured Starter retention cannot be applied, and never longer. It is
+// also the floor of the default bucket and the bound of the Free retention.
 const hostedRetentionCeilingDays = 30
 
-// hostedRetentionDaysEnv is the plan retention the agent advertises as
-// retention_days (hostedStarterPlanLimits).
-const hostedRetentionDaysEnv = "AXONFLOW_HOSTED_RETENTION_DAYS"
+// The published retention of the other paid Hosted plans (#5214): Hosted
+// Team keeps 90 days, Hosted Scale 365. Each plan's configured days are
+// clamped to its own ceiling, and a plan whose days are missing or invalid is
+// kept for its ceiling.
+const (
+	hostedTeamRetentionCeilingDays  = 90
+	hostedScaleRetentionCeilingDays = 365
+	// hostedLongestRetentionCeilingDays is the longest any paid tenant's rows
+	// are kept. When the paid set cannot be read, no tenant can be excluded
+	// from the default delete and any of them may be a Scale tenant, so that
+	// delete waits for this ceiling (#5214; it was the Starter 30 days while
+	// Starter was the only paid plan).
+	hostedLongestRetentionCeilingDays = hostedScaleRetentionCeilingDays
+)
+
+// hostedRetentionDaysEnv is the Starter plan retention the agent advertises
+// as retention_days (hostedStarterPlanLimits); the Team and Scale variables
+// are the same number for those plans (#5214).
+const (
+	hostedRetentionDaysEnv      = "AXONFLOW_HOSTED_RETENTION_DAYS"
+	hostedTeamRetentionDaysEnv  = "AXONFLOW_HOSTED_TEAM_RETENTION_DAYS"
+	hostedScaleRetentionDaysEnv = "AXONFLOW_HOSTED_SCALE_RETENTION_DAYS"
+)
+
+// The plans a paid tenant can be on: hosted_subscriptions.plan
+// (community-saas 219), and hostedPlanGrant for an operator plan grant
+// (hosted_plan_grants, #5177), which carries no plan of its own.
+const (
+	hostedPlanStarter = "hosted_starter"
+	hostedPlanTeam    = "hosted_team"
+	hostedPlanScale   = "hosted_scale"
+	hostedPlanGrant   = "internal"
+)
+
+type hostedPlanRetention struct {
+	env     string
+	ceiling int
+	// unsetReason labels hostedRetentionUnapplied when env is missing or
+	// invalid and the plan is kept for its ceiling.
+	unsetReason string
+}
+
+var hostedPlanRetentions = map[string]hostedPlanRetention{
+	hostedPlanStarter: {hostedRetentionDaysEnv, hostedRetentionCeilingDays, "retention_days_unset"},
+	hostedPlanTeam:    {hostedTeamRetentionDaysEnv, hostedTeamRetentionCeilingDays, "team_retention_days_unset"},
+	hostedPlanScale:   {hostedScaleRetentionDaysEnv, hostedScaleRetentionCeilingDays, "scale_retention_days_unset"},
+}
 
 var hostedRetentionUnapplied = prometheus.NewCounterVec(prometheus.CounterOpts{
 	Name: "axonflow_audit_cleanup_hosted_retention_unapplied_total",
-	Help: "Audit cleanup runs that could not apply the Hosted Starter plan retention as configured, by reason (retention_days_unset|paid_tenants_unreadable); paid tenants were kept for the published ceiling instead",
+	Help: "Audit cleanup runs that could not apply a paid Hosted plan's retention as configured, by reason (retention_days_unset|team_retention_days_unset|scale_retention_days_unset|unknown_plan|paid_tenants_unreadable|...); paid tenants were kept for the published ceiling instead",
 }, []string{"reason"})
 
 func init() { _ = prometheus.Register(hostedRetentionUnapplied) }
 
-// hostedRetentionDays is the configured plan retention, or ok false when it is
-// missing or not a positive integer. It is CLAMPED to the published ceiling:
-// whatever the deployment sets, a paid tenant's rows are never kept longer
-// than the published Hosted Starter retention.
-func hostedRetentionDays() (int, bool) {
-	v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(hostedRetentionDaysEnv)))
+// hostedPlanConfiguredDays is a paid plan's configured retention, or ok false
+// when it is missing or not a positive integer (or the plan is not a paid
+// Hosted plan). It is CLAMPED to the plan's published ceiling: whatever the
+// deployment sets, a tenant's rows are never kept longer than its plan's
+// published retention.
+func hostedPlanConfiguredDays(plan string) (int, bool) {
+	p, known := hostedPlanRetentions[plan]
+	if !known {
+		return 0, false
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(os.Getenv(p.env)))
 	if err != nil || v <= 0 {
 		return 0, false
 	}
-	if v > hostedRetentionCeilingDays {
-		v = hostedRetentionCeilingDays
+	if v > p.ceiling {
+		v = p.ceiling
 	}
 	return v, true
+}
+
+// hostedPlanDays is the retention a tenant on plan keeps, and the
+// hostedRetentionUnapplied reason when the configured days could not be
+// applied ("" when they were):
+//   - a paid plan: its configured days, else its published ceiling;
+//   - a plan grant: the largest configured plan's days (Scale, else Team,
+//     else Starter), so an operator grant is kept as the largest plan this
+//     deployment sells; with none configured, Starter's ceiling, as before
+//     #5214;
+//   - any other plan (the column's CHECK allows none): the longest ceiling,
+//     never deleting a paid tenant's rows early.
+func hostedPlanDays(plan string) (int, string) {
+	if plan == hostedPlanGrant {
+		for _, p := range []string{hostedPlanScale, hostedPlanTeam, hostedPlanStarter} {
+			if days, ok := hostedPlanConfiguredDays(p); ok {
+				return days, ""
+			}
+		}
+		return hostedRetentionCeilingDays, hostedPlanRetentions[hostedPlanStarter].unsetReason
+	}
+	p, known := hostedPlanRetentions[plan]
+	if !known {
+		return hostedLongestRetentionCeilingDays, "unknown_plan"
+	}
+	if days, ok := hostedPlanConfiguredDays(plan); ok {
+		return days, ""
+	}
+	return p.ceiling, p.unsetReason
+}
+
+// hostedPaidTenant is a paid Hosted tenant and every plan that makes it paid:
+// its subscription's plan and, for a plan grant, hostedPlanGrant.
+type hostedPaidTenant struct {
+	tenantID string
+	plans    []string
+}
+
+// retentionDays is the longest retention among the tenant's plans, and the
+// reasons any of them could not apply its configured days.
+func (p hostedPaidTenant) retentionDays() (int, []string) {
+	days := 0
+	var unapplied []string
+	for _, plan := range p.plans {
+		d, reason := hostedPlanDays(plan)
+		if d > days {
+			days = d
+		}
+		if reason != "" {
+			unapplied = append(unapplied, reason)
+		}
+	}
+	return days, unapplied
+}
+
+// hostedPaidRetentionBuckets groups the paid tenants by the days each keeps,
+// in ascending order of days. Every plan whose configured days could not be
+// applied is counted once per run on hostedRetentionUnapplied and logged.
+func hostedPaidRetentionBuckets(paid []hostedPaidTenant) ([]int, map[int][]string) {
+	byDays := map[int][]string{}
+	unapplied := map[string]int{}
+	for _, p := range paid {
+		days, reasons := p.retentionDays()
+		byDays[days] = append(byDays[days], p.tenantID)
+		for _, r := range reasons {
+			unapplied[r]++
+		}
+	}
+	reasons := make([]string, 0, len(unapplied))
+	for r := range unapplied {
+		reasons = append(reasons, r)
+	}
+	sort.Strings(reasons)
+	for _, r := range reasons {
+		hostedRetentionUnapplied.WithLabelValues(r).Inc()
+		log.Printf("[AuditCleanup] WARNING: %s: %d paid Hosted tenant(s) are kept for their plan's published ceiling (%s)", r, unapplied[r], hostedRetentionEnvsHint())
+	}
+	order := make([]int, 0, len(byDays))
+	for d := range byDays {
+		order = append(order, d)
+	}
+	sort.Ints(order)
+	return order, byDays
+}
+
+// hostedRetentionEnvsHint names the plan retention variables and their
+// published ceilings, for the warning lines.
+func hostedRetentionEnvsHint() string {
+	return fmt.Sprintf("%s<=%d, %s<=%d, %s<=%d; missing or invalid means the ceiling",
+		hostedRetentionDaysEnv, hostedRetentionCeilingDays,
+		hostedTeamRetentionDaysEnv, hostedTeamRetentionCeilingDays,
+		hostedScaleRetentionDaysEnv, hostedScaleRetentionCeilingDays)
 }
 
 // hostedRetentionGraceDays is how long after its paid period ends a tenant
@@ -260,7 +411,7 @@ func hostedRetentionDays() (int, bool) {
 const hostedRetentionGraceDays = 30
 
 // The paid set is the agent's paid rule (hasHostedPaidEntitlement: an
-// active Hosted Starter subscription, paid up), widened by the grace window:
+// active paid Hosted subscription, paid up), widened by the grace window:
 // a subscription whose paid period ended less than hostedRetentionGraceDays
 // ago keeps the plan retention whatever its status, so a payment Stripe is
 // still retrying (past_due), a cancellation or a lapse deletes nothing at
@@ -275,14 +426,34 @@ const hostedRetentionGraceDays = 30
 // their grace who starts a new checkout would fall to the Free retention
 // until invoice.paid arrives. The rule errs toward keeping: an abandoned
 // pending checkout also keeps the plan retention for the grace window.
+//
+// The subscription's plan (community-saas 219) sets its retention (#5214).
 const paidHostedSubscriptionsSQL = `
-		SELECT tenant_id FROM hosted_subscriptions
+		SELECT tenant_id, plan FROM hosted_subscriptions
 		 WHERE paid_until > NOW() - make_interval(days => $1)
 		    OR (paid_until IS NULL AND updated_at > NOW() - make_interval(days => $1))`
 
-// hostedRetentionBuckets is the per-tenant retention of paid Hosted Starter
-// tenants, and whether the paid tenants are known. A deployment that is not
-// Community SaaS has no hosted subscriptions: no buckets, known.
+// paidHostedSubscriptionsPre219SQL is paidHostedSubscriptionsSQL on a
+// database that predates community-saas 219, where hosted_subscriptions has
+// no plan column: every subscription there is Hosted Starter, which is what
+// 219's default records for every existing row.
+const paidHostedSubscriptionsPre219SQL = `
+		SELECT tenant_id, 'hosted_starter' FROM hosted_subscriptions
+		 WHERE paid_until > NOW() - make_interval(days => $1)
+		    OR (paid_until IS NULL AND updated_at > NOW() - make_interval(days => $1))`
+
+// paidHostedPlanGrantsSQL is the other paid source (#5177): an
+// operator-issued plan grant. A grant that ended (expired or revoked) less
+// than the grace window ago still keeps the plan retention, as a lapsed
+// subscription does, so revoking a grant deletes nothing at once. $1 is the
+// grace window in days, as above.
+const paidHostedPlanGrantsSQL = `
+		SELECT tenant_id FROM hosted_plan_grants
+		 WHERE LEAST(expires_at, COALESCE(revoked_at, expires_at)) > NOW() - make_interval(days => $1)`
+
+// hostedRetentionBuckets is the per-tenant retention of paid Hosted tenants,
+// by their plans, and whether the paid tenants are known. A deployment that
+// is not Community SaaS has no hosted subscriptions: no buckets, known.
 func (s *AuditCleanupService) hostedRetentionBuckets(ctx context.Context) (map[int][]string, bool) {
 	buckets := map[int][]string{}
 	if !isCommunitySaasMode() {
@@ -291,19 +462,13 @@ func (s *AuditCleanupService) hostedRetentionBuckets(ctx context.Context) (map[i
 	paid, err := s.paidHostedTenants(ctx)
 	if err != nil {
 		hostedRetentionUnapplied.WithLabelValues("paid_tenants_unreadable").Inc()
-		log.Printf("[AuditCleanup] WARNING: the paid Hosted Starter tenants could not be read (%v); no paid tenant's rows are deleted before the published %d-day ceiling", err, hostedRetentionCeilingDays)
+		log.Printf("[AuditCleanup] WARNING: the paid Hosted tenants could not be read (%v); no tenant's rows are deleted before the longest published %d-day ceiling", err, hostedLongestRetentionCeilingDays)
 		return buckets, false
 	}
 	if len(paid) == 0 {
 		return buckets, true
 	}
-	days, ok := hostedRetentionDays()
-	if !ok {
-		hostedRetentionUnapplied.WithLabelValues("retention_days_unset").Inc()
-		log.Printf("[AuditCleanup] WARNING: %s is missing or invalid; %d paid Hosted Starter tenant(s) are kept for the published %d-day ceiling", hostedRetentionDaysEnv, len(paid), hostedRetentionCeilingDays)
-		days = hostedRetentionCeilingDays
-	}
-	buckets[days] = paid
+	_, buckets = hostedPaidRetentionBuckets(paid)
 	return buckets, true
 }
 
@@ -311,19 +476,65 @@ func (s *AuditCleanupService) hostedRetentionBuckets(ctx context.Context) (map[i
 // hosted_subscriptions does not exist. The Hosted cleanup deletes nothing on it.
 var errHostedSubscriptionsMissing = errors.New("hosted_subscriptions does not exist")
 
-// paidHostedTenants lists the tenants with a paid Hosted Starter subscription,
-// through the platform-admin pool: hosted_subscriptions is FORCE RLS per
-// tenant, so the app-role pool reads none of another tenant's rows. A
-// database without the table (no Community SaaS schema) has none.
-func (s *AuditCleanupService) paidHostedTenants(ctx context.Context) ([]string, error) {
+// isHostedPlanColumnMissing reports whether err is Postgres' "column does not
+// exist" (SQLSTATE 42703) for hosted_subscriptions.plan: a database that
+// predates community-saas 219. It matches the pq error's code, or its message
+// the way isRelationDoesNotExist matches 42P01.
+func isHostedPlanColumnMissing(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isMissingColumnError(err, "plan") {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, `column "plan"`) && strings.Contains(msg, "does not exist")
+}
+
+// paidHostedTenants lists the paid Hosted tenants with their plans, in the
+// order first read, through the platform-admin pool: hosted_subscriptions is
+// FORCE RLS per tenant, so the app-role pool reads none of another tenant's
+// rows. A tenant both subscribed and granted carries both plans.
+func (s *AuditCleanupService) paidHostedTenants(ctx context.Context) ([]hostedPaidTenant, error) {
 	if s.retentionAdminDB == nil {
 		return nil, fmt.Errorf("no platform-admin pool is wired to read hosted_subscriptions across tenants")
 	}
-	seen := map[string]bool{}
-	var out []string
-	for _, q := range []string{paidHostedSubscriptionsSQL} {
+	index := map[string]int{}
+	var out []hostedPaidTenant
+	add := func(tenantID, plan string) {
+		i, ok := index[tenantID]
+		if !ok {
+			index[tenantID] = len(out)
+			out = append(out, hostedPaidTenant{tenantID: tenantID, plans: []string{plan}})
+			return
+		}
+		for _, p := range out[i].plans {
+			if p == plan {
+				return
+			}
+		}
+		out[i].plans = append(out[i].plans, plan)
+	}
+	for _, source := range []struct {
+		query string
+		// optional: a database that predates the source's migration has no
+		// such rows, which is a known answer, not an unreadable one.
+		optional bool
+		// grant: the source carries no plan column; its rows are hostedPlanGrant.
+		grant bool
+	}{{paidHostedSubscriptionsSQL, false, false}, {paidHostedPlanGrantsSQL, true, true}} {
+		q := source.query
 		rows, err := s.retentionAdminDB.QueryContext(ctx, q, hostedRetentionGraceDays)
+		if err != nil && q == paidHostedSubscriptionsSQL && isHostedPlanColumnMissing(err) {
+			// #5214: community-saas 219 is not applied yet; every
+			// subscription is Hosted Starter.
+			log.Printf("[AuditCleanup] hosted_subscriptions has no plan column (community-saas 219 not applied); every subscription is read as %s", hostedPlanStarter)
+			rows, err = s.retentionAdminDB.QueryContext(ctx, paidHostedSubscriptionsPre219SQL, hostedRetentionGraceDays)
+		}
 		if err != nil {
+			if source.optional && isRelationDoesNotExist(err) {
+				continue
+			}
 			if isRelationDoesNotExist(err) {
 				// #4931 R3: on Community SaaS the table is part of the schema;
 				// without it no tenant can be told paid from free, so callers
@@ -334,14 +545,18 @@ func (s *AuditCleanupService) paidHostedTenants(ctx context.Context) ([]string, 
 		}
 		for rows.Next() {
 			var tenantID string
-			if err := rows.Scan(&tenantID); err != nil {
+			plan := hostedPlanGrant
+			var scanErr error
+			if source.grant {
+				scanErr = rows.Scan(&tenantID)
+			} else {
+				scanErr = rows.Scan(&tenantID, &plan)
+			}
+			if scanErr != nil {
 				rows.Close()
-				return nil, fmt.Errorf("scan a paid tenant: %w", err)
+				return nil, fmt.Errorf("scan a paid tenant: %w", scanErr)
 			}
-			if !seen[tenantID] {
-				seen[tenantID] = true
-				out = append(out, tenantID)
-			}
+			add(tenantID, plan)
 		}
 		err = rows.Err()
 		rows.Close()
@@ -353,11 +568,11 @@ func (s *AuditCleanupService) paidHostedTenants(ctx context.Context) ([]string, 
 }
 
 // retentionDaysFor is the retention a tenant's audit rows are kept for, by the
-// rule CleanupExpiredAuditLogs deletes them by: a paid Hosted Starter tenant's
-// plan retention (or the ceiling when it is unset), every other tenant's the
-// deployment retention, and the longer of the deployment's and the ceiling
-// when whether the tenant is paid cannot be read. A tenant reads what it keeps
-// (#4840 R3).
+// rule CleanupExpiredAuditLogs deletes them by: a paid Hosted tenant's plan
+// retention (the longest of its plans; a plan's ceiling when its days are
+// unset), every other tenant's the deployment retention, and the longer of
+// the deployment's and the longest plan ceiling when whether the tenant is
+// paid cannot be read. A tenant reads what it keeps (#4840 R3).
 func (s *AuditCleanupService) retentionDaysFor(ctx context.Context, tenantID string) int {
 	deployment := s.licenseChecker.AuditRetentionDays()
 	if !isCommunitySaasMode() || deployment <= 0 {
@@ -365,17 +580,15 @@ func (s *AuditCleanupService) retentionDaysFor(ctx context.Context, tenantID str
 	}
 	paid, err := s.paidHostedTenants(ctx)
 	if err != nil {
-		if deployment < hostedRetentionCeilingDays {
-			return hostedRetentionCeilingDays
+		if deployment < hostedLongestRetentionCeilingDays {
+			return hostedLongestRetentionCeilingDays
 		}
 		return deployment
 	}
 	for _, p := range paid {
-		if p == tenantID {
-			if days, ok := hostedRetentionDays(); ok {
-				return days
-			}
-			return hostedRetentionCeilingDays
+		if p.tenantID == tenantID {
+			days, _ := p.retentionDays()
+			return days
 		}
 	}
 	// #4870: a registered tenant without a paid subscription reads back as far
@@ -397,14 +610,17 @@ func (s *AuditCleanupService) RetentionCutoffFor(ctx context.Context, tenantID s
 }
 
 // WarnIfHostedRetentionUnset is the boot warning: a Community SaaS
-// orchestrator without the plan retention keeps paid tenants' audit rows for
-// the published ceiling rather than the configured plan.
+// orchestrator without a paid plan's retention keeps that plan's tenants'
+// audit rows for the plan's published ceiling rather than the configured days.
 func WarnIfHostedRetentionUnset() {
 	if !isCommunitySaasMode() {
 		return
 	}
-	if _, ok := hostedRetentionDays(); !ok {
-		log.Printf("⚠️  [AuditCleanup] %s is missing or invalid on this Community SaaS orchestrator: paid Hosted Starter tenants' audit rows are kept for the published %d-day ceiling, not the configured plan (#4832)", hostedRetentionDaysEnv, hostedRetentionCeilingDays)
+	for _, plan := range []string{hostedPlanStarter, hostedPlanTeam, hostedPlanScale} {
+		p := hostedPlanRetentions[plan]
+		if _, ok := hostedPlanConfiguredDays(plan); !ok {
+			log.Printf("⚠️  [AuditCleanup] %s is missing or invalid on this Community SaaS orchestrator: %s tenants' audit rows are kept for the published %d-day ceiling, not the configured plan (#4832, #5214)", p.env, plan, p.ceiling)
+		}
 	}
 }
 

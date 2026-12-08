@@ -30,7 +30,7 @@ import (
 //   - 429 / 403 response body upgrade.compare_url + upgrade.buy_url
 //   - X-Axonflow-Upgrade-URL response header
 const (
-	v1ProUpgradeCompareURL = "https://getaxonflow.com/pricing/"
+	v1ProUpgradeCompareURL = "https://getaxonflow.com/saas-pricing/"
 	v1ProUpgradeBuyURL     = v1ProUpgradeCompareURL
 )
 

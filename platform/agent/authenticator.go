@@ -111,6 +111,8 @@ type AuthError struct {
 	TenantID    string // authenticated tenant context for payment-required responses
 	RetryAfter  string // non-empty → rate limited, caller should set Retry-After header
 	Limit       int    // the per-minute limit a rate_limited refusal reached; 0 otherwise
+	// LimitEnvelope is the at-limit envelope of a Hosted plan limit (#5214).
+	LimitEnvelope *hostedLimitEnvelope
 
 	// admission is the tier-scale decision behind a tier-limit refusal
 	// (tierLimitRefusal.AuthError), nil for every other AuthError. The MCP
@@ -281,13 +283,14 @@ func authenticateLegacy(r *http.Request, hints *AuthHints) (*AuthResult, *AuthEr
 				code = "missing_credentials"
 			}
 			return nil, &AuthError{
-				Code:        code,
-				Message:     csErr.Message,
-				HTTPStatus:  csErr.StatusCode,
-				RetryAfter:  retryAfter,
-				Limit:       csErr.Limit,
-				CheckoutURL: csErr.CheckoutURL,
-				TenantID:    csErr.TenantID,
+				Code:          code,
+				Message:       csErr.Message,
+				HTTPStatus:    csErr.StatusCode,
+				RetryAfter:    retryAfter,
+				Limit:         csErr.Limit,
+				CheckoutURL:   csErr.CheckoutURL,
+				TenantID:      csErr.TenantID,
+				LimitEnvelope: csErr.LimitEnvelope,
 			}
 		}
 

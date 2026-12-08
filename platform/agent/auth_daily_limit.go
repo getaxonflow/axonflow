@@ -43,6 +43,13 @@ func dailyLimitForTenant(client *Client) int {
 func dailyLimitForTier(tier string) int {
 	const envFallbackDefault = 500
 
+	// #5215: on a Hosted deployment with Hosted Free on, the Free tier's
+	// daily allowance is AXONFLOW_HOSTED_FREE_DAILY_EVENTS (1,000 at launch),
+	// counted in governed events (enforceCommunitySaasDailyCap,
+	// enforceMCPSessionLimits), not the license constant.
+	if tier == string(license.TierFree) && hostedFreeEnabled() {
+		return hostedFreeDailyEvents()
+	}
 	if tier != "" {
 		limits := license.GetTierLimits(license.Tier(tier))
 		if limits.DailyEventQuota > 0 {
@@ -58,10 +65,26 @@ func dailyLimitForTier(tier string) int {
 // (200/min) to prevent CPU exhaustion; this function supplies the
 // tier-specific threshold enforced post-auth.
 func minuteLimitForTenant(client *Client) int {
+	if client != nil && client.HostedPlan != nil {
+		return minuteLimitForPlan(client.HostedPlan, client.EffectiveTier)
+	}
 	if client != nil && client.EffectiveTier != "" {
 		return minuteLimitForTier(client.EffectiveTier)
 	}
 	return minuteLimitForTier("")
+}
+
+// minuteLimitForSession is the per-minute limit of an MCP session: its paid
+// plan's burst when the request was admitted under one (#5177), else its
+// tier's.
+func minuteLimitForSession(session *mcpSession) int {
+	if session != nil && session.client != nil && session.client.HostedPlan != nil {
+		return minuteLimitForPlan(session.client.HostedPlan, session.tier)
+	}
+	if session == nil {
+		return minuteLimitForTier("")
+	}
+	return minuteLimitForTier(session.tier)
 }
 
 func minuteLimitForTier(tier string) int {

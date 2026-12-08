@@ -641,12 +641,11 @@ func mcpToolListHostedStarterFeatures(session *mcpSession) (interface{}, error) 
 		"plan":         "Hosted Starter",
 		"tier":         string(license.TierHostedStarter),
 		"pricing": map[string]interface{}{
-			"price_usd_monthly": hostedStarterPriceUSDMonthly,
-			"renewal":           "monthly subscription",
+			"renewal": "monthly subscription",
 		},
 		"upgrade_url": v1ProUpgradeCompareURL,
 		"buy_url":     v1ProUpgradeBuyURL,
-		"tone":        "Hosted Starter raises the limits for hosted governance; self-hosted Community Edition stays free.",
+		"tone":        "Hosted Free governs hosted calls at no charge; Hosted Starter, Team and Scale raise its limits. Self-hosted Community Edition is also free.",
 	}
 	limits, err := hostedStarterPlanLimits()
 	if err != nil {
@@ -654,19 +653,27 @@ func mcpToolListHostedStarterFeatures(session *mcpSession) (interface{}, error) 
 		return out, nil
 	}
 	out["plan_configured"] = true
+	out["pricing"].(map[string]interface{})["price_usd_monthly"] = limits.PriceUSDMonthly
+	// #5214: every plan this deployment sells, with its own price and limits.
+	plans := []map[string]interface{}{}
+	for _, offered := range hostedOfferedPlans() {
+		plans = append(plans, map[string]interface{}{
+			"plan": offered.DisplayName, "name": offered.Name, "price_usd_monthly": offered.PriceUSDMonthly,
+			"governed_events_per_month": offered.GovernedEvents, "case_evaluations_per_month": offered.Cases,
+			"seats": offered.Seats, "audit_retention_days": offered.RetentionDays, "burst_per_minute": offered.BurstPerMinute,
+		})
+	}
+	out["plans"] = plans
 	out["included"] = map[string]interface{}{
 		"governed_events_per_month":  limits.GovernedEvents,
 		"case_evaluations_per_month": limits.Cases,
 		"seats":                      limits.Seats,
-		"standard_integrations":      limits.Integrations,
 		"audit_retention_days":       limits.RetentionDays,
 		"burst_per_minute":           limits.BurstPerMinute,
 	}
-	// No "free" column (#4821 PR-2 R3 on #4872): under the enforcing Hosted
-	// paid gate an unsubscribed tenant is refused 402 before any of these
-	// apply, and the numbers were hand-typed (the audit retention a
-	// non-subscribed Hosted tenant actually gets is #4870). Free use is
-	// self-hosted Community Edition.
+	// No "free" column (#4821 PR-2 R3 on #4872): the numbers were hand-typed.
+	// Hosted Free's own limits are the deployment's Free configuration
+	// (hosted_free.go), not a column of this Starter comparison.
 	out["differentiators"] = []map[string]interface{}{
 		{"id": "governed_events", "capability": "Governed events", "hosted_starter": fmt.Sprintf("%d per month", limits.GovernedEvents)},
 		{"id": "audit_retention", "capability": "Audit retention", "hosted_starter": fmt.Sprintf("%d days", limits.RetentionDays)},

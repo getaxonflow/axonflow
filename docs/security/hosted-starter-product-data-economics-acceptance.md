@@ -20,7 +20,7 @@ Starter offer. It does not authorize a dedicated tenant stack at that price.
 - The Portal displays the authoritative monthly case meter and remaining
   allowance. A database trigger, not UI text, rejects the 101st case.
 
-`HostedIncludedEvents=100000` and `HostedBurstPerMinute=25` are the accepted
+`HostedIncludedEvents=100000` and `HostedBurstPerMinute=120` are the accepted
 paid-governance parameters. These values must be applied only with the exact
 module capability string and both #4486/#4488 acceptance markers. Safe-off
 stacks retain zero for both values.
@@ -30,7 +30,15 @@ allowance from 1,000 to 100,000 (ruling of 2026-12-07, shipped in v11.10.0).
 The model token allowance and model cost stay zero, because the Hosted outcome
 workflows use the deterministic investigator, so the added cost is metering
 rows and storage within the 30-day retention, not model spend. The burst limit
-is unchanged at 25 per minute.
+was unchanged at 25 per minute in that release.
+
+Amendment, 8 December 2026: the operator raised the burst limit from 25 to 120
+governed requests per minute (ruling of 2026-12-07, shipped in v11.11.0). It
+waited for the v11.11 limiter fixes: the per-minute window counts only
+admitted requests, a tier refusal is not counted in it, and a paid tenant's
+pre-credential ceiling rises to its plan burst. The same parameter sets the
+Hosted outcome service's case burst (`AXONFLOW_HOSTED_OUTCOME_BURST_PER_MINUTE`),
+which moves with it; the 100-case monthly allowance still bounds cases.
 
 ## Admitted data and customer terms
 

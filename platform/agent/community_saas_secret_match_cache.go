@@ -53,6 +53,12 @@ type secretMatchCache struct {
 	key        []byte
 	matches    map[[sha256.Size]byte]secretMatchEntry
 	mismatches map[[sha256.Size]byte]secretMatchEntry
+	// proven holds (tenant, secret) pairs a comparison proved correct within
+	// secretMatchTTL, keyed without the stored hash so it can be read before
+	// the registration is looked up (#5177 N2: a proven secret bypasses the
+	// failed-authentication budget). It grants nothing by itself: the full
+	// check still runs.
+	proven map[[sha256.Size]byte]secretMatchEntry
 	// mismatchesByTenant counts the mismatch entries each tenant holds, and
 	// mismatchKeys lists them (at most secretMismatchPerTenant per tenant), so
 	// a tenant at its cap gives back its expired entries at once rather than
@@ -82,6 +88,7 @@ func newSecretMatchCache() *secretMatchCache {
 		key:                key,
 		matches:            map[[sha256.Size]byte]secretMatchEntry{},
 		mismatches:         map[[sha256.Size]byte]secretMatchEntry{},
+		proven:             map[[sha256.Size]byte]secretMatchEntry{},
 		mismatchesByTenant: map[string]int{},
 		mismatchKeys:       map[string]map[[sha256.Size]byte]struct{}{},
 		compare: func(storedHash, secret string) bool {
@@ -102,6 +109,44 @@ func (c *secretMatchCache) entryKey(tenantID, storedHash, secret string) [sha256
 	return out
 }
 
+// provenKey is the proven index's key: an HMAC of the tenant and the secret,
+// domain-separated from entryKey.
+func (c *secretMatchCache) provenKey(tenantID, secret string) [sha256.Size]byte {
+	m := hmac.New(sha256.New, c.key)
+	m.Write([]byte("proven\x00"))
+	for _, part := range []string{tenantID, secret} {
+		m.Write([]byte(part))
+		m.Write([]byte{0})
+	}
+	var out [sha256.Size]byte
+	copy(out[:], m.Sum(nil))
+	return out
+}
+
+// provenGood reports whether a comparison proved secret correct for tenantID
+// within secretMatchTTL. An HMAC lookup: no bcrypt, no database.
+func (c *secretMatchCache) provenGood(tenantID, secret string) bool {
+	k := c.provenKey(tenantID, secret)
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e, ok := c.proven[k]
+	if !ok {
+		return false
+	}
+	if !now.Before(e.expires) {
+		delete(c.proven, k)
+		return false
+	}
+	return true
+}
+
+// markProven records a proven (tenant, secret) pair. Caller holds c.mu.
+func (c *secretMatchCache) markProven(tenantID, secret string, now time.Time) {
+	c.makeRoom(c.proven, secretMatchMaxEntries, now, false)
+	c.proven[c.provenKey(tenantID, secret)] = secretMatchEntry{tenantID: tenantID, expires: now.Add(secretMatchTTL)}
+}
+
 // secretMatchesHash reports whether secret matches the bcrypt storedHash,
 // remembering the answer for secretMatchTTL.
 func (c *secretMatchCache) secretMatchesHash(tenantID, storedHash, secret string) bool {
@@ -110,6 +155,7 @@ func (c *secretMatchCache) secretMatchesHash(tenantID, storedHash, secret string
 	c.mu.Lock()
 	if e, ok := c.matches[k]; ok {
 		if now.Before(e.expires) {
+			c.markProven(tenantID, secret, now)
 			c.mu.Unlock()
 			return true
 		}
@@ -130,6 +176,7 @@ func (c *secretMatchCache) secretMatchesHash(tenantID, storedHash, secret string
 	if matches {
 		c.makeRoom(c.matches, secretMatchMaxEntries, now, false)
 		c.matches[k] = entry
+		c.markProven(tenantID, secret, now)
 		return true
 	}
 	if c.mismatchesByTenant[tenantID] >= secretMismatchPerTenant {

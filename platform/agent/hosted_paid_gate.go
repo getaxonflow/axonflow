@@ -70,18 +70,10 @@ var hostedStarterSellableModules = []string{
 	capabilityresolution.SupportRefundModuleID,
 }
 
-// hostedStarterPriceUSDMonthly is the Hosted Starter list price the checkout,
-// the billing status and the MCP feature tool answer with.
-const hostedStarterPriceUSDMonthly = "9.99"
-
-type hostedStarterLimits struct {
-	GovernedEvents int64
-	Cases          int64
-	Seats          int64
-	Integrations   int64
-	RetentionDays  int64
-	BurstPerMinute int64
-}
+// hostedStarterLimits is a plan's configured price and limits; the name is
+// kept from when Hosted Starter was the only plan (#5214: every plan has them,
+// hostedPlanLimitsFor).
+type hostedStarterLimits = hostedPlanLimits
 
 func hostedPaidLaunchReady() bool {
 	if os.Getenv(hostedSecurityAcceptanceEnv) != "4488" ||
@@ -206,36 +198,11 @@ func hostedConfiguredModules() ([]string, error) {
 	return modules, nil
 }
 
+// hostedStarterPlanLimits is Hosted Starter's configured price and limits
+// (hostedPlanLimitsFor). Hosted Starter must be configured for the paid
+// launch; Team and Scale are offered when theirs are.
 func hostedStarterPlanLimits() (hostedStarterLimits, error) {
-	readPositive := func(name string) (int64, error) {
-		value, err := strconv.ParseInt(strings.TrimSpace(os.Getenv(name)), 10, 64)
-		if err != nil || value <= 0 {
-			return 0, errors.New(name + " must be a positive integer")
-		}
-		return value, nil
-	}
-
-	var limits hostedStarterLimits
-	var err error
-	if limits.GovernedEvents, err = readPositive("AXONFLOW_HOSTED_INCLUDED_EVENTS"); err != nil {
-		return hostedStarterLimits{}, err
-	}
-	if limits.Cases, err = readPositive("AXONFLOW_HOSTED_INCLUDED_CASES"); err != nil {
-		return hostedStarterLimits{}, err
-	}
-	if limits.Seats, err = readPositive("AXONFLOW_HOSTED_INCLUDED_SEATS"); err != nil {
-		return hostedStarterLimits{}, err
-	}
-	if limits.Integrations, err = readPositive("AXONFLOW_HOSTED_INCLUDED_INTEGRATIONS"); err != nil {
-		return hostedStarterLimits{}, err
-	}
-	if limits.RetentionDays, err = readPositive("AXONFLOW_HOSTED_RETENTION_DAYS"); err != nil {
-		return hostedStarterLimits{}, err
-	}
-	if limits.BurstPerMinute, err = readPositive("COMMUNITY_SAAS_MINUTE_LIMIT_PRO"); err != nil {
-		return hostedStarterLimits{}, err
-	}
-	return limits, nil
+	return hostedPlanLimitsFor(hostedPlanStarter)
 }
 
 // hostedPaidGateApplies gives operators a stable tenant cohort and an
@@ -286,7 +253,17 @@ func hostedPaidGateAppliesToTenant(ctx context.Context, db *sql.DB, tenantID str
 			return true, nil
 		}
 	}
-	return false, nil
+	// #5177: an operator-issued plan grant in force brings its tenant inside
+	// the gate whatever its cohort, so it is metered against the grant rather
+	// than as Free. An active paid subscription does the same: a tenant that
+	// registered before the cutoff and then bought Starter, Team or Scale is
+	// metered against the plan it pays for, not as Free or legacy. With no
+	// database there is nothing to read; a plan only ever adds access, so its
+	// absence here is the conservative answer.
+	if db == nil {
+		return false, nil
+	}
+	return hostedTenantHasPaidPlan(ctx, db, tenantID)
 }
 
 // Checkout and account status stay available after a tenant's paid term ends.
@@ -294,28 +271,6 @@ func hostedPaidGateAppliesToTenant(ctx context.Context, db *sql.DB, tenantID str
 // in their own handlers.
 func isHostedBillingManagementPath(r *http.Request) bool {
 	return r.URL.Path == hostedCheckoutPath || r.URL.Path == hostedBillingStatusPath || r.URL.Path == hostedBillingPortalPath
-}
-
-// hasHostedPaidEntitlement consults the database on every request so a refund,
-// cancellation, or expiry cannot continue through a stale process cache. Paid
-// Hosted is an active Hosted Starter subscription and nothing else: the
-// prepaid Plugin Pro licence (plugin_user_licenses) is retired and earns no
-// paid status (#4821).
-func hasHostedPaidEntitlement(ctx context.Context, db *sql.DB, tenantID string) (bool, error) {
-	if db == nil {
-		return false, errors.New("hosted entitlement database unavailable")
-	}
-	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	var paid bool
-	err := rls.WithOrgScope(lookupCtx, db, tenantID, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(lookupCtx, `
-			SELECT EXISTS (
-				SELECT 1 FROM hosted_subscriptions
-				 WHERE tenant_id = $1 AND status = 'active' AND paid_until > NOW()
-			)`, tenantID).Scan(&paid)
-	})
-	return paid, err
 }
 
 func hostedPaymentRequiredError(tenantID string) *CommunitySaasAuthError {
@@ -350,16 +305,42 @@ func writeHostedPaymentRequired(w http.ResponseWriter, checkoutURL, tenantID str
 	})
 }
 
-func writeHostedMonthlyLimitReached(w http.ResponseWriter) {
+// writeHostedMonthlyLimitReached answers a paid tenant at its monthly limit
+// with the at-limit envelope (hosted_limit_envelope.go). The fields the
+// shipped plugins key on are unchanged: 429, X-Axonflow-Tier-Limit, error and
+// limit_type monthly_governed_events.
+func writeHostedMonthlyLimitReached(w http.ResponseWriter, envelope *hostedLimitEnvelope) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Axonflow-Tier-Limit", "monthly_governed_events")
+	limitType := "monthly_governed_events"
+	body := map[string]any{
+		"error":      "hosted_monthly_limit_reached",
+		"message":    "Monthly hosted governance allowance reached.",
+		"limit_type": limitType,
+	}
+	if envelope != nil {
+		limitType = envelope.LimitType
+		body = hostedLimitBody(*envelope)
+		// #5215: the Free daily limit re-probes within minutes, so an
+		// upgrade is seen promptly.
+		if envelope.isFreeDaily() {
+			w.Header().Set("Retry-After", "300")
+		}
+	}
+	w.Header().Set("X-Axonflow-Tier-Limit", limitType)
 	w.WriteHeader(http.StatusTooManyRequests)
-	_ = json.NewEncoder(w).Encode(map[string]any{
-		"error":             "hosted_monthly_limit_reached",
-		"message":           "Monthly hosted governance allowance reached.",
-		"limit_type":        "monthly_governed_events",
-		"higher_usage_path": "paid_enterprise_poc",
-	})
+	_ = json.NewEncoder(w).Encode(body)
+}
+
+// writeHostedLimitReachedWorkWaits is writeHostedMonthlyLimitReached on a
+// route where AxonFlow runs the work itself: the same wire fields, with the
+// message saying the request was not run (hostedLimitEnvelope.WorkWaits).
+func writeHostedLimitReachedWorkWaits(w http.ResponseWriter, envelope *hostedLimitEnvelope) {
+	if envelope != nil {
+		waits := *envelope
+		waits.WorkWaits = true
+		envelope = &waits
+	}
+	writeHostedMonthlyLimitReached(w, envelope)
 }
 
 // writeHostedEventRefusal answers the three event-ID refusals (#4809) with a
@@ -868,8 +849,18 @@ func hostedReservationRefusal(err error, tenantID string, burstLimit int) *Commu
 	return &CommunitySaasAuthError{StatusCode: http.StatusServiceUnavailable, Code: "hosted_meter_unavailable", Message: "Hosted usage metering is temporarily unavailable."}
 }
 
-func hostedMonthlyLimitRefusal() *CommunitySaasAuthError {
-	return &CommunitySaasAuthError{StatusCode: http.StatusTooManyRequests, Code: "hosted_monthly_limit_reached", Message: "Monthly hosted governance allowance reached. Usage resets next month. Contact AxonFlow for a paid Enterprise PoC if this workload needs a higher limit."}
+// hostedMonthlyLimitRefusal is a paid tenant's answer at its plan's monthly
+// limit: AxonFlow stops governing it until the month resets or it upgrades
+// (#5214); the envelope says so.
+func hostedMonthlyLimitRefusal(ctx context.Context, tenantID string, plan *hostedPlan) *CommunitySaasAuthError {
+	name := hostedPlanStarter
+	if plan != nil && plan.Name != "" {
+		name = plan.Name
+	}
+	envelope := newHostedLimitEnvelope(ctx, tenantID, name, hostedPlanDisplayName(name),
+		"monthly_governed_events", hostedLimitPeriodMonth, monthlyAllowanceForPlan(plan))
+	return &CommunitySaasAuthError{StatusCode: http.StatusTooManyRequests, Code: "hosted_monthly_limit_reached",
+		Message: envelope.Message(), TenantID: tenantID, LimitEnvelope: &envelope}
 }
 
 // writeHostedMeterRefusal renders a refusal the way apiAuthMiddleware renders
@@ -877,7 +868,7 @@ func hostedMonthlyLimitRefusal() *CommunitySaasAuthError {
 // with the shapes every metered route answers with.
 func writeHostedMeterRefusal(w http.ResponseWriter, refusal *CommunitySaasAuthError) {
 	if refusal.Code == "hosted_monthly_limit_reached" {
-		writeHostedMonthlyLimitReached(w)
+		writeHostedMonthlyLimitReached(w, refusal.LimitEnvelope)
 		return
 	}
 	if writeHostedEventRefusal(w, refusal.Code, refusal.Message) {
@@ -897,6 +888,10 @@ type hostedHandlerMeter struct {
 	tenantID    string
 	limit       int64
 	minuteLimit int64
+	plan        *hostedPlan
+	// free: a Hosted Free tenant (#5215): the batch is admitted against the
+	// Free per-minute limit and daily allowance, one event per entry.
+	free bool
 }
 
 // hostedHandlerMeterFrom returns the handler meter of an authenticated
@@ -913,12 +908,15 @@ func hostedHandlerMeterFrom(ctx context.Context) *hostedHandlerMeter {
 // reserve reserves the events, all or none, and returns the refusal to
 // write, or nil when the request is admitted.
 func (m *hostedHandlerMeter) reserve(ctx context.Context, events []hostedBatchEvent) *CommunitySaasAuthError {
+	if m.free {
+		return hostedFreeAdmit(ctx, m.tenantID, len(events))
+	}
 	allowed, err := reserveHostedGovernanceEventBatch(ctx, m.db, m.tenantID, events, m.limit, m.minuteLimit)
 	if err != nil {
 		return hostedReservationRefusal(err, m.tenantID, int(m.minuteLimit))
 	}
 	if !allowed {
-		return hostedMonthlyLimitRefusal()
+		return hostedMonthlyLimitRefusal(ctx, m.tenantID, m.plan)
 	}
 	return nil
 }

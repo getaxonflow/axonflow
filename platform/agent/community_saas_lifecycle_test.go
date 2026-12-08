@@ -176,10 +176,9 @@ func TestHandleCommunityRegister_DB_OneYearExpiry(t *testing.T) {
 }
 
 // TestHandleCommunityRegister_DB_DisclaimerNote asserts the response Note field
-// matches the canonical disclaimer text and surfaces the operational facts
-// customers need: Free-tier limits, lifecycle sweep rules, and the Pro
-// upgrade path. Quality-of-service framing belongs in ToS / Privacy, not
-// here.
+// matches the canonical disclaimer text and names what a registered tenant
+// gets: Hosted Free, the paid plans and their checkout, and free self-hosted
+// Community. Quality-of-service framing belongs in ToS / Privacy, not here.
 func TestHandleCommunityRegister_DB_DisclaimerNote(t *testing.T) {
 	db, cleanup := connectAndCleanDB(t, "cs_test_disclaimer_")
 	defer cleanup()
@@ -193,22 +192,23 @@ func TestHandleCommunityRegister_DB_DisclaimerNote(t *testing.T) {
 		t.Errorf("response Note does not match canonical disclaimer\n  got:  %q\n  want: %q",
 			resp.Note, communitySaasDisclaimerNote)
 	}
-	// Spot-check the disclaimer surfaces the operational facts (Free-tier
-	// limits, lifecycle sweep, Pro upgrade pointer)
-	mustContain := []string{
-		"3-day audit retention",
-		"200 events/day",
-		"3 months of inactivity",
-		"1 year from creation",
-		"Plugin Pro",
-		"30-day retention",
-		"1,000 events/day",
-		"$9.99",
-		"https://www.getaxonflow.com/pricing/",
-	}
-	for _, s := range mustContain {
+	// Spot-check the disclaimer names what a registered tenant gets today:
+	// Hosted Free at no charge, the paid plans and the checkout that buys
+	// them, and free self-hosted Community. Plugin Pro ($9.99, retired in
+	// #4821) and the old "requires an active paid plan" line must not return.
+	for _, s := range []string{
+		"Hosted Free governs your calls at no charge",
+		"Hosted Starter, Team and Scale raise the limits",
+		"POST /api/v1/billing/checkout",
+		"Self-hosted Community remains free",
+	} {
 		if !strings.Contains(resp.Note, s) {
 			t.Errorf("disclaimer note missing required substring %q", s)
+		}
+	}
+	for _, s := range []string{"requires an active paid plan", "Plugin Pro", "$9.99", "/pricing/"} {
+		if strings.Contains(resp.Note, s) {
+			t.Errorf("disclaimer note still says %q", s)
 		}
 	}
 }

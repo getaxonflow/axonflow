@@ -31,6 +31,9 @@ func connectorMCPToolsFor(context.Context, *mcpSession) []mcpTool { return nil }
 
 func connectorToolAllowed(string) bool { return false }
 
+// connectorCallMetered: no connector route in this build, so nothing on it counts.
+func connectorCallMetered(string, map[string]interface{}) bool { return false }
+
 func connectorProtocolVersionSupported(*http.Request, string) bool { return false }
 
 // serveConnectorPublicDiscovery never answers in the Community build: there is
@@ -45,8 +48,8 @@ func connectorTrialAllowance(context.Context, *sql.DB, string) (int64, bool, err
 }
 
 // meterConnectorCall is never reached in the Community build.
-func meterConnectorCall(context.Context, string, *http.Request, string, map[string]interface{}, bool, int64) *mcpToolCallResult {
-	return nil
+func meterConnectorCall(context.Context, string, *http.Request, string, map[string]interface{}, bool, int64, *hostedPlan) (*mcpToolCallResult, *hostedLimitEnvelope) {
+	return nil, nil
 }
 
 // callConnectorTool is never reached in the Community build: the connector

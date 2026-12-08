@@ -211,7 +211,7 @@ func TestHostedMeterRefusalShapesMatchAuthentication(t *testing.T) {
 		{errHostedMinuteLimitReached, false, http.StatusTooManyRequests, "", "60"},
 		{nil, false, http.StatusTooManyRequests, "hosted_monthly_limit_reached", ""},
 	} {
-		refusal := hostedMonthlyLimitRefusal()
+		refusal := hostedMonthlyLimitRefusal(context.Background(), "cs_x", nil)
 		if tc.err != nil {
 			refusal = hostedReservationRefusal(tc.err, "cs_x", 25)
 		}

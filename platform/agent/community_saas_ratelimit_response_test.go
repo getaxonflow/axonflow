@@ -358,8 +358,8 @@ func TestEnvelopeJSONFieldOrder(t *testing.T) {
 		`"window":"daily_utc"`,
 		`"resets_at":`,
 		`"upgrade":`,
-		`"compare_url":"https://getaxonflow.com/pricing/"`,
-		`"buy_url":"https://getaxonflow.com/pricing/"`,
+		`"compare_url":"https://getaxonflow.com/saas-pricing/"`,
+		`"buy_url":"https://getaxonflow.com/saas-pricing/"`,
 	}
 	for _, k := range wantKeys {
 		if !strings.Contains(body, k) {

@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -116,14 +117,13 @@ func setHostedStarterTestConfig(t *testing.T) {
 	t.Setenv("AXONFLOW_HOSTED_INCLUDED_EVENTS", "750")
 	t.Setenv("AXONFLOW_HOSTED_INCLUDED_CASES", "100")
 	t.Setenv("AXONFLOW_HOSTED_INCLUDED_SEATS", "2")
-	t.Setenv("AXONFLOW_HOSTED_INCLUDED_INTEGRATIONS", "1")
 	t.Setenv("AXONFLOW_HOSTED_RETENTION_DAYS", "30")
 	t.Setenv("COMMUNITY_SAAS_MINUTE_LIMIT_PRO", "60")
 }
 
 func TestHostedMonthlyLimitResponseIsStructuredForFailClosedClients(t *testing.T) {
 	rec := httptest.NewRecorder()
-	writeHostedMonthlyLimitReached(rec)
+	writeHostedMonthlyLimitReached(rec, nil)
 	if rec.Code != http.StatusTooManyRequests {
 		t.Fatalf("status = %d", rec.Code)
 	}
@@ -233,7 +233,7 @@ func TestHostedStarterPlanLimitsRequireEveryPublishedLimit(t *testing.T) {
 		t.Fatalf("hostedStarterPlanLimits() error = %v", err)
 	}
 	if limits.GovernedEvents != 750 || limits.Cases != 100 || limits.Seats != 2 ||
-		limits.Integrations != 1 || limits.RetentionDays != 30 || limits.BurstPerMinute != 60 {
+		limits.RetentionDays != 30 || limits.BurstPerMinute != 60 {
 		t.Fatalf("unexpected hosted limits: %+v", limits)
 	}
 
@@ -286,5 +286,55 @@ func TestHostedPaidGateRequiresEveryTenantCreatedAfterCutoff(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Master ruling (v11.11.0 re-cut): a tenant registered before the cutoff and
+// outside the rollout sample is inside the paid gate when it holds an active
+// paid subscription, exactly as when it holds a grant. Before, only a grant
+// did, so a pre-cutoff Team, Scale or Starter subscriber was metered as
+// Free/legacy instead of against the plan it pays for.
+func TestHostedPaidGateAdmitsAPreCutoffTenantWithAPaidPlan(t *testing.T) {
+	t.Setenv("AXONFLOW_HOSTED_PAID_GATE", "enforce")
+	t.Setenv("AXONFLOW_HOSTED_PAID_GATE_PERCENT", "0")
+	t.Setenv("AXONFLOW_HOSTED_PAID_REQUIRED_AFTER", "2026-10-29T00:00:00Z")
+	expires := time.Now().Add(24 * time.Hour)
+	for _, c := range []struct {
+		name string
+		row  []driver.Value // grant_id, plan, monthly, burst, expires_at, subscribed plan
+		want bool
+	}{
+		{"team subscription", []driver.Value{nil, nil, nil, nil, nil, "hosted_team"}, true},
+		{"scale subscription", []driver.Value{nil, nil, nil, nil, nil, "hosted_scale"}, true},
+		{"starter subscription", []driver.Value{nil, nil, nil, nil, nil, "hosted_starter"}, true},
+		{"grant", []driver.Value{"6f1c0c84-0000-4000-8000-000000000001", "internal", int64(10), int64(5), expires, nil}, true},
+		{"no plan", []driver.Value{nil, nil, nil, nil, nil, nil}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			mock.ExpectBegin()
+			mock.ExpectExec(`SELECT set_config\('app.current_org_id'`).WithArgs("cs_old").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(`SELECT created_at FROM community_saas_registrations`).WithArgs("cs_old").WillReturnRows(
+				sqlmock.NewRows([]string{"created_at"}).AddRow(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)),
+			)
+			mock.ExpectCommit()
+			mock.ExpectBegin()
+			mock.ExpectExec(`SELECT set_config\('app.current_org_id'`).WithArgs("cs_old").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectQuery(`FROM hosted_subscriptions s`).WithArgs("cs_old").WillReturnRows(
+				sqlmock.NewRows([]string{"grant_id", "plan", "monthly_events", "burst_per_minute", "expires_at", "plan"}).AddRow(c.row...),
+			)
+			mock.ExpectCommit()
+			applies, err := hostedPaidGateAppliesToTenant(context.Background(), db, "cs_old")
+			if err != nil || applies != c.want {
+				t.Fatalf("pre-cutoff tenant with %s: gate = %v, %v; want %v", c.name, applies, err, c.want)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
