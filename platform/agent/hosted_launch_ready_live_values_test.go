@@ -26,7 +26,6 @@ func setLiveHostedLaunchValues(t *testing.T) {
 	t.Setenv("AXONFLOW_HOSTED_INCLUDED_EVENTS", "100000")
 	t.Setenv("AXONFLOW_HOSTED_INCLUDED_CASES", "100")
 	t.Setenv("AXONFLOW_HOSTED_INCLUDED_SEATS", "2")
-	t.Setenv("AXONFLOW_HOSTED_INCLUDED_INTEGRATIONS", "1")
 	t.Setenv("AXONFLOW_HOSTED_RETENTION_DAYS", "30")
 	setHostedLaunchMeterKey(t)
 }

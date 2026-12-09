@@ -5,7 +5,10 @@ package agent
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -40,10 +43,46 @@ func initRedis(redisURL string) error {
 	return nil
 }
 
-// checkRateLimitRedis checks rate limit using Redis with sliding window algorithm
-// Returns error if rate limit exceeded, nil if within limit
+// rateLimitNow is the limiter's clock; tests move it to cross the window.
+var rateLimitNow = time.Now
+
+// rateLimitMemberPrefix and rateLimitSeq make every window member unique, so
+// two requests in the same clock tick (or on two agents) are two entries, not
+// one: a collision would undercount and admit past the limit.
+var (
+	rateLimitMemberPrefix = func() string {
+		b := make([]byte, 6)
+		if _, err := rand.Read(b); err != nil {
+			return fmt.Sprintf("p%d", time.Now().UnixNano())
+		}
+		return hex.EncodeToString(b)
+	}()
+	rateLimitSeq uint64
+)
+
+// slidingWindowAdmit trims the window, counts it, and adds the request only
+// when the count is under the limit, in ONE atomic step. A refused request is
+// never added: before, a pipeline added every request and compared afterwards,
+// so a client retrying while throttled kept its own window full and stayed
+// locked out for as long as it kept retrying. Being atomic, concurrent
+// requests at the limit cannot all read the same count and all be admitted.
 //
-//nolint:unused // Used in tests
+// KEYS[1] the window key; ARGV: 1 the oldest score to drop, 2 this request's
+// score, 3 its member, 4 the limit. Returns {admitted 0|1, count before}.
+var slidingWindowAdmit = redis.NewScript(`
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '0', ARGV[1])
+local count = redis.call('ZCARD', KEYS[1])
+if count >= tonumber(ARGV[4]) then
+  return {0, count}
+end
+redis.call('ZADD', KEYS[1], ARGV[2], ARGV[3])
+redis.call('EXPIRE', KEYS[1], 120)
+return {1, count}
+`)
+
+// checkRateLimitRedis checks rate limit using Redis with a sliding window.
+// Returns an error if the request is refused, nil if it is admitted. Only an
+// admitted request is counted in the window.
 func checkRateLimitRedis(ctx context.Context, customerID string, limitPerMinute int) error {
 	// Zero or less is "no limit", as in the in-memory limiter (#4879 R3).
 	if limitPerMinute <= 0 {
@@ -54,47 +93,40 @@ func checkRateLimitRedis(ctx context.Context, customerID string, limitPerMinute 
 		return checkRateLimit(customerID, limitPerMinute)
 	}
 
-	now := time.Now()
+	now := rateLimitNow()
 	key := fmt.Sprintf("ratelimit:%s", customerID)
-
-	// Use Redis pipeline for atomic operations
-	pipe := redisClient.Pipeline()
-
-	// Remove timestamps older than 1 minute (sliding window)
 	minScore := now.Add(-time.Minute).Unix()
-	pipe.ZRemRangeByScore(ctx, key, "0", fmt.Sprintf("%d", minScore))
+	member := fmt.Sprintf("%d-%s-%d", now.UnixNano(), rateLimitMemberPrefix, atomic.AddUint64(&rateLimitSeq, 1))
 
-	// Count requests in current window
-	pipe.ZCard(ctx, key)
-
-	// Add current request timestamp
-	pipe.ZAdd(ctx, key, &redis.Z{
-		Score:  float64(now.Unix()),
-		Member: fmt.Sprintf("%d", now.UnixNano()),
-	})
-
-	// Set expiration (cleanup old keys)
-	pipe.Expire(ctx, key, 2*time.Minute)
-
-	// Execute pipeline
-	cmds, err := pipe.Exec(ctx)
+	res, err := slidingWindowAdmit.Run(ctx, redisClient, []string{key},
+		minScore, now.Unix(), member, limitPerMinute).Result()
 	if err != nil {
 		// On Redis error, fall back to in-memory rate limiting and log
 		fmt.Printf("Warning: Redis rate limit check failed for %s: %v (falling back to in-memory)\n", customerID, err)
 		return checkRateLimit(customerID, limitPerMinute)
 	}
+	vals, ok := res.([]interface{})
+	if !ok || len(vals) != 2 {
+		fmt.Printf("Warning: Redis rate limit check for %s returned %v (falling back to in-memory)\n", customerID, res)
+		return checkRateLimit(customerID, limitPerMinute)
+	}
+	admitted, _ := vals[0].(int64)
+	count, _ := vals[1].(int64)
 
-	// Get count from ZCARD result (index 1)
-	count := cmds[1].(*redis.IntCmd).Val()
-
-	// count was read before this request was added, so the request is the
-	// (count+1)th: refuse at count >= limit, as the in-memory limiter does.
-	// count > limit admitted limit+1 per minute (master R3 on #4879).
-	if count >= int64(limitPerMinute) {
+	// count is the window before this request: exactly limitPerMinute requests
+	// a minute are admitted, as the in-memory limiter does (#4879 R3).
+	if admitted != 1 {
 		return fmt.Errorf("rate limit exceeded: %d requests/minute (limit: %d)", count, limitPerMinute)
 	}
-
 	return nil
+}
+
+// rateLimitWindowMin is the ZCOUNT lower bound of the live window at now: the
+// admit script trims every score <= now-60s, so a count must EXCLUDE that
+// score too, or an entry exactly 60s old is trimmed by one and counted by the
+// other (#5183 F4).
+func rateLimitWindowMin(now time.Time) string {
+	return fmt.Sprintf("(%d", now.Add(-time.Minute).Unix())
 }
 
 // rateLimitCount returns the current request count in the sliding window
@@ -107,9 +139,8 @@ func rateLimitCount(customerID string) int {
 
 	ctx := context.Background()
 	key := fmt.Sprintf("ratelimit:%s", customerID)
-	now := time.Now()
-	minScore := now.Add(-time.Minute).Unix()
-	count, err := redisClient.ZCount(ctx, key, fmt.Sprintf("%d", minScore), "+inf").Result()
+	// The limiter's own clock, as checkRateLimitRedis reads (#5183 F4).
+	count, err := redisClient.ZCount(ctx, key, rateLimitWindowMin(rateLimitNow()), "+inf").Result()
 	if err != nil {
 		// While Redis fails, checkRateLimitRedis counts in memory, so read that
 		// count. Reading none let every sessionless MCP call past its tier's
@@ -141,11 +172,10 @@ func getRateLimitStatusRedis(ctx context.Context, customerID string) (int, time.
 	}
 
 	key := fmt.Sprintf("ratelimit:%s", customerID)
-	now := time.Now()
+	now := rateLimitNow()
 
-	// Count requests in current window
-	minScore := now.Add(-time.Minute).Unix()
-	count, err := redisClient.ZCount(ctx, key, fmt.Sprintf("%d", minScore), "+inf").Result()
+	// Count requests in current window (the bound the admit script trims at)
+	count, err := redisClient.ZCount(ctx, key, rateLimitWindowMin(now), "+inf").Result()
 	if err != nil {
 		return 0, time.Time{}, fmt.Errorf("failed to get rate limit status: %w", err)
 	}

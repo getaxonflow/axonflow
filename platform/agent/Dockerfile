@@ -20,7 +20,7 @@ ARG EXTRA_GO_TAGS=
 # — the SAME source as the org.opencontainers.image.version label below, so the
 # baked binary version and the image label never drift. Re-declared here in the
 # builder stage (ARG scope is per-stage); the final stage declares it again.
-ARG AXONFLOW_VERSION=11.10.0
+ARG AXONFLOW_VERSION=11.11.0
 
 # Install git for go modules
 RUN apk add --no-cache git ca-certificates tzdata
@@ -174,7 +174,7 @@ RUN --mount=type=bind,source=.,target=/src \
 # exactly that line besides the agent's own build.
 FROM public.ecr.aws/docker/library/golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS module-bootstrap
 ARG EDITION=community
-ARG AXONFLOW_VERSION=11.10.0
+ARG AXONFLOW_VERSION=11.11.0
 RUN --mount=type=bind,source=.,target=/ctx \
     mkdir -p /out/bin /out/module-bundle && \
     if [ "$EDITION" = "enterprise" ] && [ -d /ctx/ee/platform/hostedmoduleauthority/cmd/marketplace-bootstrap ]; then \
@@ -233,7 +233,7 @@ FROM public.ecr.aws/docker/library/alpine:3.24
 # base image carries the fix (then this line is a no-op and can go).
 RUN apk upgrade --no-cache libssl3 libcrypto3 zlib busybox busybox-binsh ssl_client
 
-ARG AXONFLOW_VERSION=11.10.0
+ARG AXONFLOW_VERSION=11.11.0
 ENV AXONFLOW_VERSION=${AXONFLOW_VERSION}
 
 # AWS Marketplace metadata

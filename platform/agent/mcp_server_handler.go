@@ -220,6 +220,14 @@ type mcpSession struct {
 	// everything and tools/call enforces no gates).
 	tier string
 
+	// freeGovernedCall marks a tools/call that is a governed event for the
+	// Hosted Free daily allowance (#5215): check_policy or check_output. Set
+	// per call before the session limits run.
+	freeGovernedCall bool
+	// hostedFree is this call's Hosted Free decision (#5215), made with the
+	// paid gate in handleMCPToolsCall: false outside the gate's rollout.
+	hostedFree bool
+
 	// v9 Brief 11.5 (#2305 Item 4): captured at session-create so cache-hit
 	// replays + cache-miss fallback can both stamp r.Context() via
 	// stampAuthContext(ctx, client, authKind) without re-authenticating.
@@ -232,10 +240,11 @@ type mcpSession struct {
 	// authentication produced (#4261): one built for a request without an
 	// Mcp-Session-Id, and, since #4770, the per-request view of a cached
 	// session, which every request re-authenticates. Authenticate's
-	// pre-credential limiter has then already counted the request, and
-	// enforceMCPSessionLimits reads the count instead of taking it again. The
-	// session stored in the cache by initialize is never marked; it is never
-	// returned to a handler as such.
+	// pre-credential limiter has then counted the request on
+	// ratelimit:<tenant>. Since #5183 the tier's per-minute limit counts on
+	// its own key either way, so no limiter branches on this mark; it records
+	// the session's provenance. The session stored in the cache by initialize
+	// is never marked; it is never returned to a handler as such.
 	authenticatedThisRequest bool
 
 	// connectorMetered marks a tools/call on the connector route that the
@@ -1071,7 +1080,14 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 	// Cached MCP sessions must not outlive a paid entitlement. Recheck before
 	// every governance tool call, including sessions created before rollout.
 	hostedGateApplies := false
+	var hostedPlanInForce *hostedPlan
 	connectorTrial, connectorTrialLimit := false, int64(0)
+	// hostedFree: a session with no paid plan admitted as Hosted Free (#5215),
+	// on the plain MCP route and on the connector route alike (one pricing
+	// decision on every surface); the Free per-minute limit and daily
+	// allowance meter it (enforceMCPSessionLimits), not the monthly ledger or
+	// the connector trial.
+	hostedFree := false
 	if isCommunitySaasMode() {
 		var hostedGateErr error
 		hostedGateApplies, hostedGateErr = hostedPaidGateAppliesToTenant(r.Context(), authDB, session.tenantID)
@@ -1085,15 +1101,21 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 			writeJSONRPCError(w, req.ID, jsonRPCInternalError, hostedLaunchUnavailableError().Message)
 			return
 		}
-		paid, paidErr := hasHostedPaidEntitlement(r.Context(), authDB, session.tenantID)
+		// #5177: the plan in force (a grant's allowance, or the fleet-wide
+		// Hosted Starter values for a subscription) meters this call.
+		plan, paidErr := resolveHostedPlan(r.Context(), authDB, session.tenantID)
+		paid := plan != nil
+		hostedPlanInForce = plan
 		if paidErr != nil {
 			writeJSONRPCError(w, req.ID, jsonRPCInternalError, "Hosted entitlement verification is temporarily unavailable")
 			return
 		}
 		// #4766: on the connector route an active connector trial admits the
 		// connector catalog (the only tools this route calls); it is metered
-		// below against its own allowance.
-		if !paid && isConnectorRoute(r.Context()) {
+		// below against its own allowance. Only with Hosted Free off: with Free
+		// on, an unpaid connector tenant is on Free, and a trial row gates
+		// nothing.
+		if !paid && isConnectorRoute(r.Context()) && !hostedFreeEnabled() {
 			allowance, active, trialErr := connectorTrialAllowance(r.Context(), authDB, session.tenantID)
 			if trialErr != nil {
 				writeJSONRPCError(w, req.ID, jsonRPCInternalError, "Hosted entitlement verification is temporarily unavailable")
@@ -1101,7 +1123,10 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 			}
 			connectorTrial, connectorTrialLimit = active, allowance
 		}
-		if !paid && !connectorTrial {
+		if !paid && !connectorTrial && hostedFreeEnabled() {
+			hostedFree = true
+		}
+		if !paid && !connectorTrial && !hostedFree {
 			paymentErr := hostedPaymentRequiredError(session.tenantID)
 			_ = writeMCPPaymentRequired(w, req.ID, &AuthError{
 				Code: "hosted_payment_required", Message: paymentErr.Message,
@@ -1110,10 +1135,17 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 			return
 		}
 	}
+	session.hostedFree = hostedFree
 	if session.client != nil {
-		session.client.HostedPaid = hostedGateApplies && !connectorTrial
+		session.client.HostedPaid = hostedGateApplies && !connectorTrial && !hostedFree
+		session.client.HostedPlan = nil
+		if session.client.HostedPaid {
+			session.client.HostedPlan = hostedPlanInForce
+		}
 	}
-	session.connectorMetered = isConnectorRoute(r.Context()) && hostedGateApplies
+	// A Free connector call is metered by the Free path (enforceMCPSessionLimits),
+	// not by the connector meter, so it is counted once, on the shared counter.
+	session.connectorMetered = isConnectorRoute(r.Context()) && hostedGateApplies && !hostedFree
 
 	// #3766: the ADR-065 capability handshake on the MCP server plane.
 	//
@@ -1176,7 +1208,7 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 		return
 	}
 
-	if hostedGateApplies &&
+	if hostedGateApplies && !hostedFree &&
 		(params.Name == "check_policy" || params.Name == "check_output") {
 		meteringPayload, marshalErr := json.Marshal(params)
 		if marshalErr != nil {
@@ -1193,7 +1225,7 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 			writeJSONRPCError(w, req.ID, jsonRPCInternalError, "Hosted usage metering is temporarily unavailable")
 			return
 		}
-		allowed, meterErr := reserveHostedGovernanceEvent(r.Context(), authDB, session.tenantID, eventID, fingerprint, hostedMonthlyAllowance(), hostedReplayIdempotent)
+		allowed, meterErr := reserveHostedGovernanceEvent(r.Context(), authDB, session.tenantID, eventID, fingerprint, monthlyAllowanceForPlan(hostedPlanInForce), hostedReplayIdempotent)
 		if meterErr != nil {
 			if errors.Is(meterErr, errHostedEventIDConflict) {
 				writeMCPEventIDConflict(w, req.ID)
@@ -1207,7 +1239,8 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 			return
 		}
 		if !allowed {
-			writeMCPMonthlyLimitReached(w, req.ID)
+			refusal := hostedMonthlyLimitRefusal(r.Context(), session.tenantID, hostedPlanInForce)
+			writeMCPMonthlyLimitReached(w, req.ID, refusal.LimitEnvelope)
 			return
 		}
 	}
@@ -1233,6 +1266,15 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 	// don't wrap MCP), so we run the cap check here at tools/call
 	// before the per-tool gate. Affects every governance call —
 	// plugins' pre/post-tool hooks all flow through tools/call.
+	if session != nil {
+		session.freeGovernedCall = params.Name == "check_policy" || params.Name == "check_output"
+		// On the connector route a Free call counts exactly when the
+		// connector meter would count it: describe_policy_sets, a pack
+		// policy_set refusal and an argument-refused call evaluate nothing.
+		if isConnectorRoute(r.Context()) {
+			session.freeGovernedCall = connectorCallMetered(params.Name, params.Arguments)
+		}
+	}
 	if refusedBy := enforceMCPSessionLimits(w, req, session); refusedBy != "" {
 		// #2641 (MCPSRV-DAILYCAP-DENY): the daily-cap 429 was portal-invisible.
 		// #4261: the row names the limit that refused the call.
@@ -1280,13 +1322,22 @@ func handleMCPToolsCall(w http.ResponseWriter, r *http.Request, req *jsonRPCRequ
 	if isConnectorRoute(r.Context()) {
 		// Metered under the Hosted gate: a trial against its own allowance, a
 		// paid tenant against the plan's. Refusals are tool errors naming
-		// the limit, and leave a row.
-		if hostedGateApplies {
-			limit := hostedMonthlyAllowance()
+		// the limit, and leave a row; a paid tenant at its plan's allowance
+		// gets the standard at-limit envelope (the real plan), as on every
+		// other route.
+		if hostedGateApplies && !hostedFree {
+			limit := monthlyAllowanceForPlan(hostedPlanInForce)
 			if connectorTrial {
 				limit = connectorTrialLimit
 			}
-			if refusal := meterConnectorCall(r.Context(), session.tenantID, r, params.Name, params.Arguments, connectorTrial, limit); refusal != nil {
+			refusal, atLimit := meterConnectorCall(r.Context(), session.tenantID, r, params.Name, params.Arguments, connectorTrial, limit, hostedPlanInForce)
+			if atLimit != nil {
+				auditMCPServerDeny(r.Context(), session, "mcp_connector_tool", params.Name, mcpVerdictBlocked,
+					"connector call refused: "+atLimit.LimitType, []string{atLimit.LimitType}, time.Since(startTime).Milliseconds())
+				writeMCPMonthlyLimitReached(w, req.ID, atLimit)
+				return
+			}
+			if refusal != nil {
 				code, _ := refusal.StructuredContent.(map[string]interface{})["limit_type"].(string)
 				auditMCPServerDeny(r.Context(), session, "mcp_connector_tool", params.Name, mcpVerdictBlocked,
 					"connector call refused: "+code, []string{code}, time.Since(startTime).Milliseconds())
@@ -3191,14 +3242,25 @@ func writeMCPPaymentRequired(w http.ResponseWriter, id interface{}, err error) b
 	return true
 }
 
-func writeMCPMonthlyLimitReached(w http.ResponseWriter, id interface{}) {
+// writeMCPMonthlyLimitReached is the MCP form of the at-limit envelope
+// (#5214): JSON-RPC -32043 and the X-Axonflow-Tier-Limit header, as the
+// shipped plugins read them, with the envelope's message and its fields as
+// the error's data.
+func writeMCPMonthlyLimitReached(w http.ResponseWriter, id interface{}, envelope *hostedLimitEnvelope) {
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("X-Axonflow-Tier-Limit", "monthly_governed_events")
+	limitType := "monthly_governed_events"
+	rpcErr := &jsonRPCError{Code: -32043, Message: "Monthly hosted governance allowance reached."}
+	if envelope != nil {
+		limitType = envelope.LimitType
+		rpcErr.Message = envelope.Message()
+		rpcErr.Data = hostedLimitBody(*envelope)
+		if envelope.isFreeDaily() {
+			w.Header().Set("Retry-After", "300")
+		}
+	}
+	w.Header().Set("X-Axonflow-Tier-Limit", limitType)
 	w.WriteHeader(http.StatusTooManyRequests)
-	_ = json.NewEncoder(w).Encode(jsonRPCResponse{
-		JSONRPC: "2.0", ID: id,
-		Error: &jsonRPCError{Code: -32043, Message: "Monthly hosted governance allowance reached. Contact AxonFlow for a paid Enterprise PoC if this workload needs a higher limit."},
-	})
+	_ = json.NewEncoder(w).Encode(jsonRPCResponse{JSONRPC: "2.0", ID: id, Error: rpcErr})
 }
 
 func writeMCPEventIDConflict(w http.ResponseWriter, id interface{}) {

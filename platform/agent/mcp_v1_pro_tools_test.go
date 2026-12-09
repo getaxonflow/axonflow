@@ -347,13 +347,14 @@ func TestMCPToolListHostedStarterFeatures(t *testing.T) {
 			t.Fatalf("success/tier/plan = %v/%v/%v", m["success"], m["tier"], m["plan"])
 		}
 		pricing, _ := m["pricing"].(map[string]interface{})
-		if pricing["price_usd_monthly"] != hostedStarterPriceUSDMonthly || pricing["duration_days"] != nil || pricing["price_usd"] != nil {
+		if (m["plan_configured"] == true && pricing["price_usd_monthly"] != "9.99") || pricing["duration_days"] != nil || pricing["price_usd"] != nil {
 			t.Fatalf("pricing = %v, want the Hosted Starter monthly price and no Plugin Pro fields", pricing)
 		}
 		if m["upgrade_url"] != v1ProUpgradeCompareURL || m["buy_url"] != v1ProUpgradeBuyURL {
 			t.Fatalf("urls = %v / %v", m["upgrade_url"], m["buy_url"])
 		}
-		if tone, _ := m["tone"].(string); !strings.Contains(tone, "Hosted Starter raises the limits") || strings.Contains(tone, "Pro") {
+		if tone, _ := m["tone"].(string); !strings.Contains(tone, "Hosted Free governs hosted calls at no charge") ||
+			!strings.Contains(tone, "Hosted Starter, Team and Scale raise its limits") || strings.Contains(tone, "Pro") {
 			t.Fatalf("tone = %q", tone)
 		}
 		return m
@@ -361,7 +362,7 @@ func TestMCPToolListHostedStarterFeatures(t *testing.T) {
 
 	t.Run("no plan configured names no numbers", func(t *testing.T) {
 		for _, k := range []string{"AXONFLOW_HOSTED_INCLUDED_EVENTS", "AXONFLOW_HOSTED_INCLUDED_CASES", "AXONFLOW_HOSTED_INCLUDED_SEATS",
-			"AXONFLOW_HOSTED_INCLUDED_INTEGRATIONS", "AXONFLOW_HOSTED_RETENTION_DAYS", "COMMUNITY_SAAS_MINUTE_LIMIT_PRO"} {
+			"AXONFLOW_HOSTED_RETENTION_DAYS", "COMMUNITY_SAAS_MINUTE_LIMIT_PRO"} {
 			t.Setenv(k, "")
 		}
 		m := call(t)
@@ -374,7 +375,6 @@ func TestMCPToolListHostedStarterFeatures(t *testing.T) {
 		t.Setenv("AXONFLOW_HOSTED_INCLUDED_EVENTS", "5000")
 		t.Setenv("AXONFLOW_HOSTED_INCLUDED_CASES", "100")
 		t.Setenv("AXONFLOW_HOSTED_INCLUDED_SEATS", "3")
-		t.Setenv("AXONFLOW_HOSTED_INCLUDED_INTEGRATIONS", "2")
 		t.Setenv("AXONFLOW_HOSTED_RETENTION_DAYS", "45")
 		t.Setenv("COMMUNITY_SAAS_MINUTE_LIMIT_PRO", "120")
 		m := call(t)

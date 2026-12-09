@@ -10,6 +10,149 @@ community mirror, **Enterprise** changes are EE-only.
 
 ---
 
+## [11.11.0] - 2026-12-08: AxonFlow Hosted Free, Team and Scale plans beside Starter, per-minute limits that recover while a client retries, a 120-request Hosted Starter burst, operator-issued Hosted plans, and a heartbeat that passes at the shipped posture
+
+> **AxonFlow Hosted has four plans.** Free ($0; 1,000 governed events per UTC day, 25 a minute), Hosted Starter ($9.99 a month; 100,000 events, 120 a minute), Hosted Team ($99.99; 1,500,000 events, 750 a minute) and Hosted Scale ($499.99; 10,000,000 events, 5,000 a minute). At a plan limit, AxonFlow stops governing the tenant until the period resets or it upgrades. See Enterprise, Added.
+>
+> **AxonFlow Hosted per-minute limits recover while a client retries, and apply to every authenticated route.** Refused requests are no longer counted, and a paid tenant's non-metered routes now count against its plan's per-minute burst. See Enterprise, Fixed.
+>
+> **AxonFlow Hosted Starter: a 120-request per-minute burst (was 25), and operator-issued plans.** An operator can give one Hosted tenant a named plan (Starter, Team, Scale or internal) with its own allowance and burst, without Stripe. See Enterprise.
+>
+> **The `performance-testing` heartbeat passes against the shipped detection posture** and cannot trip its own circuit breaker. See Enterprise, Changed.
+>
+> **Claude Code plugin 1.16.2, Cursor plugin 1.12.0 and Codex plugin 1.12.0 are the recommended versions.** See Compatibility.
+>
+> **Migrations:** six. `community-saas/216`, `217`, `219`, `220` and `221` are AxonFlow Hosted only; `community-saas/218` also runs on Enterprise self-hosted deployments with the outcome workflows.
+
+### Community
+
+#### Changed
+
+- **The agent and orchestrator recommend Claude Code plugin 1.16.2, Cursor plugin 1.12.0 and Codex plugin 1.12.0** on `/health` (`recommended_plugin_version`, was 1.15.0, 1.11.0 and 1.11.0). See Compatibility. (#5210)
+
+#### Fixed
+
+- **The agent's per-minute limiter no longer counts the requests it refuses.** Before, a refused request was still added to the client's window (in Redis and in the in-memory fallback). On a sliding window, a client that kept retrying while over its limit therefore kept itself refused. The trim, the count and the add now run as one atomic step in Redis, so concurrent requests at the limit are admitted exactly up to it, and two requests in the same clock tick count as two. (#5181)
+
+### Enterprise
+
+#### Added
+
+- **AxonFlow Hosted Team and Hosted Scale.** Two monthly plans beside Hosted Starter:
+  - **Hosted Team ($99.99):** 1,500,000 governed events and 2,000 new cases a UTC month, 750 governed requests a minute, 5 Portal seats, 90-day audit retention.
+  - **Hosted Scale ($499.99):** 10,000,000 events, 20,000 cases, 5,000 a minute, 25 seats, 365 days.
+
+  Every price and limit is deployment configuration (`AXONFLOW_HOSTED_TEAM_*`, `AXONFLOW_HOSTED_SCALE_*`; CloudFormation `HostedTeam*`, `HostedScale*`). A plan is offered only when all its limits and its Stripe price are set.
+  - Checkout takes the plan (`{"plan": ...}`), and the Portal's start page shows the plan cards.
+  - A subscription's plan is read from its Stripe price, never from metadata, and follows the subscription's own event order, so a late older event cannot undo an upgrade.
+  - An active tenant changes plan in the Stripe billing portal.
+  - Billing status shows the plan in force and the catalogue.
+
+  (#5214, #5223)
+- **AxonFlow Hosted Free.** A tenant without a paid plan is governed on Free: 1,000 governed events per UTC day, 25 requests a minute, 1 Portal seat, 3-day audit retention, and no case workflows. A signed-up tenant starts on Free in the Portal, without Checkout, and the start page offers the paid plans as an upgrade. A paid plan that is no longer active (past-due, canceled, disputed or refunded) leaves the tenant on Free.
+  - A governed call is admitted against Free's per-minute limit and then its daily allowance in one atomic step, so a refused call or batch counts nothing and concurrent calls never overshoot. An AuthZEN batch counts one event per entry, all or none.
+  - New signups are capped per network per UTC day (`HostedFreeSignupsPerIPDay`, default 10), keyed on the trusted `X-Forwarded-For` hop.
+  - Billing status carries the Free allowance and today's use.
+  - `HostedFreeDailyEvents=0` (`AXONFLOW_HOSTED_FREE_DAILY_EVENTS=0`) turns Free off and restores the payment-required answer.
+
+  (#5215, #5229)
+- **AxonFlow Hosted: at a plan limit, governance pauses instead of failing.** A governed request past a plan's monthly allowance (or Free's daily allowance) is answered HTTP 429 with the existing fields (`error`, `limit_type`, `X-Axonflow-Tier-Limit`, JSON-RPC -32043) plus `limit_reached`, `mode: ungoverned_until_reset`, `plan`, `plan_display_name`, `limit`, `limit_reached_at`, `period_resets_at` and `upgrade_url`.
+  - AxonFlow does not run or meter the request.
+  - Plugins that run the agent's own call do so ungoverned, with a warning that names the plan.
+  - Work AxonFlow runs itself (`/api/request`, `/api/v1/process`, the proxy) waits for the reset.
+  - On routes where AxonFlow runs the work (`/api/request`, `/api/v1/process` and the other proxied routes, `/mcp/resources/query`, `/mcp/tools/execute`), the at-limit message says the request was not run and will be accepted after the reset or an upgrade. Every response field is unchanged.
+
+  (#5223, #5240)
+- **AxonFlow Hosted: operator-issued plans.** An operator can give one Hosted tenant a named plan, with its own monthly governed-event allowance and per-minute burst, without a Stripe subscription.
+  - The plan is `hosted_starter`, `hosted_team`, `hosted_scale` or `internal`. A grant carries that plan's seats, cases and retention; `internal` carries the largest configured plan's.
+  - A grant has a reason, a term of at most 366 days and a bounded allowance (1 to 100,000,000 events a month, 1 to 30,000 a minute).
+  - It is revoked rather than deleted, and a tenant has at most one grant in force.
+  - While it is in force, the tenant is metered against the grant, ahead of any subscription.
+
+  (#5177, #5182, #5222)
+
+#### Changed
+
+- **AxonFlow Hosted Starter: the per-minute burst is 120 governed requests (was 25).** The case workflows' case-opening burst is now its own setting (`HostedOutcomeBurstPerMinute`, default 120, 1 to 200), so the Team and Scale bursts never reach the case service. The 100-case monthly allowance is unchanged. (#5203, #5223)
+- **AxonFlow Hosted: the per-credential limit checked before authentication is now 4× the plan's per-minute limit** (Free 100, Starter 480, Team 3,000, Scale 20,000, a grant 4× its own), so the extra requests a plugin sends around each governed call no longer use up the governed limit. It was set below the paid burst (20 against 25), so a paid tenant could never reach its burst. The governed per-minute limits and the failed-authentication budget are unchanged. (#5177, #5240)
+- **AxonFlow Hosted: wrong secrets have their own per-minute budget.** Each client id may fail the secret check at most `COMMUNITY_SAAS_MINUTE_LIMIT` times a minute. After that, it is refused (HTTP 429) without the secret being checked, until the minute passes.
+  - A secret that was recently verified for the tenant still passes, so knowing a client id is not enough to lock its tenant out.
+  - Unknown, expired or ended registrations and database errors do not count.
+- **AxonFlow Hosted: seats and retention follow the plan.** Seats: Free 1, Starter 2, Team 5, Scale 25. A grant follows its plan. Audit retention: 3, 30, 90 or 365 days. When the paid set cannot be read, the retention fail-safe floor is 365 days. (#5223, #5229)
+- **AxonFlow Hosted: a Free-tier tenant outside the paid gate's rollout keeps its per-route daily cap, now at Free's allowance (1,000 governed events a day, was the licence's 200).** (#5229)
+- **AxonFlow Hosted Free applies on the public MCP connector.** With Free on, an unpaid tenant using the connector gets 1,000 governed events per UTC day and 25 a minute, counted on the same counter as REST and MCP, and gets the same at-limit envelope (429 / -32043, `ungoverned_until_reset`). The connector trial applies only when Free is off (`HostedFreeDailyEvents=0`). (#5241)
+- **AxonFlow Hosted: the retired `/api/v1/register` answer, the registration note and the `list_hosted_starter_features` tone now name Hosted Free.** Legacy upgrade links point to https://getaxonflow.com/saas-pricing/. (#5240)
+- **AxonFlow Hosted: "standard integrations" is no longer a plan limit**, and the `HostedIncludedIntegrations` parameter is removed. (#5223)
+- **The `performance-testing` heartbeat passes against the shipped detection posture.**
+  - The SQL-injection and dangerous-operation scenarios that the default posture answers with a warning now expect the request to be answered with the matching detection named in the response. These are an always-true condition, `DELETE` without `WHERE`, `GRANT`, and `ALTER TABLE` (which now targets a table the users-table rule does not cover). An answer without that detection still fails the run.
+  - A heartbeat run sends at most 5 requests that expect a policy block, so two adjacent runs stay below the agent's circuit breaker.
+  - A block scenario that got no answer now counts as a miss.
+  - A NaN or infinite `-min-success-ratio` is refused.
+
+  (#5200, #5204, #5205, #5212)
+
+#### Fixed
+
+- **AxonFlow Hosted: a tenant with an active Hosted Starter, Team or Scale subscription gets its plan's limits on every governed route, whenever it registered and whatever the rollout percentage.** A canceled, past-due or unpaid subscription grants no paid limits. (#5240)
+- **AxonFlow Hosted: the public MCP connector's per-token pre-credential ceiling follows the token's plan:** 4× its plan burst, as on Basic credentials. It was the fleet base value. (#5241)
+- **AxonFlow Hosted: a paid tenant at its allowance on the connector gets the standard at-limit envelope naming its real plan** (Team, Scale or a grant), not "Hosted Starter". (#5241)
+- **AxonFlow Hosted: a client that retried while over a per-minute limit stayed locked out.** Both the pre-credential limiter and the tier's per-minute check counted the requests they refused, so a client retrying every few seconds kept its own window full. Refused requests are no longer counted, and a retrying client is admitted again once its earlier admitted requests are a minute old. (#5181, #5186)
+- **AxonFlow Hosted: a paid tenant had no per-minute limit on routes the monthly allowance does not meter**, such as audit and admin reads. Every authenticated route now counts against the plan's per-minute burst. A request already counted by the monthly allowance is not counted twice. (#4839, #5221)
+
+### Compatibility
+
+- **Claude Code plugin 1.16.2 is recommended (was 1.15.0).**
+  - Most tool calls the plugin cannot govern for a reason the user can fix now run with a warning instead of being denied: an unlinked Hosted install, a Hosted limit reached, or no active plan.
+  - A local seatbelt keeps blocking catastrophic commands in every mode.
+  - 1.16.1 and 1.16.2 close two fail-opens in 1.16.0: a command too long to check is asked at once instead of timing the hook out, and without `jq` a line break can no longer hide a second command from the seatbelt.
+- **Cursor plugin 1.12.0 and Codex plugin 1.12.0 are recommended (were 1.11.0).** They bring the same behaviour to Cursor and Codex.
+- **No other change:**
+  - recommended SDK 9.5.1 (Go/Python/TypeScript/Java) and Rust 0.12.1;
+  - OpenClaw 2.12.0, Claude Desktop 0.4.1, n8n 1.3.0, Google ADK 1.4.0 and LiteLLM 1.1.1 stay recommended;
+  - every minimum is unchanged.
+
+### Migration
+
+- **AxonFlow Hosted only:**
+  - `community-saas/216` adds the plan-grant table and its write functions; `community-saas/217` lets a granted tenant sign in to the Portal.
+  - `community-saas/219` records each subscription's plan and checkout's plan, returns the plan with each tenant's burst ceiling, and makes the member seat backstop plan-aware. (#5223)
+  - `community-saas/220` lets a grant name `hosted_starter`, `hosted_team` or `hosted_scale` and carry a burst of up to 30,000 a minute. (#5222)
+  - `community-saas/221` sets the seat backstop to the plan's own (1 with no plan) and counts only an added or reinstated person, so an owner over the plan's seats still signs in; the Portal login functions admit the verified owner of a signed-up tenant. (#5229)
+- **AxonFlow Hosted, and Enterprise self-hosted deployments with the outcome workflows** (backend profile `self-hosted-outcomes`): `community-saas/218` lets the case workflows' per-minute admission accept a burst of up to 200 (was 100). Self-hosted deployments keep their configured burst (default 25).
+- Each down migration restores the previous state:
+  - 216's refuses while any grant exists;
+  - 218's first removes any per-minute window counted above 100;
+  - 219's refuses while a Team or Scale subscription exists;
+  - 220's refuses while any grant is outside 216's bounds;
+  - 221's restores 219's seat backstop and 217's Portal login functions; existing members and sessions are untouched.
+- **No new required environment variable.** Team, Scale and Free are each offered only when configured.
+- **CloudFormation (AxonFlow Hosted):**
+  - `HostedBurstPerMinute` accepts up to 200 (was 100), and the paid-enforcement rule requires 120 (was 25). An update under the enforce gate must state `HostedBurstPerMinute=120`.
+  - New parameters with defaults:
+    - the `HostedTeam*` and `HostedScale*` sets;
+    - `HostedStarterPriceUSDMonthly` (9.99);
+    - `HostedOutcomeBurstPerMinute` (120);
+    - `HostedFreeDailyEvents` (1000; 0 restores the payment-required answer);
+    - `HostedFreeSignupsPerIPDay` (10).
+  - The Team and Scale Stripe price ids (`HostedTeamMonthlyPriceID`, `HostedScaleMonthlyPriceID`) are empty by default: an empty price id means that plan is not offered.
+  - `HostedIncludedIntegrations` is removed.
+
+### Internal
+
+- Release images are verified in-region by a dedicated CodeBuild project with a read-only role; its buildspec records cgroup v1 peak memory.
+- The release admission names the key format (PEM or DER) on every openssl call, refuses an empty key or empty openssl output, and requires openssl's "Verified OK", so LibreSSL and OpenSSL give the same answers. (#5190, #5195, #5213)
+- The release image copier runs its copies inside us-east-1, its sha256 checks stay fatal, and its role may decrypt the GHCR token only through Secrets Manager. (#5217, #5218, #5226)
+- The migration 220 proof applies 219 first (since #5223 the grant resolver reads `hosted_subscriptions.plan`) and runs in the migrations gate. (#5236)
+- The Hosted gate-drift guard reviews the v11.10.0 retention parameters and carries the stated event and burst allowances through a change set. A v11.11.0 Team, Scale or Free parameter (`HostedFreeDailyEvents`, `HostedFreeSignupsPerIPDay`) is admitted only at its approved default. The forward update may remove `HostedIncludedIntegrations`, and its exact rollback may remove exactly the Team and Scale set. An unknown new Hosted parameter, and any other removal, is still refused. (#5223, #5229)
+- New runtime suites:
+  - `5181_csaas_minute_limit_refusals`, `5183_csaas_tier_minute_refusals` and `5200_heartbeat_warn_posture`;
+  - the Hosted plan-grant leg in `4487`, now with the paid audit-read per-minute leg (#5221);
+  - the Hosted Team and Scale leg in `4487` (#5223): checkout per plan, the plan from the signed price, per-plan burst and allowance, the at-limit envelope, billing status, upgrade, and the pre-credential ceiling at the plan burst;
+  - three Hosted Free legs in `4487` (#5229, floor 6): Free end to end, the 1,000-event allowance on every governed route, and the real 25-a-minute limit on each route plus the AuthZEN batch, all or none;
+  - in the Team and Scale leg of `4487`, a tenant registered before the paid-required cutoff with a Team subscription is inside the gate on Team's limits (#5240).
+- The enterprise-only Hosted helpers live in an enterprise-tagged file, so the community build carries no unused code. (#5238)
+- The registration note's database test asserts the current note and refuses the retired Plugin Pro wording; it was proven against a real Postgres. (#5240)
+
 ## [11.10.0] - 2026-12-08: Release images without their no-fix HIGH findings, a patched Go toolchain, and a shell-free performance-testing runner
 
 > **Release images without their no-fix HIGH findings (Enterprise).** Three Enterprise images lose the HIGH findings that had no fix released: busybox leaves `performance-testing`, `customer-portal-ui` returns to Alpine 3.24 (busybox 1.37.0, which the findings do not name), and SQLite leaves `case-workflows`. Every release image AxonFlow compiles (Community, Enterprise) is built with Go 1.26.11, which fixes GO-2026-6859 in `net/http`; the Grafana server binary comes from the upstream image and still carries it. See Security.

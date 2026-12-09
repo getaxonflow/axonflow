@@ -96,8 +96,9 @@ type communitySaasSweepQueryRower interface {
 // clauses are selected only for entitlement tables present in this deployment.
 // A database lookup failure is returned and makes the sweep fail closed.
 func communitySaasPaidAccessExclusion(ctx context.Context, q communitySaasSweepQueryRower) (string, error) {
-	// Paid access is an active Hosted Starter subscription only. The retired
-	// Plugin Pro licence (plugin_user_licenses) spares no tenant (#4821).
+	// Paid access is an active Hosted Starter subscription or an
+	// operator-issued plan grant in force (#5177). The retired Plugin Pro
+	// licence (plugin_user_licenses) spares no tenant (#4821).
 	var hasHostedSubscriptions bool
 	if err := q.QueryRowContext(ctx, `
 		SELECT to_regclass('public.hosted_subscriptions') IS NOT NULL`).
@@ -113,6 +114,22 @@ func communitySaasPaidAccessExclusion(ctx context.Context, q communitySaasSweepQ
 		        WHERE subscription.tenant_id = registration.tenant_id
 		          AND subscription.status = 'active'
 		          AND subscription.paid_until > NOW()
+		   )`)
+	}
+	var hasHostedPlanGrants bool
+	if err := q.QueryRowContext(ctx, `
+		SELECT to_regclass('public.hosted_plan_grants') IS NOT NULL`).
+		Scan(&hasHostedPlanGrants); err != nil {
+		return "", fmt.Errorf("discover paid-access tables: %w", err)
+	}
+	if hasHostedPlanGrants {
+		exclusion.WriteString(`
+		   AND NOT EXISTS (
+		       SELECT 1
+		         FROM public.hosted_plan_grants plan_grant
+		        WHERE plan_grant.tenant_id = registration.tenant_id
+		          AND plan_grant.revoked_at IS NULL
+		          AND plan_grant.expires_at > NOW()
 		   )`)
 	}
 	return exclusion.String(), nil
@@ -186,6 +203,22 @@ func lockCommunitySaasSweepCandidates(ctx context.Context, tx *sql.Tx) error {
 			 ORDER BY subscription.tenant_id
 			 FOR UPDATE`, tenantIDs); err != nil {
 			return fmt.Errorf("lock Hosted subscriptions: %w", err)
+		}
+	}
+	var hasHostedPlanGrants bool
+	if err := tx.QueryRowContext(ctx, `
+		SELECT to_regclass('public.hosted_plan_grants') IS NOT NULL`).
+		Scan(&hasHostedPlanGrants); err != nil {
+		return fmt.Errorf("discover paid-access tables for locking: %w", err)
+	}
+	if hasHostedPlanGrants {
+		if err := lockCommunitySaasRows(ctx, tx, `
+			SELECT plan_grant.tenant_id
+			  FROM public.hosted_plan_grants AS plan_grant
+			 WHERE plan_grant.tenant_id = ANY($1) AND plan_grant.revoked_at IS NULL
+			 ORDER BY plan_grant.tenant_id
+			 FOR UPDATE`, tenantIDs); err != nil {
+			return fmt.Errorf("lock Hosted plan grants: %w", err)
 		}
 	}
 	return nil

@@ -116,6 +116,7 @@
 /api/policies	-	source
 /api/v1/admin/nodes/status	GET	source
 /api/v1/admin/onboard-customer	POST	source
+/api/v1/admin/organizations/{}/hosted-plan	DELETE,GET,PUT	source
 /api/v1/admin/organizations/{}/identity-settings	DELETE,GET,PUT	source
 /api/v1/agents/domain	-	source
 /api/v1/connectors/{}/test	POST	source

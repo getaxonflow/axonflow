@@ -40,6 +40,16 @@ func connectorGrantOf(s *mcpSession) string {
 	return s.client.ConnectorGrantID
 }
 
+// tierMinuteKey is the limiter key of a Community SaaS tenant tier's
+// per-minute limit (#5183). It is NOT the tenant key ratelimit:<tenant> that
+// the pre-credential limiter counts every attempt on: that window is also the
+// per-credential ceiling (COMMUNITY_SAAS_MINUTE_LIMIT, default 200), so it
+// must keep every attempt, while this one holds only the requests the tier
+// admitted, so a client that keeps retrying while refused still recovers once
+// its admitted requests leave the window. A Basic client id cannot contain
+// ':', so no pre-credential attempt can be counted on this key.
+func tierMinuteKey(tenantID string) string { return "tier:" + tenantID }
+
 // connectorTenantMinuteKey is the limiter key of a connector tenant's
 // per-minute tool-call budget. It is not the tenant key the Basic path counts
 // before bcrypt, so a failed Basic attempt never spends it.

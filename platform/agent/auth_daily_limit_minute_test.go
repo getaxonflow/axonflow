@@ -95,7 +95,9 @@ func TestRateLimitCount_NoRedis_PopulatedKey(t *testing.T) {
 }
 
 func TestEnforceCommunitySaasDailyCap_PerMinuteBlock(t *testing.T) {
-	key := "cs_per_minute_block_test"
+	tenant := "cs_per_minute_block_test"
+	// The tier's own key (#5183), not the pre-credential window.
+	key := tierMinuteKey(tenant)
 	rateLimitMu.Lock()
 	rateLimitMap[key] = &RateLimitEntry{
 		Count:     100,
@@ -111,7 +113,7 @@ func TestEnforceCommunitySaasDailyCap_PerMinuteBlock(t *testing.T) {
 	rr := httptest.NewRecorder()
 	auth := &AuthResult{
 		Kind:     AuthKindCommunitySaaS,
-		TenantID: key,
+		TenantID: tenant,
 		Client:   &Client{EffectiveTier: "Free"},
 	}
 	if !enforceCommunitySaasDailyCap(rr, auth) {
@@ -123,7 +125,9 @@ func TestEnforceCommunitySaasDailyCap_PerMinuteBlock(t *testing.T) {
 }
 
 func TestEnforceCommunitySaasDailyCap_PerMinutePass_Pro(t *testing.T) {
-	key := "cs_per_minute_pass_pro_test"
+	tenant := "cs_per_minute_pass_pro_test"
+	// The tier's own key (#5183), not the pre-credential window.
+	key := tierMinuteKey(tenant)
 	rateLimitMu.Lock()
 	rateLimitMap[key] = &RateLimitEntry{
 		Count:     50,
@@ -145,7 +149,7 @@ func TestEnforceCommunitySaasDailyCap_PerMinutePass_Pro(t *testing.T) {
 	rr := httptest.NewRecorder()
 	auth := &AuthResult{
 		Kind:     AuthKindCommunitySaaS,
-		TenantID: key,
+		TenantID: tenant,
 		Client:   &Client{EffectiveTier: "HostedStarter"},
 	}
 	if enforceCommunitySaasDailyCap(rr, auth) {

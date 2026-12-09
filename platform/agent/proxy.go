@@ -102,15 +102,35 @@ func enforceCommunitySaasDailyCap(w http.ResponseWriter, auth *AuthResult) bool 
 	if auth == nil || auth.Kind != AuthKindCommunitySaaS {
 		return false
 	}
-	// Paid Hosted governance requests are admitted by the tenant-locked
-	// event ledger before Authenticate returns. A second check here would
-	// count billing reads and could refuse after monthly usage was committed.
-	if auth.Client != nil && auth.Client.HostedPaid {
+	// #4839: a paid Hosted tenant keeps a per-minute ceiling on EVERY
+	// authenticated route, at its plan's burst (minuteLimitForTenant reads
+	// Client.HostedPlan): audit and admin reads included, which the monthly
+	// ledger never meters. The operator's ruling: every call stays
+	// rate-limited. Only the daily cap below is skipped for it: the monthly
+	// allowance on the metered routes plus this per-minute ceiling on every
+	// route is the paid contract.
+	paidHosted := auth.Client != nil && auth.Client.HostedPaid
+	// A request Authenticate already metered had its burst checked under the
+	// ledger lock against the same plan burst, and its event is committed:
+	// counting it again here could refuse it after that commit.
+	if paidHosted && auth.Client.hostedMeteredByAuth {
+		return false
+	}
+	// #5215 (master R3): likewise, a Hosted Free call on a governed route was
+	// admitted in authentication against both the Free per-minute limit and
+	// the daily allowance (hostedFreeAdmit); counting its minute again here
+	// would halve the limit.
+	if auth.Client != nil && auth.Client.hostedFree && auth.Client.hostedMeteredRoute {
 		return false
 	}
 
+	// The tier's own key, admitted atomically: a refusal is never counted, so
+	// a client retrying while refused recovers once its admitted requests
+	// leave the window, and the pre-credential window ratelimit:<tenant> keeps
+	// every attempt under its own ceiling (#5183).
 	perMinute := minuteLimitForTenant(auth.Client)
-	if count := rateLimitCount(auth.TenantID); count > perMinute {
+	if checkRateLimitRedis(context.Background(), tierMinuteKey(auth.TenantID), perMinute) != nil {
+		count := rateLimitCount(tierMinuteKey(auth.TenantID))
 		tier := "Free"
 		if auth.Client != nil && auth.Client.EffectiveTier != "" {
 			tier = auth.Client.EffectiveTier
@@ -125,6 +145,16 @@ func enforceCommunitySaasDailyCap(w http.ResponseWriter, auth *AuthResult) bool 
 		})
 		_, _ = w.Write(errBody)
 		return true
+	}
+	if paidHosted {
+		return false
+	}
+
+	// #5215: a Hosted Free tenant's other calls (reads, billing) are bounded
+	// by the per-minute limit above, never by the daily allowance, which
+	// counts governed events only (in authentication).
+	if auth.Client != nil && auth.Client.hostedFree {
+		return false
 	}
 
 	dailyCtx, dailyCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -175,46 +205,41 @@ func enforceMCPSessionLimits(w http.ResponseWriter, req *jsonRPCRequest, session
 		return ""
 	}
 
-	// Per-minute burst (#4261). A session built for this request (the
-	// plugin hooks send no Mcp-Session-Id, so every call builds one) has
-	// already been counted by Authenticate's pre-credential limiter, on the
-	// key a Community SaaS tenant shares with its client id. So the count
-	// is read, as the REST path reads it, not taken a second time: before
-	// #4261 every such call counted twice and a Free tenant (25/min) was
-	// refused at about its 13th call. Since #4770 a request on a cached
-	// MCP-protocol session is re-authenticated too, so its view is marked
-	// the same way and the count is read; the counting branch below is for a
-	// session value no request authenticated.
-	perMinute := minuteLimitForTier(session.tier)
+	// Per-minute burst (#4261, #5183). The tier's limit is counted on its
+	// own key (tierMinuteKey), never on ratelimit:<tenant>, the window
+	// Authenticate's pre-credential limiter counts every attempt on. Before
+	// #4261 a request was counted twice on that one key and a Free tenant
+	// (25/min) was refused at about its 13th call; before #5183 the tier
+	// read that window, so its refusals stayed counted and a client retrying
+	// while refused never recovered. A session no request authenticated is
+	// counted the same way.
+	perMinute := minuteLimitForSession(session)
 	// A connector session's organization budget is its own key, counted
 	// here at tools/call across all the tenant's tokens, and answered in the
 	// connector's own shape (master R3 round 2 on #4879). Its own key, not
 	// the tenant key the Basic path counts before bcrypt, so no
 	// unauthenticated attempt can spend it. initialize and tools/list are not
 	// counted here; the per-token ceiling bounds them.
-	if connectorGrantOf(session) != "" {
+	// A Hosted Free connector session is governed exactly like the plain MCP
+	// route (one pricing decision on every surface): the tenant's tier key,
+	// shared with every Free surface, and the plain per-minute envelope.
+	if connectorGrantOf(session) != "" && !session.hostedFree {
 		if checkRateLimitRedis(context.Background(), connectorTenantMinuteKey(session.tenantID), perMinute) != nil {
 			log.Printf("[CSAAS-RL] connector per_minute_tier tenant=%s tier=%s limit=%d/min",
 				logutil.Sanitize(session.tenantID), session.tier, perMinute)
 			writeConnectorMinuteLimit(w, req.ID, perMinute)
 			return LimitTypePerMinute
 		}
-	} else {
-		var overMinute bool
-		countField := "n/a" // the counting path reads no count
-		if session.authenticatedThisRequest {
-			count := rateLimitCount(session.tenantID)
-			countField = fmt.Sprint(count)
-			overMinute = count > perMinute
-		} else {
-			overMinute = checkRateLimitRedis(context.Background(), session.tenantID, perMinute) != nil
-		}
-		if overMinute {
-			log.Printf("[CSAAS-RL] per_minute_tier tenant=%s tier=%s count=%s limit=%d/min",
-				logutil.Sanitize(session.tenantID), session.tier, countField, perMinute)
-			writeMinuteRateLimitErrorJSONRPC(w, req.ID, session.tenantID, session.tier, perMinute, 60)
-			return LimitTypePerMinute
-		}
+	} else if checkRateLimitRedis(context.Background(), tierMinuteKey(session.tenantID), perMinute) != nil {
+		// The tier's own key, admitted atomically, as on the REST path
+		// (#5183). Authenticate's pre-credential limiter counted this request
+		// on ratelimit:<tenant>, which stays the per-credential ceiling and is
+		// never read here, so the request is neither counted twice on one key
+		// (#4261) nor left counted on the tier key when it is refused.
+		log.Printf("[CSAAS-RL] per_minute_tier tenant=%s tier=%s count=%d limit=%d/min",
+			logutil.Sanitize(session.tenantID), session.tier, rateLimitCount(tierMinuteKey(session.tenantID)), perMinute)
+		writeMinuteRateLimitErrorJSONRPC(w, req.ID, session.tenantID, session.tier, perMinute, 60)
+		return LimitTypePerMinute
 	}
 	if session.client != nil && session.client.HostedPaid {
 		return ""
@@ -231,10 +256,31 @@ func enforceMCPSessionLimits(w http.ResponseWriter, req *jsonRPCRequest, session
 		return ""
 	}
 
+	// #5215: a Hosted Free session's daily allowance counts governed events
+	// only: check_policy and check_output (session.freeGovernedCall, set per
+	// tools/call). Other tools are bounded by the per-minute limit above.
+	hostedFree := session.hostedFree
+	if hostedFree && !session.freeGovernedCall {
+		return ""
+	}
+
 	dailyCtx, dailyCancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer dailyCancel()
 	dailyLimit := dailyLimitForTier(session.tier)
-	if err := proxyDailyLimitChecker(dailyCtx, session.tenantID, dailyLimit, authDB); errors.Is(err, ErrDailyLimitExceeded) {
+	// #5215 (master R3): a Free session reserves its governed call all or
+	// none (a refused call counts nothing), after the per-minute check above.
+	var err error
+	if hostedFree {
+		var admitted bool
+		admitted, err = hostedFreeDailyReserver(dailyCtx, session.tenantID, 1, hostedFreeDailyEvents(), authDB)
+		if err == nil && !admitted {
+			writeHostedFreeDailyLimitReachedJSONRPC(w, req.ID, session.tenantID, hostedFreeDailyEvents())
+			return LimitTypeDailyQuota
+		}
+	} else {
+		err = proxyDailyLimitChecker(dailyCtx, session.tenantID, dailyLimit, authDB)
+	}
+	if errors.Is(err, ErrDailyLimitExceeded) {
 		writeRateLimitErrorJSONRPC(w, req.ID, session.tenantID, session.tier, dailyLimit)
 		return LimitTypeDailyQuota
 	} else if err != nil {
@@ -668,7 +714,7 @@ func proxyAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 				return
 			}
 			if authErr.Code == "hosted_monthly_limit_reached" {
-				writeHostedMonthlyLimitReached(w)
+				writeHostedLimitReachedWorkWaits(w, authErr.LimitEnvelope)
 				return
 			}
 			if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {

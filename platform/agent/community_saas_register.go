@@ -107,8 +107,9 @@ const (
 	// communitySaasDisclaimerNote is returned with every registration response.
 	// Registration establishes the tenant identity. Hosted governance starts
 	// after the tenant completes the dedicated monthly checkout.
-	communitySaasDisclaimerNote = "Registration complete. Hosted governance requires an active paid plan. " +
-		"Create a tenant-bound checkout with POST /api/v1/billing/checkout. Self-hosted Community remains free."
+	communitySaasDisclaimerNote = "Registration complete. Hosted Free governs your calls at no charge within its daily limit. " +
+		"Hosted Starter, Team and Scale raise the limits: create a tenant-bound checkout with POST /api/v1/billing/checkout. " +
+		"Self-hosted Community remains free."
 
 	// activityUpdateBufferSize is the capacity of the activity update channel.
 	// When full, updates are dropped (non-critical — activity tracking is best-effort).
@@ -361,7 +362,7 @@ func RegisterCommunityRegistrationHandler(router *mux.Router, db *sql.DB) {
 	router.HandleFunc("/api/v1/register", func(w http.ResponseWriter, r *http.Request) {
 		if os.Getenv("AXONFLOW_HOSTED_PAID_GATE") == "enforce" &&
 			os.Getenv("AXONFLOW_HOSTED_LEGACY_REGISTRATION") != "enabled" {
-			writeJSONError(w, "Start Hosted Starter at https://getaxonflow.com/saas-pricing/ and link your client from the Portal", http.StatusGone)
+			writeJSONError(w, "Anonymous registration is retired. Sign up for Hosted at https://getaxonflow.com/saas-pricing/ (Hosted Free, Starter, Team or Scale) and link your client from the Portal", http.StatusGone)
 			return
 		}
 		register(w, r)

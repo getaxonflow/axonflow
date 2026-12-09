@@ -399,6 +399,9 @@ func TestHostedLaunchDisablesAnonymousRegistrationUnlessMigratingLegacyClients(t
 	}
 	if w := request(); w.Code != http.StatusGone {
 		t.Fatalf("anonymous registration after Hosted launch = %d", w.Code)
+	} else if body := w.Body.String(); !strings.Contains(body, "https://getaxonflow.com/saas-pricing/") ||
+		!strings.Contains(body, "Hosted Free") || strings.Contains(body, "Start Hosted Starter") {
+		t.Fatalf("the 410 body = %s, want the Hosted sign-up naming Hosted Free", body)
 	}
 	t.Setenv("AXONFLOW_HOSTED_LEGACY_REGISTRATION", "enabled")
 	if w := request(); w.Code != http.StatusServiceUnavailable {

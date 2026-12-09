@@ -58,6 +58,10 @@ var hostedCustomerDataTables = []string{
 	// hold admits no reviewer, and a dropped policy would expose one
 	// organization's approvers to another.
 	"scim_users", "scim_groups", "policy_pack_pool_bindings",
+	// #5177 (community-saas/216): an operator's plan grant for a tenant; a
+	// tenant must never read another's, and only the platform-admin role
+	// writes it.
+	"hosted_plan_grants",
 }
 
 // These child tables belong to migration sets that community-saas does not

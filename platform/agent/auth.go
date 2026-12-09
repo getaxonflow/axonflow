@@ -203,13 +203,13 @@ func checkRateLimit(clientID string, limitPerMinute int) error {
 		return nil
 	}
 
-	// Increment counter
-	entry.Count++
-
-	// Check if limit exceeded
-	if entry.Count > limitPerMinute {
+	// Refuse at the limit WITHOUT counting the refusal, as the Redis limiter
+	// does: only admitted requests are counted, so rateLimitCount reads the
+	// same number on either path.
+	if entry.Count >= limitPerMinute {
 		return fmt.Errorf("rate limit exceeded: %d requests/minute (limit: %d)", entry.Count, limitPerMinute)
 	}
+	entry.Count++
 
 	return nil
 }
@@ -303,6 +303,9 @@ type CommunitySaasAuthError struct {
 	TenantID    string
 	RetryAfter  string // non-empty → set Retry-After header
 	Limit       int    // the per-minute limit a 429 reached; 0 otherwise
+	// LimitEnvelope is the at-limit envelope of a plan limit (#5214); nil
+	// for every other refusal.
+	LimitEnvelope *hostedLimitEnvelope
 }
 
 func (e *CommunitySaasAuthError) Error() string { return e.Message }
@@ -312,6 +315,10 @@ func (e *CommunitySaasAuthError) Error() string { return e.Message }
 // returned error into their own wire format (REST, JSON-RPC, etc.).
 //
 // This is the single source of truth for community-saas auth logic.
+// validateCommunityRegistrationFn is the credential check the auth path runs:
+// validateCommunityRegistration in production; a test counts or slows it.
+var validateCommunityRegistrationFn = validateCommunityRegistration
+
 func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthError) {
 	// #4766 / ADR-074 decision 3: the public MCP connector's route accepts a
 	// bearer access token and only that. The credential is resolved by its own
@@ -326,8 +333,10 @@ func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthErro
 		}
 		enqueueActivityUpdate(authDB, connector.tenantID)
 		clientHeader := r.Header.Get("X-Axonflow-Client")
+		// The plan-aware pre-credential ceiling of the token's tenant, as on
+		// the Basic path (v11.11.0, every-surface audit), never the bare base.
 		return communitySaasEntitlement(r, connector.tenantID, string(license.TierFree), clientHeader,
-			license.DeriveScopeFromClientHeader(clientHeader), positiveMinuteLimit("COMMUNITY_SAAS_MINUTE_LIMIT", 200), connector)
+			license.DeriveScopeFromClientHeader(clientHeader), hostedPreAuthMinuteLimit(connector.tenantID, positiveMinuteLimit("COMMUNITY_SAAS_MINUTE_LIMIT", 200)), connector)
 	}
 
 	cID := extractClientID(r)
@@ -368,7 +377,13 @@ func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthErro
 	// The ceiling here is the Pro-tier maximum (200/min); tier-specific
 	// enforcement (Free=25/min) runs post-auth in enforceCommunitySaasLimits
 	// once the tenant's EffectiveTier is resolved.
-	minuteLimit := positiveMinuteLimit("COMMUNITY_SAAS_MINUTE_LIMIT", 200)
+	// #5177: on Hosted this ceiling is never below the burst the credential is
+	// metered against after authentication (hostedPreAuthMinuteLimit): every
+	// credential gets at least 4x the Free burst, and a subscriber or a tenant
+	// with a plan grant in force gets 4x its plan's burst, from an in-memory
+	// set refreshed periodically; never a per-request read. The 4x leaves room
+	// for the requests a plugin sends around each governed call.
+	minuteLimit := hostedPreAuthMinuteLimit(cID, positiveMinuteLimit("COMMUNITY_SAAS_MINUTE_LIMIT", 200))
 	if err := checkRateLimitRedis(r.Context(), cID, minuteLimit); err != nil {
 		// Audit log for the per-minute 429. Pre-fix this site returned
 		// the 429 silently (no log emit) — the daily-report's agent-log
@@ -392,7 +407,34 @@ func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthErro
 	authCtx, authCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer authCancel()
 
-	if err := validateCommunityRegistration(authCtx, authDB, cID, cSecret); err != nil {
+	// #5177 (F4, N1, N2): failed comparisons have their own budget per client
+	// id, at the base ceiling above, so a plan's raised ceiling cannot be spent
+	// on bcrypt of wrong secrets (hosted_failed_auth_limit.go). A slot is
+	// reserved atomically before the comparison and kept only if it fails. A
+	// secret already proven correct for this tenant bypasses the budget, so
+	// wrong guesses against a known cs_ id cannot lock the tenant out.
+	failedAuthLimit := hostedFailedAuthLimit()
+	var failedAuthSlot *hostedFailedAuthReservation
+	if !communitySecretMatches.provenGood(cID, cSecret) {
+		slot, ok := reserveHostedFailedAuth(r.Context(), cID, failedAuthLimit)
+		if !ok {
+			log.Printf("[CSAAS-RL] failed_auth client_id=%s limit=%d/min",
+				logutil.Sanitize(cID), failedAuthLimit)
+			return nil, &CommunitySaasAuthError{
+				StatusCode: http.StatusTooManyRequests,
+				Message:    fmt.Sprintf("Too many failed authentication attempts (%d/min). Try again shortly.", failedAuthLimit),
+				RetryAfter: "60",
+				Limit:      failedAuthLimit,
+			}
+		}
+		failedAuthSlot = slot
+	}
+	err := validateCommunityRegistrationFn(authCtx, authDB, cID, cSecret)
+	if !hostedFailedAuthCounts(err) {
+		// Success, or a refusal that never compared a secret: not a failure.
+		releaseHostedFailedAuth(r.Context(), failedAuthSlot)
+	}
+	if err != nil {
 		log.Printf("[AUTH] community-saas auth failed for tenant %s: %v",
 			logutil.Sanitize(cID), err)
 		// Differentiate terminated tenants from other auth failures so the client
@@ -438,6 +480,8 @@ func validateCommunitySaasAuth(r *http.Request) (*Client, *CommunitySaasAuthErro
 func communitySaasEntitlement(r *http.Request, cID, effectiveTier, clientHeader, scope string,
 	minuteLimit int, connector *connectorCredential) (*Client, *CommunitySaasAuthError) {
 	hostedPaidFirst := false
+	freeAdmitted := false
+	var resolvedPlan *hostedPlan
 	var reservation *hostedEventReservation
 	var handlerMeter *hostedHandlerMeter
 	if isHostedGovernanceRequest(r) {
@@ -449,11 +493,15 @@ func communitySaasEntitlement(r *http.Request, cID, effectiveTier, clientHeader,
 		if paidGateApplies && !hostedPaidLaunchReady() {
 			return nil, hostedLaunchUnavailableError()
 		}
-		paid := false
+		// #5177: the plan in force says both whether the tenant is paid and
+		// what it is metered against (a grant's own allowance, or the
+		// fleet-wide Hosted Starter values for a subscription).
+		var plan *hostedPlan
 		var err error
 		if paidGateApplies {
-			paid, err = hasHostedPaidEntitlement(r.Context(), authDB, cID)
+			plan, err = resolveHostedPlan(r.Context(), authDB, cID)
 		}
+		paid := plan != nil
 		if err != nil {
 			log.Printf("[CSAAS-BILLING] entitlement lookup failed for tenant %s: %v", logutil.Sanitize(cID), err)
 			return nil, &CommunitySaasAuthError{
@@ -467,8 +515,12 @@ func communitySaasEntitlement(r *http.Request, cID, effectiveTier, clientHeader,
 		// else. The trial is not payment: it earns no Pro promotion and no
 		// metered-path reservation here (the connector meters its own calls
 		// at tools/call), and a Basic credential never reads it.
+		// One pricing decision on every surface (operator rule): with Hosted
+		// Free on, a connector credential for an unpaid tenant is governed on
+		// Free like a Basic credential; the trial is read only with Free off
+		// (the rollback switch restores the trial world).
 		connectorTrial := false
-		if paidGateApplies && !paid && connector != nil {
+		if paidGateApplies && !paid && connector != nil && !hostedFreeEnabled() {
 			_, active, trialErr := connectorTrialAllowance(r.Context(), authDB, cID)
 			if trialErr != nil {
 				log.Printf("[CSAAS-BILLING] connector trial lookup failed for tenant %s: %v", logutil.Sanitize(cID), trialErr)
@@ -477,17 +529,36 @@ func communitySaasEntitlement(r *http.Request, cID, effectiveTier, clientHeader,
 			}
 			connectorTrial = active
 		}
-		if paidGateApplies && !paid && !connectorTrial {
+		// #5215: with Hosted Free on, a credential with no plan (Basic, or the
+		// public MCP connector's) is admitted as Hosted Free instead of 402.
+		// With Free off the connector keeps its own trial-or-402 rule.
+		freeAdmitted = paidGateApplies && !paid && !connectorTrial && hostedFreeEnabled()
+		if paidGateApplies && !paid && !connectorTrial && !freeAdmitted {
 			return nil, hostedPaymentRequiredError(cID)
 		}
+		// A Free governed call is admitted here, where every governed route
+		// authenticates, as the paid ledger is below: the Free per-minute
+		// limit, then the daily allowance (hostedFreeAdmit). A route that
+		// authenticates in its own handler (/api/request, the legacy MCP
+		// routes) runs no per-route check. The AuthZEN batch
+		// (handler_metered) is admitted by its handler, one event per entry.
+		if freeAdmitted && isMeteredHostedGovernanceRequest(r) {
+			if refusal := hostedFreeAdmit(r.Context(), cID, 1); refusal != nil {
+				return nil, refusal
+			}
+		}
+		if freeAdmitted && hostedMeterClassFor(r.Method, r.URL.Path).handlerMetered() {
+			handlerMeter = &hostedHandlerMeter{db: authDB, tenantID: cID, free: true}
+		}
 		hostedPaidFirst = paidGateApplies && paid
+		resolvedPlan = plan
 		// Subscription customers need no emailed license token. The database
 		// entitlement is bound to the Basic credential's tenant identity.
 		if paidGateApplies && paid && effectiveTier == string(license.TierFree) {
 			effectiveTier = string(license.TierHostedStarter)
 		}
 		if paidGateApplies && paid && isMeteredHostedGovernanceRequest(r) {
-			burstLimit := minuteLimitForTier(effectiveTier)
+			burstLimit := minuteLimitForPlan(plan, effectiveTier)
 			fingerprint, fingerprintErr := hostedRequestFingerprint(r, nil)
 			if fingerprintErr != nil {
 				return nil, &CommunitySaasAuthError{StatusCode: http.StatusRequestEntityTooLarge, Code: "hosted_meter_unavailable", Message: "Hosted request could not be safely metered."}
@@ -497,7 +568,7 @@ func communitySaasEntitlement(r *http.Request, cID, effectiveTier, clientHeader,
 				return nil, &CommunitySaasAuthError{StatusCode: http.StatusServiceUnavailable, Code: "hosted_meter_unavailable", Message: "Hosted usage metering is temporarily unavailable."}
 			}
 			replayPolicy := hostedReplayPolicyForRequest(r)
-			allowed, reserveErr := reserveHostedGovernanceEventWithBurst(r.Context(), authDB, cID, eventID, fingerprint, hostedMonthlyAllowance(), int64(burstLimit), replayPolicy)
+			allowed, reserveErr := reserveHostedGovernanceEventWithBurst(r.Context(), authDB, cID, eventID, fingerprint, monthlyAllowanceForPlan(plan), int64(burstLimit), replayPolicy)
 			if reserveErr != nil {
 				return nil, hostedReservationRefusal(reserveErr, cID, burstLimit)
 			}
@@ -508,7 +579,7 @@ func communitySaasEntitlement(r *http.Request, cID, effectiveTier, clientHeader,
 				reservation = &hostedEventReservation{db: authDB, tenantID: cID, eventID: eventID.current}
 			}
 			if !allowed {
-				return nil, hostedMonthlyLimitRefusal()
+				return nil, hostedMonthlyLimitRefusal(r.Context(), cID, plan)
 			}
 		}
 		// #4835 PR-B: a handler_metered route (AuthZEN) reserves its own
@@ -516,7 +587,7 @@ func communitySaasEntitlement(r *http.Request, cID, effectiveTier, clientHeader,
 		// hands the handler the same decision it would have metered on.
 		if paidGateApplies && paid && hostedMeterClassFor(r.Method, r.URL.Path).handlerMetered() {
 			handlerMeter = &hostedHandlerMeter{db: authDB, tenantID: cID,
-				limit: hostedMonthlyAllowance(), minuteLimit: int64(minuteLimitForTier(effectiveTier))}
+				limit: monthlyAllowanceForPlan(plan), minuteLimit: int64(minuteLimitForPlan(plan, effectiveTier)), plan: plan}
 		}
 	}
 
@@ -543,6 +614,14 @@ func communitySaasEntitlement(r *http.Request, cID, effectiveTier, clientHeader,
 		Scope:         scope,
 		EffectiveTier: effectiveTier,
 		HostedPaid:    hostedPaidFirst,
+		// #4839: the ledger checked this request's burst (above).
+		hostedMeteredByAuth: hostedPaidFirst && isMeteredHostedGovernanceRequest(r),
+	}
+	client.hostedMeteredRoute = isMeteredHostedGovernanceRequest(r) ||
+		hostedMeterClassFor(r.Method, r.URL.Path).handlerMetered()
+	client.hostedFree = freeAdmitted
+	if hostedPaidFirst {
+		client.HostedPlan = resolvedPlan
 	}
 	if connector != nil {
 		client.Name = "Community-SaaS Connector"
@@ -701,7 +780,7 @@ func apiAuthMiddleware(next http.Handler) http.Handler {
 				return
 			}
 			if authErr.Code == "hosted_monthly_limit_reached" {
-				writeHostedMonthlyLimitReached(w)
+				writeHostedMonthlyLimitReached(w, authErr.LimitEnvelope)
 				return
 			}
 			if writeHostedEventRefusal(w, authErr.Code, authErr.Message) {

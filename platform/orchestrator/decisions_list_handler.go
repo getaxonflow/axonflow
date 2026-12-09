@@ -103,7 +103,7 @@ const wordingDecisionListSize = "Free tier shows the last 5 decisions in 24h. Ho
 // emitted. Gated hosted callers receive the authenticated POST checkout
 // action from the Agent before this handler is reached.
 const (
-	v11UpgradeCompareURL = "https://getaxonflow.com/pricing/"
+	v11UpgradeCompareURL = "https://getaxonflow.com/saas-pricing/"
 	v11UpgradeBuyURL     = v11UpgradeCompareURL
 )
 
